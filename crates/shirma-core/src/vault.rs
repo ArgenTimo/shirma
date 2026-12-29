@@ -74,10 +74,28 @@ pub struct Case {
     pub masked: Option<PathBuf>,
     #[serde(default)]
     pub finished: Option<PathBuf>,
+    /// Every file the program has made for this document.
+    #[serde(default)]
+    pub made: Vec<Made>,
+    /// False for a case of an earlier version, which remembered only the last files.
+    #[serde(default)]
+    pub tracked: bool,
+    /// How the original was read when the marks were made. Empty in cases of earlier versions.
+    #[serde(default)]
+    pub reading: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    pub path: PathBuf,
+    /// Shows whether somebody has changed the file since then. Empty in cases of earlier versions.
+    pub print: String,
 }
 
 pub struct Vault {
     dir: PathBuf,
+    /// The old key was damaged, so earlier cases cannot be opened any more.
+    pub renewed: bool,
     cipher: XChaCha20Poly1305,
 }
 
@@ -86,26 +104,46 @@ impl Vault {
         create_private_dir(dir)?;
         create_private_dir(&dir.join("cases"))?;
         let path = dir.join("key");
-        let key = match std::fs::read(&path) {
-            Ok(sealed) => unprotect(&sealed)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let key = random::<32>()?;
-                write_private(&path, &protect(&key)?)?;
-                key.to_vec()
-            }
+        let old = match std::fs::read(&path) {
+            Ok(sealed) => Some(unprotect(&sealed).ok().filter(|key| key.len() == 32)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let renewed = matches!(old, Some(None));
+        let key = if let Some(key) = old.flatten() {
+            key
+        } else {
+            if renewed {
+                // A new key lets the person go on working. The old one stays nearby: it may still be repaired.
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                std::fs::rename(&path, dir.join(format!("key.damaged-{now}")))?;
+            }
+            let key = random::<32>()?;
+            write_private(&path, &protect(&key)?)?;
+            key.to_vec()
+        };
         let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| VaultError::Unreadable)?;
-        Ok(Self { dir: dir.to_path_buf(), cipher })
+        Ok(Self { dir: dir.to_path_buf(), renewed, cipher })
     }
 
     /// Saves the case together with the original. Returns the case id.
     pub fn add(&self, case: &Case, original: &[u8]) -> Result<String, VaultError> {
         let id: String = random::<8>()?.iter().map(|b| format!("{b:02x}")).collect();
         create_private_dir(&self.folder(&id)?)?;
-        self.seal(&id, "document", original)?;
-        self.update(&id, case)?;
+        if let Err(e) = self.seal(&id, "document", original).and_then(|()| self.update(&id, case)) {
+            // Half a case is of no use and takes the space that is already short.
+            let _ = self.delete(&id);
+            return Err(e);
+        }
         Ok(id)
+    }
+
+    /// Can a document of this size be saved here?
+    pub fn room(&self, size: usize) -> Result<(), VaultError> {
+        let path = self.dir.join("cases").join("room");
+        create_private_dir(&self.dir.join("cases"))?;
+        write_private(&path, &vec![0; size + 65_536])?;
+        Ok(std::fs::remove_file(path)?)
     }
 
     pub fn update(&self, id: &str, case: &Case) -> Result<(), VaultError> {
@@ -114,7 +152,16 @@ impl Vault {
     }
 
     pub fn case(&self, id: &str) -> Result<Case, VaultError> {
-        serde_json::from_slice(&self.open_sealed(id, "case")?).map_err(|_| VaultError::Unreadable)
+        let mut case: Case =
+            serde_json::from_slice(&self.open_sealed(id, "case")?).map_err(|_| VaultError::Unreadable)?;
+        if !case.tracked {
+            for path in [&case.masked, &case.finished].into_iter().flatten() {
+                if case.made.iter().all(|m| m.path != *path) {
+                    case.made.push(Made { path: path.clone(), print: String::new() });
+                }
+            }
+        }
+        Ok(case)
     }
 
     pub fn document(&self, id: &str) -> Result<Vec<u8>, VaultError> {
@@ -124,8 +171,13 @@ impl Vault {
     /// All readable cases, newest first. A damaged case does not affect the others.
     pub fn list(&self) -> Result<Vec<(String, Case)>, VaultError> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(self.dir.join("cases"))? {
-            let id = entry?.file_name().to_string_lossy().into_owned();
+        let entries = match std::fs::read_dir(self.dir.join("cases")) {
+            // The folder was cleaned from outside: an empty list, and new documents still work.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            entries => entries?,
+        };
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
             if let Ok(case) = self.case(&id) {
                 out.push((id, case));
             }
@@ -181,18 +233,50 @@ fn random<const N: usize>() -> Result<[u8; N], VaultError> {
 /// Write next to the file, then move into place: a power cut leaves either the old file or the new one.
 fn write_private(path: &Path, data: &[u8]) -> Result<(), VaultError> {
     let temporary = path.with_extension("new");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temporary)?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-    Ok(std::fs::rename(&temporary, path)?)
+    let written = (|| {
+        let mut file = private().create(true).truncate(true).open(&temporary)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        replace(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    Ok(written?)
 }
 
-fn create_private_dir(path: &Path) -> Result<(), VaultError> {
+/// On Windows an antivirus or a backup program may hold a fresh file for a moment.
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let mut left = if cfg!(windows) { 20 } else { 0 };
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if left > 0 && e.kind() == io::ErrorKind::PermissionDenied => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(()) => break,
+            other => return other,
+        }
+    }
+    // Without this a power cut may undo the move itself.
+    #[cfg(unix)]
+    if let Some(folder) = to.parent() {
+        std::fs::File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// For writing a file that only its owner can read.
+pub(crate) fn private() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), VaultError> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -292,6 +376,9 @@ mod tests {
             review: Review::default(),
             masked: None,
             finished: None,
+            made: vec![],
+            tracked: true,
+            reading: String::new(),
         }
     }
 
@@ -338,6 +425,74 @@ mod tests {
         let dir = folder("mode");
         Vault::open(&dir).unwrap();
         assert_eq!(std::fs::metadata(dir.join("key")).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn data_of_earlier_versions_opens() {
+        // As 0.1.2 and the first 0.2.0 wrote it: no `warned`, `allowed`, and in 0.1.2 no `seen` either.
+        let old = r#"{"created":1,"title":"договор.docx","lang":"Ru","replacements":[{"paragraph":0,"range":{"start":0,"end":8},"kind":"Person","original":"Зуев","mock":"Лось"}],"spellings":["It",[{"kind":"Person","original":"Зуев","text":"Zuev","check":false}]],"review":{"findings":[[{"range":{"start":0,"end":8},"kind":"Person"}]],"doubts":[[0,{"start":9,"end":11}]],"unchecked":[{"start":0,"end":1}]},"masked":"/x/a.docx","finished":null}"#;
+        let dir = folder("versions");
+        let v = Vault::open(&dir).unwrap();
+        for json in [old.to_string(), old.replace("\"masked\"", "\"seen\":[2],\"masked\"")] {
+            let id = v.add(&case(1), b"x").unwrap();
+            v.seal(&id, "case", json.as_bytes()).unwrap();
+            let c = v.case(&id).unwrap();
+            assert_eq!((c.replacements.len(), c.review.findings.len(), c.review.warned.len()), (1, 1, 0));
+            assert_eq!(c.made, [Made { path: "/x/a.docx".into(), print: String::new() }]);
+        }
+        assert_eq!(v.list().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_write_leaves_the_old_case_and_the_others() {
+        let dir = folder("power");
+        let v = Vault::open(&dir).unwrap();
+        let (a, b) = (v.add(&case(1), b"one").unwrap(), v.add(&case(2), b"two").unwrap());
+        std::fs::write(dir.join("cases").join(&a).join("case.new"), b"half").unwrap();
+        std::fs::write(dir.join("cases").join(&b).join("case"), b"").unwrap();
+        std::fs::create_dir(dir.join("cases").join("0123456789abcdef")).unwrap();
+        std::fs::write(dir.join("cases").join("stray"), b"").unwrap();
+        let v = Vault::open(&dir).unwrap();
+        assert_eq!(v.list().unwrap(), [(a.clone(), case(1))]);
+        v.update(&a, &case(3)).unwrap();
+        assert_eq!(v.case(&a).unwrap(), case(3));
+        // The folder is deleted while the program works.
+        std::fs::remove_dir_all(dir.join("cases")).unwrap();
+        assert!(v.list().unwrap().is_empty());
+        v.room(10).unwrap();
+        v.add(&case(4), b"x").unwrap();
+        assert_eq!(v.list().unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_key_does_not_lock_the_person_out() {
+        let dir = folder("key");
+        Vault::open(&dir).unwrap().add(&case(1), b"x").unwrap();
+        std::fs::write(dir.join("key"), b"").unwrap();
+        let v = Vault::open(&dir).unwrap();
+        assert!(v.renewed && v.list().unwrap().is_empty());
+        v.add(&case(2), b"x").unwrap();
+        let v = Vault::open(&dir).unwrap();
+        assert!(!v.renewed && v.list().unwrap().len() == 1);
+        let kept = std::fs::read_dir(&dir).unwrap().flatten();
+        assert_eq!(kept.filter(|f| f.file_name().to_string_lossy().starts_with("key.damaged")).count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_case_that_does_not_fit_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("readonly");
+        let v = Vault::open(&dir).unwrap();
+        let cases = dir.join("cases");
+        std::fs::set_permissions(&cases, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(v.room(1).is_err() && v.add(&case(1), b"x").is_err());
+        std::fs::set_permissions(&cases, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read_dir(&cases).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

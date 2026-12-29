@@ -3,13 +3,13 @@
 
 use std::process::{Child, Command};
 
-/// Before launch. On Linux the kernel itself ends the model when the thread that started it is gone.
+/// Before launch. The model yields to everything else, so the computer stays usable. On Linux the kernel itself ends the model when the thread that started it is gone.
 pub fn prepare(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
         let parent = std::process::id();
-        // SAFETY: only prctl and getppid are called between fork and exec, and both are allowed there.
+        // SAFETY: only prctl, getppid and setpriority are called between fork and exec, and all are allowed there.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -19,6 +19,8 @@ pub fn prepare(cmd: &mut Command) {
                 if u32::try_from(libc::getppid()) != Ok(parent) {
                     return Err(std::io::ErrorKind::BrokenPipe.into());
                 }
+                // Not essential: the model works without it too.
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 Ok(())
             });
         }
@@ -26,8 +28,9 @@ pub fn prepare(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
         // No black console window.
-        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cmd;
