@@ -4,7 +4,7 @@
 
 use crate::docx::Package;
 use crate::ocr::superscript;
-use crate::pdf::{Glyph, Page, Rect};
+use crate::pdf::{Glyph, Page, Quality, Rect};
 use crate::xml::escape;
 use std::fmt::Write;
 
@@ -95,7 +95,9 @@ impl Line {
 /// A Word document from PDF pages.
 pub fn document(pages: &[Page]) -> Package {
     let mut pages: Vec<Page> = pages.to_vec();
-    pages.iter_mut().for_each(|p| footnote_marks(&mut p.glyphs));
+    // In a scan `ocr` has looked at the image itself, and a doubt about a number is reported there.
+    let printed = pages.iter_mut().filter(|p| p.quality != Quality::Seen);
+    printed.for_each(|p| footnote_marks(&mut p.glyphs));
     let numbered = take_page_numbers(&mut pages);
     let header = take_repeated(&mut pages);
     let mut out: Vec<Sheet> = Vec::new();
@@ -373,27 +375,42 @@ fn fill_blanks(glyphs: &mut Vec<Glyph>, lines: &[Rect]) {
     glyphs.extend(added);
 }
 
-/// A small raised digit becomes «¹» in the line of its neighbour: «27 845,60²» must not turn into another sum.
+/// One or two small raised digits right after a word or a number, ending it, become «¹»: «27 845,60²» must not turn into
+/// another sum. Everything is judged by the letters as they stand in the file. Any other raised digit stays ordinary:
+/// the rules would not see a part of a document number.
 fn footnote_marks(glyphs: &mut [Glyph]) {
-    for i in 0..glyphs.len() {
-        // No mark starts with a zero.
-        let first = i.checked_sub(1).is_none_or(|p| !"¹²³⁴⁵⁶⁷⁸⁹".contains(glyphs[p].ch));
-        if !glyphs[i].ch.is_ascii_digit() || glyphs[i].ch == '0' && first {
+    let mut i = 1;
+    while i < glyphs.len() {
+        let main = glyphs[i - 1].clone();
+        let small = |g: &Glyph, before: &Glyph| {
+            let rise = (main.base - g.base) / main.size;
+            g.ch.is_ascii_digit()
+                && g.size < 0.8 * main.size
+                && (0.12..0.8).contains(&rise)
+                && (g.left - before.right).abs() < 0.35 * main.size
+        };
+        let run = (i..glyphs.len()).take_while(|&n| small(&glyphs[n], &glyphs[n - 1])).count();
+        if !main.ch.is_alphanumeric() || run == 0 {
+            i += 1;
             continue;
         }
-        let near = |n: usize| {
-            let (g, own) = (glyphs.get(n)?, &glyphs[i]);
-            let room = (own.left - g.right).max(g.left - own.right);
-            let rise = (g.base - own.base) / g.size;
-            (own.size < 0.8 * g.size && room < 0.35 * g.size && (0.12..0.8).contains(&rise)).then_some((g.base, g.size))
+        let touches = |n: usize| {
+            let (g, before) = (glyphs.get(n)?, &glyphs[n - 1]);
+            let room = g.left - before.right;
+            ((g.base - main.base).abs() < 0.8 * main.size && (-0.5..0.17).contains(&(room / main.size))).then_some(g.ch)
         };
-        // Neighbours on the sheet are neighbours in the file; a mark of several digits is reached one by one.
-        let (Some((base, size)), Some(mark)) =
-            (i.checked_sub(1).and_then(near).or_else(|| (1..4).find_map(|n| near(i + n))), superscript(glyphs[i].ch))
-        else {
-            continue;
+        let ends = match touches(i + run) {
+            Some(c) if c.is_alphanumeric() => false,
+            // «27²,60», «14²-07»: the number goes on.
+            Some(',' | '.' | '-' | '–' | '/' | ':') => !touches(i + run + 1).is_some_and(|c| c.is_ascii_digit()),
+            _ => true,
         };
-        glyphs[i] = Glyph { ch: mark, base, size, ..glyphs[i].clone() };
+        let mark = run <= 2 && glyphs[i].ch != '0' && ends;
+        for g in &mut glyphs[i..i + run] {
+            let ch = superscript(g.ch).filter(|_| mark).unwrap_or(g.ch);
+            *g = Glyph { ch, base: main.base, size: main.size, ..g.clone() };
+        }
+        i += run + 1;
     }
 }
 
@@ -1067,6 +1084,28 @@ mod tests {
             }
             put(&mut p, 140.0, 100.0, "рублей");
             assert_eq!(texts(&[p]), ["Сумма 27 845,60¹² рублей"]);
+        }
+    }
+
+    #[test]
+    fn a_raised_digit_inside_a_number_stays_a_digit() {
+        // The text, which letters of it are small and raised, and what must come out.
+        for (text, raised, wanted) in [
+            ("МР 2847561", 9..10, "МР 284756¹"),
+            ("МР 2847561", 5..6, "МР 2847561"),
+            ("МР 2847561", 7..10, "МР 2847561"),
+            ("14.07.1985", 1..2, "14.07.1985"),
+            ("14.07.1985", 4..5, "14.07.1985"),
+            ("рублей10,", 6..8, "рублей¹⁰,"),
+            ("рублей01", 6..8, "рублей01"),
+        ] {
+            let mut p = sheet();
+            put(&mut p, 50.0, 100.0, text);
+            let spaces = text.chars().take(raised.start).filter(|c| *c == ' ').count();
+            for g in &mut p.glyphs[raised.start - spaces..raised.end - spaces] {
+                (g.size, g.base) = (6.0, 96.0);
+            }
+            assert_eq!(texts(&[p]), [wanted]);
         }
     }
 

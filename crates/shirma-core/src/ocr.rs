@@ -308,6 +308,11 @@ fn suspicious(glyphs: &[Glyph]) -> bool {
                 .to_string()
         })
         .collect();
+    // «284756¹»: a mark, or the last digit of a number that seemed raised? Only a person can tell.
+    let mark = |w: &[Glyph]| w.iter().any(|g| plain_digit(g.ch).is_some()) && w.iter().any(|g| g.ch.is_ascii_digit());
+    if glyphs.chunk_by(|_, next| !next.gap).any(mark) {
+        return true;
+    }
     let date = |w: &String| {
         let signs: Vec<char> = w.chars().filter(|c| !c.is_ascii_digit()).collect();
         let sizes: Vec<usize> = w.split(|c: char| !c.is_ascii_digit()).map(str::len).collect();
@@ -910,7 +915,8 @@ pub fn superscript(digit: char) -> Option<char> {
     RAISED.chars().nth(digit.to_digit(10)? as usize)
 }
 
-fn plain_digit(mark: char) -> Option<char> {
+/// The digit of a raised mark.
+pub fn plain_digit(mark: char) -> Option<char> {
     RAISED.chars().position(|c| c == mark).and_then(|n| char::from_digit(u32::try_from(n).ok()?, 10))
 }
 
@@ -1124,6 +1130,8 @@ mod tests {
         let word = |s: &str, sure: f32| s.chars().map(|ch| Letter { ch, sure, at: 0.0 }).collect::<Vec<_>>();
         assert!(shaky(&word("1985", 0.4)) && shaky(&word("Лапшина", 0.4)));
         assert!(!shaky(&word("договор", 0.4)) && !shaky(&word("1985", 0.8)));
+        assert!(suspicious(&row("паспорт МР 284756¹ выдан")) && suspicious(&row("от 14.07.198⁵")));
+        assert!(!suspicious(&row("белорусских рублей¹.")));
         assert!(suspicious(&row("от 01,12.2024")) && !suspicious(&row("от 01.12.2024 на 1,275.50")));
         assert!(
             !suspicious(&row("счёт GB29NWBK60161331926819, банк")) && !suspicious(&row("GB29 NWBK 6016 1331 9268 19"))
