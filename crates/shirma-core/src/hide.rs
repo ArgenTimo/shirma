@@ -3,6 +3,7 @@
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
 use crate::lang::{Lang, distance, is_cyrillic, plain_latin, skeleton, to_latin};
 use crate::mock::{Mocker, keeps, split};
+use crate::ocr::plain_digit;
 use crate::rules::{self, Finding, Kind};
 use crate::sanitize::{self, Report};
 use crate::xml::{self, Scanner, TokenKind, splice};
@@ -95,6 +96,11 @@ fn hidden(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<Replacement> {
     findings.iter().enumerate().flat_map(|(i, fs)| fs.iter().map(move |f| place(i, f))).collect()
 }
 
+/// Raised digits as ordinary ones: «284756¹» may be a number read wrongly.
+fn plain(text: &str) -> String {
+    text.chars().map(|c| plain_digit(c).unwrap_or(c)).collect()
+}
+
 fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_by_key(|r| r.start);
     let mut out: Vec<Range<usize>> = Vec::new();
@@ -119,8 +125,11 @@ fn hide_once(
     let lang = Lang::detect(&whole);
     let mut mocker = Mocker::new(lang, seed, &whole);
     let surface = |i: usize, f: &Finding| ps[i].text[f.range.clone()].to_string();
-    let all: Vec<(Kind, String)> =
-        findings.iter().enumerate().flat_map(|(i, fs)| fs.iter().map(move |f| (f.kind, surface(i, f)))).collect();
+    let all: Vec<(Kind, String)> = findings
+        .iter()
+        .enumerate()
+        .flat_map(|(i, fs)| fs.iter().map(move |f| (f.kind, plain(&surface(i, f)))))
+        .collect();
     mocker.learn(&all);
     for (p, fs) in ps.iter().zip(findings) {
         mocker.stays_visible(&splice(&p.text, fs.iter().map(|f| (f.range.clone(), " ".to_string())).collect()));
@@ -133,9 +142,9 @@ fn hide_once(
         let mut list = Vec::new();
         for f in fs {
             let original = surface(paragraph, f);
-            let mut mock = mocker.mock(f.kind, &original);
+            let mut mock = mocker.mock(f.kind, &plain(&original));
             if keys && !secrets.hits(&mock, false).is_empty() {
-                mock = mocker.key(f.kind, &original);
+                mock = mocker.key(f.kind, &plain(&original));
             }
             list.push((f.range.clone(), mock.clone()));
             replacements.push(Replacement { paragraph, range: f.range.clone(), kind: f.kind, original, mock });
@@ -261,9 +270,12 @@ impl Secrets {
                     s.words.insert(low);
                 }
             }
-            let digits = r.original.chars().filter(char::is_ascii_digit).count();
+            let digits = plain(&r.original).chars().filter(char::is_ascii_digit).count();
             if digits >= 5 || matches!(r.kind, Kind::Email | Kind::Url) {
                 s.values.insert(solid(&r.original).chars().collect());
+                // It may also be a real mark: the same number without it is secret too.
+                let own: String = r.original.chars().filter(|&c| plain_digit(c).is_none()).collect();
+                s.values.insert(solid(&own).chars().collect());
             }
             for (_, t) in tokens(&r.original) {
                 let digits = t.chars().filter(char::is_ascii_digit).count();
@@ -390,6 +402,13 @@ fn folded(text: &str) -> Vec<(char, Range<usize>)> {
         {
             continue;
         }
+        let c = plain_digit(c).map_or(c, |digit| {
+            let raised = |c: char| plain_digit(c).is_some();
+            let word = text[..i].trim_end_matches(raised).ends_with(char::is_alphabetic);
+            let goes_on = text[end..].trim_start_matches(raised).starts_with(char::is_alphanumeric);
+            // «Лапшина¹» is a name with a mark, everything else counts as a digit.
+            if word && !goes_on { ' ' } else { digit }
+        });
         if ('\u{300}'..='\u{36f}').contains(&c) {
             if let Some((base, at)) = out.last_mut() {
                 *base = match (*base, c) {
@@ -457,7 +476,8 @@ fn squash(text: &str) -> Vec<(char, bool, bool, usize)> {
     let solid = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|(c, _)| c.is_alphanumeric());
     let mut out = Vec::new();
     for (i, (c, at)) in chars.iter().enumerate().filter(|(_, (c, _))| c.is_alphanumeric()) {
-        let (starts, ends) = (!solid(i.checked_sub(1)), !solid(Some(i + 1)));
+        let mark = |(_, at): &(char, Range<usize>)| text[at.clone()].starts_with(|c| plain_digit(c).is_some());
+        let (starts, ends) = (!solid(i.checked_sub(1)), !solid(Some(i + 1)) || chars.get(i + 1).is_some_and(mark));
         // Capitals look alike in more letters than small ones: «НВ» and "HB".
         for upper in c.to_uppercase() {
             let c = LOOK_ALIKE.iter().find(|(from, _)| *from == upper).map_or(upper, |(_, to)| *to);
@@ -615,6 +635,26 @@ mod tests {
             assert!(!s.in_text(t), "{t}");
         }
         assert!(s.in_attribute("melnik/мельникова.docx") && !s.in_attribute("10000"));
+    }
+
+    #[test]
+    fn raised_digits_are_digits() {
+        // One digit of a passport and of a date was taken for a footnote mark.
+        for (text, whole) in [("Паспорт МР 284756¹ выдан", "2847561"), ("родился 14.07.198⁵ в г. Минске", "14.07.1985")]
+        {
+            let pkg = Package::plain(&[text]);
+            let ps = pkg.paragraphs().unwrap();
+            let findings = vec![rules::find(text)];
+            let h = hide(&pkg, &ps, &findings, 3).unwrap();
+            let out = Package::read(&h.file).unwrap().paragraphs().unwrap();
+            assert!(!out[0].text.contains(['¹', '⁵']), "{}", out[0].text);
+            assert_ne!(rules::find(whole).len(), 0);
+            // The number itself is noticed in any spelling, with the mark and without it.
+            let s = Secrets::new(&hidden(&ps, &findings), &BTreeSet::new());
+            assert!(s.in_text(whole) && s.in_text(&text.replace(['¹', '⁵'], "")), "{text}");
+        }
+        let s = secrets(&[(Kind::Amount, "10 000"), (Kind::Person, "Лапшина")]);
+        assert!(s.in_text("10 000² рублей") && s.in_text("Лапшина¹, директор") && !s.in_text("рублей¹"));
     }
 
     type Marked = (String, Vec<Paragraph>, Package, Vec<Vec<Finding>>);

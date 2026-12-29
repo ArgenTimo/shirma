@@ -332,3 +332,15 @@ fn a_list_of_articles_ends_before_an_amount() {
         assert_eq!(left(t), t);
     }
 }
+
+#[test]
+fn a_raised_digit_belongs_to_its_number() {
+    assert_eq!(left("Паспорт МР 284756¹, выдан давно"), "Паспорт #, выдан давно");
+    // A broken number may be found in pieces, but nothing of it stays visible.
+    for t in ["родился 14.07.198⁵ в Минске", "дата ¹4.07.1985", "дата 1⁴.07.1985", "МР 28⁴7561", "тел. 63-19-8⁵"]
+    {
+        let rest = left(t);
+        assert!(!rest.contains(|c: char| c.is_numeric()), "{t} → {rest}");
+    }
+    assert_eq!(left("белорусских рублей¹"), "белорусских рублей¹");
+}

@@ -427,6 +427,14 @@ pub fn find(text: &str) -> Vec<Finding> {
         }
     }
     out.sort_by_key(|f| f.range.start);
+    // A raised digit next to a number may be its own digit that was read wrongly.
+    let raised = |c: char| crate::ocr::plain_digit(c).is_some();
+    let mut free = 0;
+    for f in out.iter_mut().filter(|f| text[f.range.clone()].contains(|c: char| c.is_ascii_digit())) {
+        f.range.start = text[..f.range.start].trim_end_matches(raised).len().max(free.min(f.range.start));
+        f.range.end = text.len() - text[f.range.end..].trim_start_matches(raised).len();
+        free = f.range.end;
+    }
     out
 }
 
