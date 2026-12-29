@@ -1212,10 +1212,15 @@ fn same_word(mock: &str, found: &str, given: bool) -> bool {
     if size < 3 {
         return false;
     }
+    // "Corsini" is «Корсини».
+    let hard = |s: &str| s.replace('k', "c");
+    if cyrillic(mock) != cyrillic(found) && hard(&a) == hard(&b) {
+        return true;
+    }
     // «Захар» may be written "Zachar"; «Тимофеевич» is «Цімафеевіч» in Belarusian.
     let soft = |s: &str| s.replace('c', "t");
-    let only_one = mock.to_lowercase().contains('і') != found.to_lowercase().contains('і');
-    if a == skeleton(&found.to_lowercase().replace("ch", "kh")) || only_one && soft(&a) == soft(&b) {
+    let slavic = cyrillic(mock) && cyrillic(found);
+    if a == skeleton(&found.to_lowercase().replace("ch", "kh")) || slavic && soft(&a) == soft(&b) {
         return true;
     }
     let extra = b.chars().count().saturating_sub(a.chars().count());
@@ -1247,9 +1252,11 @@ fn inflect(
         .zip(mock_stem.chars())
         .take_while(|(a, b)| a == b || "иіыўв".contains(*a) && "иіыўв".contains(*b))
         .count();
-    if cut + 1 < mock_stem.chars().count()
-        || matches!(class, Class::LatinWord | Class::LatinGivenM | Class::LatinGivenF)
-    {
+    let size = mock_stem.chars().count();
+    // «Антонавіча» → «Антоновича»: other vowels, but the same stem.
+    let sound = |s: &str| skeleton(s).replace('c', "t");
+    let same = sound(&f.chars().take(size).collect::<String>()) == sound(&mock_stem);
+    if cut + 1 < size && !same || matches!(class, Class::LatinWord | Class::LatinGivenM | Class::LatinGivenF) {
         return base;
     }
     let ending: String = f.chars().skip(mock_stem.chars().count()).collect();
@@ -2148,5 +2155,21 @@ mod tests {
             Lang::En,
         );
         assert_eq!((got[0].as_str(), r.missing.len()), ("Book AV No. 736201, flat on the 5th floor", 0));
+    }
+
+    #[test]
+    fn latin_names_are_found_in_a_slavic_translation_and_keep_their_case() {
+        let (got, r) = back(
+            &["Rappresentato dal sig. [[Person|Marco Conti|Matteo Corsini]] di Roma, che ha firmato con il teste"],
+            &["Представленный г-ном Маттео Корсини из Рима, который подписал"],
+            Lang::Ru,
+        );
+        assert!(r.missing.is_empty() && got[0].contains("Марко Конти"), "{got:?}");
+        let (got, r) = back(
+            &["Спагнаць з [[Person|Кавалёва Ігара Сяргеевіча|Вербова Антона Цімафеевіча]] аліменты ў памеры"],
+            &["Взыскать с Вербова Антона Тимофеевича алименты в размере"],
+            Lang::Ru,
+        );
+        assert!(r.missing.is_empty() && got[0].contains("Сяргеевича"), "{got:?}");
     }
 }

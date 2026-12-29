@@ -265,7 +265,7 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
         (Class::A, _) => roots("ог"),
         (Class::Plural, _) => roots("ич"),
         (Class::LatinGivenM, Lang::It) => words("Matteo Davide Pietro Marcello Tommaso Edoardo Fabrizio Gaetano"),
-        (Class::LatinGivenF, Lang::It) => words("Chiara Elisa Martina Silvia Federica Ornella Beatrice Livia"),
+        (Class::LatinGivenF, Lang::It) => words("Roberta Elisa Martina Silvia Federica Ornella Beatrice Loredana"),
         (Class::LatinGivenM, _) => words("Martin Howard Gordon Stuart Leonard Clifford Edmund Vincent"),
         (Class::LatinGivenF, _) => words("Helen Laura Monica Sandra Beatrice Florence Audrey Vivian"),
         (Class::LatinWord, Lang::It) => {
@@ -995,7 +995,7 @@ impl Mocker {
     }
 
     fn date(&mut self, original: &str) -> String {
-        if !written_dates(original).is_empty() {
+        if !written_dates(original).is_empty() || dates(original).is_empty() && date_in_words(original).is_some() {
             // A date in words (even partly) becomes an ordinary one: otherwise some of the words would stay real.
             let random = Date {
                 day: Some(1 + self.rng.below(28) as u32),

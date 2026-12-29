@@ -522,6 +522,10 @@ fn tokens(text: &str) -> Vec<(Range<usize>, String)> {
         }
         let between: String = chars[a.end..b.start].iter().map(|(c, _)| *c).collect();
         let whole = bytes(&(a.start..b.end));
+        // A hidden place turned into a long row of spaces does not join its neighbours.
+        if between.len() > 4 {
+            continue;
+        }
         if between == "'" {
             out.push((whole, word(a) + "'" + &word(b)));
         } else if between.starts_with(['-', '‐', '¬', '\n'])
@@ -613,10 +617,10 @@ mod tests {
         assert!(s.in_attribute("melnik/мельникова.docx") && !s.in_attribute("10000"));
     }
 
-    /// With everything marked in the corpora hidden, the last check asks only about words that really repeat a secret.
-    #[test]
-    fn questions_about_the_corpora_are_few() {
-        let mut asked = Vec::new();
+    type Marked = (String, Vec<Paragraph>, Package, Vec<Vec<Finding>>);
+
+    fn corpora() -> Vec<Marked> {
+        let mut out = Vec::new();
         for raw in [
             include_str!("../../../tests/fixtures/synthetic/corpus.json"),
             include_str!("../../../tests/fixtures/synthetic/control.json"),
@@ -653,12 +657,55 @@ mod tests {
                     lines.push(text);
                     findings.push(found);
                 }
-                let ps = Package::plain(&lines.iter().map(String::as_str).collect::<Vec<_>>()).paragraphs().unwrap();
-                for (i, r) in exposed(&ps, &findings, &BTreeSet::new()) {
-                    asked.push(format!("{code}: {}", &ps[i].text[r]));
-                }
+                let pkg = Package::plain(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+                out.push((code, pkg.paragraphs().unwrap(), pkg, findings));
+            }
+        }
+        out
+    }
+
+    /// With everything marked in the corpora hidden, the last check asks about nothing.
+    #[test]
+    fn there_are_no_false_questions_about_the_corpora() {
+        let mut asked = Vec::new();
+        for (code, ps, _, findings) in corpora() {
+            for (i, r) in exposed(&ps, &findings, &BTreeSet::new()) {
+                asked.push(format!("{code}: {}", &ps[i].text[r]));
             }
         }
         assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    /// Whatever stops the file is also asked about, so "Hide all" always leads to a file.
+    #[test]
+    fn a_refusal_always_comes_with_a_question() {
+        let mut questions = 0;
+        for (code, ps, pkg, mut findings) in corpora() {
+            // The model missed every third place.
+            let mut n = 0;
+            for list in &mut findings {
+                list.retain(|_| {
+                    n += 1;
+                    n % 3 != 0
+                });
+            }
+            let mut done = false;
+            for round in 0..4 {
+                let h = hide(&pkg, &ps, &findings, 7 + round).unwrap();
+                let asked = exposed(&ps, &findings, &BTreeSet::new());
+                assert!(h.leaks.is_empty() == asked.is_empty(), "{code}: {:?} {asked:?}", h.leaks);
+                questions += asked.len();
+                if asked.is_empty() {
+                    done = true;
+                    break;
+                }
+                for (i, r) in asked {
+                    findings[i].push(Finding { range: r, kind: Kind::Other });
+                    findings[i].sort_by_key(|f| f.range.start);
+                }
+            }
+            assert!(done, "{code}: questions without end");
+        }
+        assert!(questions > 0);
     }
 }
