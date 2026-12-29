@@ -508,7 +508,8 @@ fn is_legal_phrase(kind: Kind, quote: &str) -> bool {
     let open = rules::public(quote);
     // "Bank of Italy" is a name, «Кодекс Украины» is a law.
     let code = ["кодекс", "кодэкс", "codice", "code"].iter().any(|c| quote.to_lowercase().contains(c));
-    if kind == Kind::Org && !open.is_empty() && !code {
+    // «Procura della Repubblica» is an office; a line of capitals made of such words is a heading.
+    if kind == Kind::Org && !code && quote.chars().any(char::is_lowercase) {
         return false;
     }
     let list: Vec<_> = words(quote).into_iter().filter(|w| !open.iter().any(|o| overlaps(&o.range, w))).collect();
@@ -1020,7 +1021,9 @@ fn is_common(word: &str) -> bool {
 fn is_legal_word(word: &str) -> bool {
     const LIST: &str = include_str!("common.txt");
     static STEMS: LazyLock<BTreeSet<String>> = LazyLock::new(|| LIST.split_whitespace().map(stem).collect());
-    STEMS.contains(&stem(word))
+    let known = |w: &str| STEMS.contains(&stem(w));
+    // «DELL'ATTO»: the article does not count.
+    known(word) || word.split_once(['\'', '’']).is_some_and(|(article, w)| article.chars().count() <= 5 && known(w))
 }
 
 /// Capitalised words that nobody marked: in the middle of a sentence, after a colon, two in a row at the start of
@@ -1248,10 +1251,21 @@ mod tests {
     #[test]
     fn headings_and_codes_are_not_names() {
         let t = "Відповідно до ст. 625 Цивільного кодексу України";
-        let fake =
-            vec![(Kind::Other, "Цивільного кодексу України"), (Kind::Other, "ст. 625"), (Kind::Org, "ООО Договор")];
-        let d = detect(&[para(t), para("для ООО Договор")], &mut Fake(fake), |_, _| {});
-        assert_eq!(masked(&[para(t), para("для ООО Договор")], &d), [t, "для #"]);
+        let fake = vec![
+            (Kind::Other, "Цивільного кодексу України"),
+            (Kind::Other, "ст. 625"),
+            (Kind::Org, "ООО Договор"),
+            (Kind::Org, "Procura della Repubblica"),
+        ];
+        let d = detect(
+            &[para(t), para("для ООО Договор"), para("la Procura della Repubblica")],
+            &mut Fake(fake),
+            |_, _| {},
+        );
+        assert_eq!(
+            masked(&[para(t), para("для ООО Договор"), para("la Procura della Repubblica")], &d),
+            [t, "для #", "la #"]
+        );
     }
 
     #[test]
