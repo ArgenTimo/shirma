@@ -139,6 +139,7 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
         finished: None,
         made: vec![],
         tracked: true,
+        reading: String::new(),
     };
     println!("case {}", vault.add(&case, &original)?);
     std::fs::write(output, h.file)?;

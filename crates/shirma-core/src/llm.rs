@@ -154,11 +154,10 @@ impl Server {
         let auth = body.map_or(String::new(), |_| format!("Authorization: Bearer {}\r\n", self.key));
         let body = body.unwrap_or("");
         let length = body.len();
-        write!(
-            s,
+        let whole = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-        )
-        .map_err(io)?;
+        );
+        s.write_all(whole.as_bytes()).map_err(io)?;
         let mut raw = Vec::new();
         let mut part = [0; 8192];
         loop {
@@ -399,9 +398,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for mut s in listener.incoming().flatten() {
-                let mut part = [0; 65536];
-                let n = s.read(&mut part).unwrap_or(0);
-                let status = if part[..n].starts_with(b"GET") { 200 } else { status };
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let (mut asked, mut part) = (Vec::new(), [0; 65536]);
+                // To the end of the request: closing earlier would break the connection for the other side.
+                while let Ok(n @ 1..) = s.read(&mut part) {
+                    asked.extend_from_slice(&part[..n]);
+                }
+                let status = if asked.starts_with(b"GET") { 200 } else { status };
                 let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: 2\r\n\r\n{{}}");
             }
         });

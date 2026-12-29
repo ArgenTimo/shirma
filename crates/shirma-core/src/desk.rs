@@ -3,7 +3,7 @@
 //! The window decides nothing itself, so tests cover the whole journey.
 
 use crate::detect::{self, FindError, Finder, is_capitalised, locate, stem, words};
-use crate::docx::{Package, Paragraph};
+use crate::docx::{DocxError, Package, Paragraph};
 use crate::hide;
 use crate::lang::Lang;
 use crate::layout;
@@ -134,8 +134,7 @@ impl Desk {
 
     /// The only entry point for the window. Whatever happens inside, the window gets an answer.
     pub fn call(&self, command: &str, args: &Value) -> Answer {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.answer(command, args)))
-            .unwrap_or_else(|_| Err(texts::CRASHED.into()))
+        guarded(|| self.answer(command, args))
     }
 
     fn answer(&self, command: &str, args: &Value) -> Answer {
@@ -192,10 +191,15 @@ impl Desk {
         self.vault.case(id).map_err(|_| texts::GONE.to_string())
     }
 
-    fn document(&self, id: &str) -> Result<(Package, Vec<Paragraph>), String> {
+    /// The original, only if the marks and replacements of the case still point at the same places in it.
+    /// Another version may number paragraphs differently, and then data would come back into wrong places.
+    fn document(&self, id: &str, case: &Case) -> Result<(Package, Vec<Paragraph>), String> {
         let data = self.vault.document(id).map_err(|_| texts::GONE.to_string())?;
         let package = Package::read(&data).map_err(|_| texts::GONE.to_string())?;
         let paragraphs = package.paragraphs().map_err(|_| texts::GONE.to_string())?;
+        if !fits(case, &paragraphs) {
+            return Err(texts::OTHER_VERSION.into());
+        }
         Ok((package, paragraphs))
     }
 
@@ -214,7 +218,7 @@ impl Desk {
                     (None, Some(_)) => "waiting",
                     _ => "ready",
                 };
-                json!({"id": id, "title": c.title, "created": c.created, "state": state, "masked": c.masked, "finished": c.finished})
+                json!({"id": id, "title": c.title, "created": c.created, "state": state, "from": c.lang.code(), "masked": c.masked, "finished": c.finished})
             })
             .collect();
         Ok(json!({ "cases": cases }))
@@ -234,7 +238,7 @@ impl Desk {
     fn open(&self, path: &Path) -> Answer {
         let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match extension.as_str() {
-            "docx" | "pdf" => self.start("reading", Job::Read(path.to_path_buf())),
+            "docx" | "docm" | "dotx" | "pdf" => self.start("reading", Job::Read(path.to_path_buf())),
             _ => Err(texts::NOT_WORD.into()),
         }
     }
@@ -254,7 +258,7 @@ impl Desk {
 
     fn review(&self, id: &str) -> Answer {
         let case = self.case(id)?;
-        let (_, ps) = self.document(id)?;
+        let (_, ps) = self.document(id, &case)?;
         let r = &case.review;
         let mut paragraphs = Vec::new();
         for (i, p) in ps.iter().enumerate().filter(|(_, p)| !p.text.trim().is_empty()) {
@@ -294,7 +298,7 @@ impl Desk {
     fn change(&self, id: &str, edit: impl FnOnce(&[Paragraph], &mut Review)) -> Answer {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
-        let (_, ps) = self.document(id)?;
+        let (_, ps) = self.document(id, &case)?;
         let before = case.review.clone();
         edit(&ps, &mut case.review);
         if case.review != before {
@@ -342,7 +346,7 @@ impl Desk {
         if !case.review.doubts.is_empty() {
             return Err(texts::DOUBTS_LEFT.into());
         }
-        let (package, ps) = self.document(id)?;
+        let (package, ps) = self.document(id, &case)?;
         let seed = u64::from_str_radix(id, 16).unwrap_or(0);
         let mut h = hide::hide_allowing(&package, &ps, &case.review.findings, seed, &case.review.allowed)
             .map_err(|_| texts::NOT_HIDDEN.to_string())?;
@@ -441,7 +445,7 @@ impl Desk {
     // ------------------------------------------------------------ restore
 
     fn translated(&self, data: Vec<u8>, args: &Value) -> Answer {
-        Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| texts::NOT_WORD.to_string())?;
+        Package::read(&data).and_then(|p| p.paragraphs()).map_err(not_word)?;
         self.start("matching", Job::Match { data, case: args["id"].as_str().map(str::to_string) })
     }
 
@@ -476,8 +480,8 @@ impl Desk {
             held.as_ref().filter(|(h, _)| h == id).map(|(_, d)| d.clone())
         };
         let data = data.ok_or(texts::PICK_AGAIN)?;
-        let sent = Package::read(&data).map_err(|_| texts::NOT_WORD.to_string())?;
-        let (package, ps) = self.document(id)?;
+        let sent = Package::read(&data).map_err(not_word)?;
+        let (package, ps) = self.document(id, &case)?;
         let (to, list) = case.spellings.clone().ok_or(texts::GONE)?;
         if case.replacements.is_empty() {
             return Err(texts::REVIEW_CHANGED.into());
@@ -508,6 +512,33 @@ impl Desk {
             json!({"path": path, "missing": missing, "leftovers": r.leftovers, "frame": r.mode == Mode::Frame, "count": case.replacements.len()}),
         )
     }
+}
+
+fn guarded(work: impl FnOnce() -> Answer) -> Answer {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err(texts::CRASHED.into()))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn not_word(e: DocxError) -> String {
+    if matches!(e, DocxError::Encrypted) { texts::WORD_PASSWORD } else { texts::NOT_WORD }.into()
+}
+
+/// The texts of all paragraphs in one number, to notice that a document is read differently than before.
+fn reading(ps: &[Paragraph]) -> String {
+    let all: Vec<u8> = ps.iter().flat_map(|p| p.text.bytes().chain([0xff])).collect();
+    print(&all)
+}
+
+fn fits(case: &Case, ps: &[Paragraph]) -> bool {
+    let place = |i: usize, r: &Range<usize>| ps.get(i).and_then(|p| p.text.get(r.clone()));
+    let r = &case.review;
+    // The command line makes cases without marks.
+    (r.findings.is_empty() || r.findings.len() == ps.len())
+        && (case.reading.is_empty() || case.reading == reading(ps))
+        && case.replacements.iter().all(|x| place(x.paragraph, &x.range) == Some(x.original.as_str()))
+        && r.findings.iter().enumerate().all(|(i, list)| list.iter().all(|f| place(i, &f.range).is_some()))
+        && r.doubts.iter().all(|(i, d)| place(*i, d).is_some())
+        && r.unchecked.iter().all(|u| u.end <= ps.len())
 }
 
 /// Reads the file a person has chosen.
@@ -927,7 +958,7 @@ impl Worker {
         let pdf = data.starts_with(b"%PDF") || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let Converted { file: data, seen, unclear } =
             if pdf { self.convert_pdf(&data)? } else { Converted { file: data, seen: vec![], unclear: vec![] } };
-        let ps = Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| texts::NOT_WORD.to_string())?;
+        let ps = Package::read(&data).and_then(|p| p.paragraphs()).map_err(not_word)?;
         if ps.iter().all(|p| p.text.trim().is_empty()) {
             return Err(texts::NO_TEXT.into());
         }
@@ -970,6 +1001,7 @@ impl Worker {
             finished: None,
             made: vec![],
             tracked: true,
+            reading: reading(&ps),
         };
         self.store(data, case)
     }
@@ -1037,8 +1069,8 @@ impl Worker {
 
     /// Finds which document this translation belongs to and prepares the table of spellings.
     fn find_case(&mut self, data: Vec<u8>, chosen: Option<String>) -> Result<String, String> {
-        let sent = Package::read(&data).map_err(|_| texts::NOT_WORD.to_string())?;
-        let to = restore::translation_language(&sent).map_err(|_| texts::NOT_WORD.to_string())?;
+        let sent = Package::read(&data).map_err(not_word)?;
+        let to = restore::translation_language(&sent).map_err(not_word)?;
         let mut best: Option<(f32, String, Case)> = None;
         for (id, case) in self.vault.list().map_err(|_| texts::GONE.to_string())? {
             if case.replacements.is_empty() || chosen.as_ref().is_some_and(|c| *c != id) {
@@ -1292,7 +1324,8 @@ mod tests {
         for secret in ["Минск", "Зуев", "Ромашка", "187 500", "14.03.2024"] {
             assert!(!masked.concat().contains(secret), "{secret}: {masked:?}");
         }
-        assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "waiting");
+        let home = t.ok("home", json!({}));
+        assert_eq!((&home["cases"][0]["state"], &home["cases"][0]["from"]), (&json!("waiting"), &json!("ru")));
 
         // A "translation": ordinary words in Italian, mocks as they are.
         let sent: Vec<String> = masked
@@ -1479,6 +1512,54 @@ mod tests {
         assert!(!file.exists() && !again.exists() && home["message"].as_str().unwrap().contains("прежней версии"));
     }
 
+    #[test]
+    fn a_document_that_reads_differently_now_is_never_filled_in() {
+        let t = table("reading");
+        let id = t.open(&["Город Минск, Зуев Игорь Павлович", "Удостоверил нотариус"]);
+        t.ok("keep_all", json!({ "id": id }));
+        let masked = lines(&t.ok("save", json!({ "id": id }))["path"]).join("\n");
+        t.ok("pasted", json!({"text": masked.replace("Удостоверил", "Autenticato dal"), "id": id}));
+        t.wait();
+        let good = t.desk.case(&id).unwrap();
+        let refused = |change: &dyn Fn(&mut Case)| {
+            let mut case = good.clone();
+            // As in earlier versions, which did not record how the document was read.
+            case.reading.clear();
+            change(&mut case);
+            t.desk.update(&id, &case).unwrap();
+            for command in ["review", "finish", "hide_all"] {
+                let answer = t.desk.call(command, &json!({ "id": id }));
+                assert_eq!(answer, Err(texts::OTHER_VERSION.to_string()), "{command}");
+            }
+        };
+        refused(&|c| c.replacements[0].paragraph = 1);
+        refused(&|c| c.replacements[0].paragraph = 99);
+        refused(&|c| c.replacements[0].range = 1..4);
+        refused(&|c| c.review.findings.insert(0, vec![]));
+        refused(&|c| c.review.doubts.push((0, 1..900)));
+        refused(&|c| c.review.unchecked.push(0..3));
+        refused(&|c| c.reading = "other".into());
+        t.desk.update(&id, &good).unwrap();
+        t.ok("finish", json!({ "id": id }));
+    }
+
+    #[test]
+    fn word_files_of_other_kinds_and_with_a_password() {
+        let t = table("kinds");
+        for name in ["a.docm", "a.dotx", "A.DOCX"] {
+            let path = t.dir.join(name);
+            write_doc(&path, &["Город Минск"]);
+            t.ok("open", json!({ "path": path }));
+            assert_eq!(t.wait()["state"], "ready", "{name}");
+        }
+        assert_eq!(t.desk.call("open", &json!({"path": "a.doc"})), Err(texts::NOT_WORD.to_string()));
+        let path = t.dir.join("secret.docx");
+        std::fs::write(&path, [0xD0, 0xCF, 0x11, 0xE0, 0, 0]).unwrap();
+        t.ok("open", json!({ "path": path }));
+        assert_eq!(t.wait()["message"], texts::WORD_PASSWORD);
+        assert_eq!(t.desk.call("translated", &json!({ "path": path })), Err(texts::WORD_PASSWORD.to_string()));
+    }
+
     /// Short names and numbers are the easiest to hit by chance.
     #[test]
     fn saving_never_ends_with_nothing_to_ask() {
@@ -1646,9 +1727,10 @@ mod tests {
         let id = t.open(&["Город Минск"]);
         // A case whose marks do not match the document: the window must still get an answer.
         let mut case = t.desk.case(&id).unwrap();
-        case.review.findings.clear();
+        case.review.findings.push(vec![]);
         t.desk.update(&id, &case).unwrap();
-        assert_eq!(t.desk.call("review", &json!({ "id": id })), Err(texts::CRASHED.to_string()));
+        assert_eq!(t.desk.call("review", &json!({ "id": id })), Err(texts::OTHER_VERSION.to_string()));
+        assert_eq!(guarded(|| panic!("test")), Err(texts::CRASHED.to_string()));
         t.ok("home", json!({}));
     }
 

@@ -80,6 +80,9 @@ pub struct Case {
     /// False for a case of an earlier version, which remembered only the last files.
     #[serde(default)]
     pub tracked: bool,
+    /// How the original was read when the marks were made. Empty in cases of earlier versions.
+    #[serde(default)]
+    pub reading: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +378,7 @@ mod tests {
             finished: None,
             made: vec![],
             tracked: true,
+            reading: String::new(),
         }
     }
 

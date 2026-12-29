@@ -94,7 +94,11 @@ fn call(office: State<'_, Office>, command: String, args: Value) -> Result<Value
 
 #[tauri::command(async)]
 fn pick(app: tauri::AppHandle) -> Option<PathBuf> {
-    let dialog = app.dialog().file().add_filter(texts::OPEN_FILTER, &["docx", "pdf"]);
+    let mut dialog = app.dialog().file().add_filter(texts::OPEN_FILTER, &["docx", "docm", "dotx", "pdf"]);
+    // Without a parent the dialog may open behind the window.
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
     dialog.blocking_pick_file().and_then(|f| f.into_path().ok())
 }
 
