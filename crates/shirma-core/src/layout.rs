@@ -3,6 +3,7 @@
 //! The goal is easy editing in Word and a look close to the original. No floating frames: translations overflow them.
 
 use crate::docx::Package;
+use crate::ocr::superscript;
 use crate::pdf::{Glyph, Page, Rect};
 use crate::xml::escape;
 use std::fmt::Write;
@@ -94,6 +95,7 @@ impl Line {
 /// A Word document from PDF pages.
 pub fn document(pages: &[Page]) -> Package {
     let mut pages: Vec<Page> = pages.to_vec();
+    pages.iter_mut().for_each(|p| footnote_marks(&mut p.glyphs));
     let numbered = take_page_numbers(&mut pages);
     let header = take_repeated(&mut pages);
     let mut out: Vec<Sheet> = Vec::new();
@@ -369,6 +371,30 @@ fn fill_blanks(glyphs: &mut Vec<Glyph>, lines: &[Rect]) {
         }
     }
     glyphs.extend(added);
+}
+
+/// A small raised digit becomes «¹» in the line of its neighbour: «27 845,60²» must not turn into another sum.
+fn footnote_marks(glyphs: &mut [Glyph]) {
+    for i in 0..glyphs.len() {
+        // No mark starts with a zero.
+        let first = i.checked_sub(1).is_none_or(|p| !"¹²³⁴⁵⁶⁷⁸⁹".contains(glyphs[p].ch));
+        if !glyphs[i].ch.is_ascii_digit() || glyphs[i].ch == '0' && first {
+            continue;
+        }
+        let near = |n: usize| {
+            let (g, own) = (glyphs.get(n)?, &glyphs[i]);
+            let room = (own.left - g.right).max(g.left - own.right);
+            let rise = (g.base - own.base) / g.size;
+            (own.size < 0.8 * g.size && room < 0.35 * g.size && (0.12..0.8).contains(&rise)).then_some((g.base, g.size))
+        };
+        // Neighbours on the sheet are neighbours in the file; a mark of several digits is reached one by one.
+        let (Some((base, size)), Some(mark)) =
+            (i.checked_sub(1).and_then(near).or_else(|| (1..4).find_map(|n| near(i + n))), superscript(glyphs[i].ch))
+        else {
+            continue;
+        };
+        glyphs[i] = Glyph { ch: mark, base, size, ..glyphs[i].clone() };
+    }
 }
 
 fn lines(glyphs: &[Glyph]) -> Vec<Line> {
@@ -1026,6 +1052,22 @@ mod tests {
         put(&mut p, 50.0, 100.0, "далее  Продавец");
         put(&mut p, 80.0, 100.0, "«");
         assert_eq!(texts(&[p]), ["далее «Продавец"]);
+    }
+
+    #[test]
+    fn a_footnote_mark_is_not_a_part_of_the_sum() {
+        // An ordinary rise and a high one, a mark of two digits.
+        for rise in [2.0, 5.0] {
+            let mut p = sheet();
+            put(&mut p, 50.0, 100.0, "Сумма 27 845,60");
+            let end = p.glyphs.len();
+            put(&mut p, 125.0, 100.0 - rise, "12");
+            for g in &mut p.glyphs[end..] {
+                g.size = 6.0;
+            }
+            put(&mut p, 140.0, 100.0, "рублей");
+            assert_eq!(texts(&[p]), ["Сумма 27 845,60¹² рублей"]);
+        }
     }
 
     #[test]

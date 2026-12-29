@@ -299,7 +299,14 @@ fn shaky(word: &[Letter]) -> bool {
 fn suspicious(glyphs: &[Glyph]) -> bool {
     let words: Vec<String> = glyphs
         .chunk_by(|_, next| !next.gap)
-        .map(|w| w.iter().map(|g| g.ch).collect::<String>().trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .map(|w| {
+            w.iter()
+                .map(|g| g.ch)
+                .filter(|&c| plain_digit(c).is_none())
+                .collect::<String>()
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_string()
+        })
         .collect();
     let date = |w: &String| {
         let signs: Vec<char> = w.chars().filter(|c| !c.is_ascii_digit()).collect();
@@ -426,7 +433,10 @@ impl Eyes {
             count += shown;
             if shown > 0 {
                 doubt |= line.letters.split(|l| l.ch == ' ').any(shaky);
-                let row = place(&picture, &area, line.letters);
+                let mut row = place(&picture, &area, line.letters);
+                if russian {
+                    number_sign(&mut row.glyphs);
+                }
                 doubt |= suspicious(&row.glyphs);
                 rows.push(row);
             }
@@ -801,6 +811,7 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
     let shown: Vec<f32> = letters.iter().filter(|l| l.ch != ' ').map(|l| l.at).collect();
     let mut glyphs: Vec<Glyph> = Vec::new();
     let mut gap = true;
+    let mut foot = base;
     for letter in letters {
         if letter.ch == ' ' {
             gap = true;
@@ -825,6 +836,22 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
         let (from, to) = ((before * width) as usize, ((after * width) as usize).min(empty.len()));
         let full = |c: &usize| !empty[*c];
         let (from, to) = ((from..to).find(full).unwrap_or(from), (from..to).rfind(full).map_or(to, |c| c + 1));
+        let own: Vec<usize> =
+            (y0..y1).filter(|&y| (x0 + from..x0 + to).filter(|&x| picture.grey(x, y) < ink).count() > 1).collect();
+        let (first, last) = (own.first().copied().unwrap_or(0), own.last().copied().unwrap_or(0));
+        // A footnote mark is small and stands above the bottom of the line and of the letter before it: in a photo
+        // the whole end of a line may be higher.
+        let raised = letter.ch.is_ascii_digit()
+            && i > 0
+            && !gap
+            && glyphs[i - 1].ch.is_alphanumeric()
+            && last > 0
+            && base.min(foot) - last as f32 > 0.24 * size
+            && ((last - first) as f32) < 0.6 * size;
+        if !raised {
+            foot = if last > 0 { last as f32 } else { base };
+        }
+        let ch = if raised { superscript(letter.ch).unwrap_or(letter.ch) } else { letter.ch };
         let (mut left, right) = ((x0 + from) as f32 / SCALE, (x0 + to) as f32 / SCALE);
         // `layout` judges spaces by position on the sheet, so positions are adjusted to the decision already made.
         if let Some(last) = glyphs.last_mut() {
@@ -833,7 +860,7 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
             left = if gap { left.max(middle + half) } else { middle };
         }
         glyphs.push(Glyph {
-            ch: letter.ch,
+            ch,
             left,
             right: right.max(left),
             base: base / SCALE,
@@ -844,8 +871,10 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
             gap: std::mem::take(&mut gap),
         });
     }
+    only_marks(&mut glyphs);
     one_mark(&mut glyphs);
     one_alphabet(&mut glyphs);
+    one_dash(&mut glyphs);
     Row { glyphs, size: size / SCALE }
 }
 
@@ -872,6 +901,76 @@ fn twin(ch: char, to_latin: bool) -> Option<char> {
         let (from, to) = if to_latin { (cyr, lat) } else { (lat, cyr) };
         from.chars().position(|c| c == ch).and_then(|i| to.chars().nth(i))
     })
+}
+
+const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+
+/// The footnote mark of this digit: it stays apart from the number or the word before it.
+pub fn superscript(digit: char) -> Option<char> {
+    RAISED.chars().nth(digit.to_digit(10)? as usize)
+}
+
+fn plain_digit(mark: char) -> Option<char> {
+    RAISED.chars().position(|c| c == mark).and_then(|n| char::from_digit(u32::try_from(n).ok()?, 10))
+}
+
+/// A mark has one or two digits, does not start with a zero and ends the word. Anything else is a mistake of
+/// measuring, and the digits stay ordinary.
+fn only_marks(glyphs: &mut [Glyph]) {
+    let mut from = 0;
+    while from < glyphs.len() {
+        let run = glyphs[from..].iter().take_while(|g| plain_digit(g.ch).is_some()).count();
+        let next = glyphs.get(from + run);
+        let ends = next.is_none_or(|g| g.gap || !g.ch.is_alphanumeric() && !",.-–/".contains(g.ch))
+            || next.is_some_and(|g| ",.".contains(g.ch))
+                && glyphs.get(from + run + 1).is_none_or(|g| g.gap || !g.ch.is_ascii_digit());
+        if run > 2 || !ends || run > 0 && glyphs[from].ch == '⁰' {
+            for g in &mut glyphs[from..from + run] {
+                g.ch = plain_digit(g.ch).unwrap_or(g.ch);
+            }
+        }
+        from += run.max(1);
+    }
+}
+
+/// «684–07-91»: one number has the same dashes everywhere.
+fn one_dash(glyphs: &mut [Glyph]) {
+    for word in glyphs.chunk_by_mut(|_, next| !next.gap) {
+        let between = |w: &[Glyph], i: usize| {
+            i > 0 && w[i - 1].ch.is_ascii_digit() && w.get(i + 1).is_some_and(|g| g.ch.is_ascii_digit())
+        };
+        if (0..word.len()).any(|i| word[i].ch == '-' && between(word, i)) {
+            for i in 0..word.len() {
+                if matches!(word[i].ch, '–' | '—') && between(word, i) {
+                    word[i].ch = '-';
+                }
+            }
+        }
+    }
+}
+
+/// «No 47»: the model has seen the sign «№». In a line of Latin text the letters are left as they are.
+fn number_sign(glyphs: &mut Vec<Glyph>) {
+    let own = glyphs.iter().filter(|g| cyrillic(g.ch)).count();
+    let other = glyphs.iter().filter(|g| g.ch.is_alphabetic() && !cyrillic(g.ch)).count();
+    if other > own + 2 {
+        return;
+    }
+    let mut i = 0;
+    while i + 2 < glyphs.len() {
+        let start = i == 0 || glyphs[i].gap || !glyphs[i - 1].ch.is_alphanumeric();
+        if start
+            && glyphs[i].ch == 'N'
+            && "oо".contains(glyphs[i + 1].ch)
+            && !glyphs[i + 1].gap
+            && glyphs[i + 2].ch.is_ascii_digit()
+        {
+            glyphs[i].ch = '№';
+            glyphs[i].right = glyphs[i + 1].right;
+            glyphs.remove(i + 1);
+        }
+        i += 1;
+    }
 }
 
 /// «Соф’'я»: the model sometimes sees one apostrophe twice.
@@ -1063,6 +1162,47 @@ mod tests {
             }
         }
         assert_eq!(rulings(&mut p).len(), 1);
+    }
+
+    #[test]
+    fn dashes_and_the_number_sign_are_restored() {
+        let dash = |t: &str| {
+            let mut g = row(t);
+            one_dash(&mut g);
+            g.iter().map(|g| g.ch).collect::<String>()
+        };
+        let marks = |t: &str| {
+            let mut g = row(t);
+            only_marks(&mut g);
+            g.iter().map(|g| g.ch).collect::<String>()
+        };
+        assert_eq!((marks("рублей¹,"), marks("60¹²")), ("рублей¹,".into(), "60¹²".into()));
+        assert_eq!((marks("3⁰⁸¹⁹⁴⁶"), marks("27²,60")), ("3081946".into(), "272,60".into()));
+        assert_eq!((dash("684–07-91"), dash("2024–2025")), ("684-07-91".into(), "2024–2025".into()));
+        assert_eq!(dash("5–7 63-19"), "5–763-19");
+        let sign = |t: &str| {
+            let mut g = row(t);
+            number_sign(&mut g);
+            g.iter().map(|g| g.ch).collect::<String>()
+        };
+        assert_eq!((sign("Договор No 47"), sign("No47")), ("Договор№47".into(), "№47".into()));
+        assert_eq!((sign("Agreement No 47"), sign("No. KH27")), ("AgreementNo47".into(), "No.KH27".into()));
+    }
+
+    #[test]
+    fn a_raised_digit_is_a_mark() {
+        let mut p = Picture::blank(200, 40);
+        let mut bar = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+            for y in ys {
+                xs.clone().for_each(|x| p.data[(y * 200 + x) * 3..][..3].fill(0));
+            }
+        };
+        (0..4).for_each(|i| bar(20 + i * 20..30 + i * 20, 10..32));
+        bar(100..106, 6..19);
+        let area = Rect { left: 10.0, top: 2.0, right: 116.0, bottom: 38.0 };
+        let letters = [15.0, 35.0, 55.0, 75.0, 93.0].iter().zip("50,02".chars());
+        let letters = letters.map(|(x, ch)| Letter { ch, sure: 1.0, at: x / 106.0 }).collect();
+        assert_eq!(place(&p, &area, letters).glyphs.iter().map(|g| g.ch).collect::<String>(), "50,0²");
     }
 
     #[test]
