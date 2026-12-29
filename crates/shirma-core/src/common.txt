@@ -41,3 +41,6 @@ description balance paid card transfer opening closing period salary act code am
 получено отримано видано надано атрымана выдадзена подписал подписано підписано падпісаў принял прийняв прыняў гражданин громадянин грамадзянін свидетель адвокат судья суддя суддзя нотариус нотаріус натарыус врач лікар урач секретарь секретар сакратар
 received issued signed notary judge doctor witness presence firmato rilasciato notaio giudice medico avvocato testimone
 кодэкс працоўны працоўнага цивільний цивільного сімейний кримінальний codice civile penale procedura статут статута società casellario приватний
+плата разлік перадача ключ ключоў парадак канцылярыя обязательство обеспечение передача возврат канцелярия займ персональні персональных данных
+відповідальні особи асобы прысутныя розрахунків спадщина спадщину право закон обеспечение statement truth witness statement
+parte promittente venditrice acquirente catasto fabbricati causale importo scadenza transfer automobile автомобіля транспортний засіб

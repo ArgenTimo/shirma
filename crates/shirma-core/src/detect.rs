@@ -167,6 +167,19 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
                 .filter(|r| is_data(&p.text[r.clone()]))
                 .map(|range| Finding { range, kind: Kind::Org }),
         );
+        // «медицинский центр «Озёрный»»: a name in quotation marks after an ordinary word.
+        found.extend(
+            rules::quoted(&p.text)
+                .into_iter()
+                .filter(|r| {
+                    let all = words(&p.text[r.clone()]);
+                    all.iter().any(|w| {
+                        let word = &p.text[r.clone()][w.clone()];
+                        is_data(word) && !is_common(word)
+                    })
+                })
+                .map(|range| Finding { range, kind: Kind::Org }),
+        );
         let public = rules::public(&p.text);
         found = found.into_iter().flat_map(|f| without_public(&p.text, f, &public)).collect();
         let by = |ranges: Vec<Range<usize>>, kind| ranges.into_iter().map(move |range| Finding { range, kind });
@@ -175,6 +188,14 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
         found.extend(by(rules::numerals(&p.text), Kind::Amount));
         let titled = rules::titled(&p.text).into_iter().filter(|(_, name)| is_data(&p.text[name.clone()]));
         found.extend(titled.map(|(range, _)| Finding { range, kind: Kind::Person }));
+        let signed = rules::initialled(&p.text).into_iter().filter(|r| {
+            words(&p.text[r.clone()])
+                .into_iter()
+                .map(|w| &p.text[r.clone()][w])
+                .all(|w| is_data(w) && !is_legal_word(w))
+        });
+        found.extend(signed.map(|range| Finding { range, kind: Kind::Person }));
+        found.extend(by(rules::places(&p.text), Kind::City));
         let pairs = with_patronymic(&p.text, &found);
         found.extend(pairs.into_iter().map(|range| Finding { range, kind: Kind::Person }));
         let posts: Vec<Finding> = rules::posts(&p.text)
@@ -183,6 +204,13 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
             .map(|range| Finding { range, kind: Kind::Position })
             .collect();
         found.extend(posts);
+        // «Gubbio (PG)»: the province gives the place away.
+        let provinces: Vec<Finding> = found
+            .iter()
+            .filter(|f| matches!(f.kind, Kind::City | Kind::Address))
+            .filter_map(|f| province_after(&p.text, f.range.end).map(|range| Finding { range, kind: Kind::City }))
+            .collect();
+        found.extend(provinces);
         let initials: Vec<Finding> = found
             .iter()
             .filter(|f| f.kind == Kind::Person)
@@ -322,7 +350,11 @@ fn ask(finder: &mut dyn Finder, text: &str, splits: u8) -> Result<Vec<(Kind, Str
     }
 }
 
-const ROLES: [&str; 137] = [
+const ROLES: [&str; 141] = [
+    "бакі",
+    "сторони",
+    "наймадавец",
+    "спадкодавець",
     "наймальнік",
     "работнік",
     "працаўнік",
@@ -746,10 +778,12 @@ pub(crate) fn stem(word: &str) -> String {
     if !is_cyrillic(&w) {
         return w;
     }
-    const ENDINGS: [&str; 45] = [
-        "ого", "его", "ому", "ему", "ыми", "ими", "ьмі", "ой", "ей", "ою", "ею", "ым", "им", "ім", "ом", "ем", "ам",
-        "ям", "ах", "ях", "ов", "ый", "ий", "ая", "яя", "ую", "юю", "ої", "ій", "ою", "ия", "ию", "ии", "ія", "ію",
-        "а", "я", "у", "ю", "е", "и", "ы", "і", "о", "ь",
+    // Longer ones first.
+    const ENDINGS: [&str; 65] = [
+        "ієві", "ого", "его", "ому", "ему", "ыми", "ими", "ьмі", "ага", "яга", "аму", "яму", "еем", "аем", "ием",
+        "ієм", "ією", "еві", "ові", "єві", "ой", "ей", "ою", "ею", "ым", "им", "ім", "ом", "ем", "ам", "ям", "ах",
+        "ях", "ов", "ый", "ий", "ая", "яя", "ую", "юю", "ої", "ій", "ия", "ию", "ии", "ія", "ію", "ай", "яй", "ыя",
+        "ея", "єм", "єю", "ії", "а", "я", "у", "ю", "е", "и", "ы", "і", "о", "ь", "й",
     ];
     for e in ENDINGS {
         if let Some(s) = w.strip_suffix(e)
@@ -848,6 +882,13 @@ fn loose_words(text: &str) -> Vec<(Range<usize>, String)> {
             w.push(if c.is_alphabetic() { c } else { '\'' });
         } else {
             open = false;
+        }
+    }
+    // "Ostrevant's": the ending is not a part of the name.
+    for (r, w) in &mut out {
+        if !is_cyrillic(w) && w.chars().count() > 4 && w.ends_with("'s") {
+            r.end -= text[r.clone()].char_indices().rev().nth(1).map_or(0, |(i, _)| r.len() - i);
+            w.truncate(w.len() - 2);
         }
     }
     let mut broken = Vec::new();
@@ -974,6 +1015,12 @@ fn merge(text: &str, rules: Vec<Finding>, model: Vec<Finding>) -> Vec<Finding> {
         }
     }
     out
+}
+
+fn province_after(text: &str, end: usize) -> Option<Range<usize>> {
+    static PROVINCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s?\(([A-Z]{2})\)").expect("valid rule"));
+    let code = PROVINCE.captures(&text[end..])?.get(1)?.range();
+    Some(end + code.start..end + code.end)
 }
 
 /// A post right before a name («Ректор Стецюк», «amministratrice unica la signora Rossi») or after it and a comma.
@@ -1266,6 +1313,46 @@ mod tests {
             masked(&[para(t), para("для ООО Договор"), para("la Procura della Repubblica")], &d),
             [t, "для #", "la #"]
         );
+    }
+
+    #[test]
+    fn names_in_belarusian_and_ukrainian_cases_are_one_name() {
+        for (a, b) in [
+            ("Шпакоўская", "Шпакоўскай"),
+            ("Цімафей", "Цімафея"),
+            ("Сергей", "Сергеем"),
+            ("Николай", "Николая"),
+            ("Соломія", "Соломії"),
+            ("Юрій", "Юрієві"),
+        ] {
+            assert_eq!(stem(a), stem(b), "{a} {b}");
+        }
+        let ps = [
+            "Dr. L. V. Ostrevant came",
+            "I confirmed Ostrevant's promise",
+            "у цэнтры «Зёлкавы Гай» і",
+            "далей «Бакі»",
+            "a Gubbio (PG), via",
+        ];
+        let ps = ps.map(para);
+        let d = detect(&ps, &mut Fake(vec![(Kind::Person, "Ostrevant"), (Kind::City, "Gubbio")]), |_, _| {});
+        let want = ["# came", "I confirmed #'s promise", "у цэнтры # і", "далей «Бакі»", "a # (#), via"];
+        assert_eq!(masked(&ps, &d), want);
+    }
+
+    #[test]
+    fn initials_and_places_do_not_need_the_model() {
+        let ps = [
+            "Жабриков Н.С.",
+            "підпис О. М. Жовтобрюх, далі",
+            "Покупатель А. Б.",
+            "157440, Костромская обл., г. Старая Крушня",
+            "в 2016 г. Цена и 54 кв. м. Пол",
+        ];
+        let ps = ps.map(para);
+        let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
+        let want = ["#", "підпис #, далі", "Покупатель А. Б.", "#, # обл., г. #", "в # г. Цена и # кв. м. Пол"];
+        assert_eq!(masked(&ps, &d), want);
     }
 
     #[test]

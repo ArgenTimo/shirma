@@ -83,7 +83,18 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         // Codice fiscale, Belarusian personal number, a passport of two letters and digits.
         (Kind::DocNumber, re(r"\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b")),
         (Kind::DocNumber, re(r"\b\d{7}[A-ZА-Я]\d{3}[A-ZА-Я]{2}\d\b")),
+        // A series before the number: «серії І-ЖЛ № 582039».
+        (
+            Kind::DocNumber,
+            re(
+                r"(?i:сери[яию]|серы[яіюй]|сері[яїює])[ \u{a0}]+(?P<v>[\p{Lu}\d][\p{Lu}\d-]{0,6}[ \u{a0}]*(?:№|N)?[ \u{a0}]*\d{4,9})\b",
+            ),
+        ),
         (Kind::DocNumber, re(r"\b[A-ZА-ЯІ]{2}[ \u{a0}№]{0,3}\d{6,7}\b")),
+        (Kind::DocNumber, re(r"\b[А-ЯІЇЄҐ]{3}[ \u{a0}]\d{6}\b")),
+        // Number plates: «ВІ 6042 КЕ», «М 318 ОР 44».
+        (Kind::DocNumber, re(r"\b[A-ZА-ЯІЇЄ]{2}[ \u{a0}]?\d{4}[ \u{a0}]?[A-ZА-ЯІЇЄ]{2}\b")),
+        (Kind::DocNumber, re(r"\b[A-ZА-Я][ \u{a0}]\d{3}[ \u{a0}][A-ZА-Я]{2}[ \u{a0}]\d{2,3}\b")),
         (Kind::DocNumber, re(r"\b\d{2} ?\d{2} ?\d{6}\b")),
         (Kind::Amount, re(r"\b\d{1,3}(?:[ \u{a0}\u{202f}.,'’]\d{3})+(?:[.,]\d{1,2})?\b")),
         (Kind::Amount, re(r"\b\d+[.,]\d{2}\b")),
@@ -91,7 +102,8 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
 });
 
 /// Any word with a digit. The last line of defence.
-static ANY_DIGIT: LazyLock<Regex> = LazyLock::new(|| re(r"[\p{L}\d]*\d(?:[\p{L}\d]|[./\\:_-][\p{L}\d]|,\d)*"));
+static ANY_DIGIT: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:\b\p{Lu}[\p{Lu}\d]{0,7}[-/])*[\p{L}\d]*\d(?:[\p{L}\d]|[./\\:_-][\p{L}\d]|,\d)*"));
 
 /// Organisations with a legal form or in quotes, and agencies with a place name.
 static ORGS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -149,7 +161,7 @@ pub fn numerals(text: &str) -> Vec<Range<usize>> {
     static MONEY: LazyLock<Regex> = LazyLock::new(|| {
         let [w, en, it] = NUMERAL;
         re(&format!(
-            r"(?i)\b(?P<v>{w}|{en}|{it}|mille|uno|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|undici|\p{{L}}+dici|dicia\p{{L}}+)\s+(?:di\s+)?(?:белорусск\p{{L}}+\s+|беларуск\p{{L}}+\s+)?(?:руб|евро|еўра|євро|доллар|даляр|долар|грив|грыў|копе|злот|лей|лев|франк|фунт|юан|тенге|euro|pound|dollar|rubl|frank|franc|zlot|złot|lir|dollari|rubli|sterlin)"
+            r"(?i)\b(?P<v>{w}|{en}|{it}|mille|uno|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|undici|\p{{L}}+dici|dicia\p{{L}}+)\s+(?:di\s+)?(?:белорусск\p{{L}}+\s+|беларуск\p{{L}}+\s+)?(?:руб|евро|еўра|євро|доллар|даляр|долар|грив|грыў|копе|капе|копі|копій|злот|лей|лев|франк|фунт|юан|тенге|euro|pound|dollar|rubl|frank|franc|zlot|złot|lir|dollari|rubli|sterlin)"
         ))
     });
     let money = MONEY.captures_iter(text).filter_map(|c| c.name("v")).map(|m| m.range());
@@ -179,7 +191,7 @@ pub fn written_dates(text: &str) -> Vec<Range<usize>> {
 pub fn posts(text: &str) -> Vec<Range<usize>> {
     static POSTS: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"(?i)\b(?:(?:генеральн|главн|исполнительн|галоўн|генеральн|головн|виконавч)\p{L}{2,3}\s+)?(?:директор|дырэктар|ректор|рэктар|декан|дэкан|бухгалтер|председател|начальник|начальнік|старшын|заведующ|загадчык|завідувач)\p{L}{0,3}\b|\b(?:(?:managing|finance|general|executive)\s+)?(?:director|manager|chairman|chairwoman)\b|\b(?:amministrat(?:ore|rice)(?:\s+(?:unic[oa]|delegat[oa]))?|direttor[ei](?:\s+generale)?|direttrice(?:\s+generale)?|presidente|rettore|rettrice)\b",
+            r"(?i)\b(?:(?:генеральн|главн|исполнительн|галоўн|головн|виконавч|комерційн|коммерческ|камерцыйн|старш|ведущ|вядуч|провідн)\p{L}{2,3}\s+)?(?:(?:директор|дырэктар|ректор|рэктар|декан|дэкан|бухгалт[еа]р|председател|начальни[кцч]|начальні[кцч]|старшын|заведующ|загадчы[кц]|завідувач|секретар|сакратар|адвокат|адвакат|инженер|інженер|інжынер|механик|механік|специалист|спеціаліст|спецыяліст|м(?:а|ай)стар|мастер|майст[еа]?р|менеджер|юрист|юрыст)\p{L}{0,3}(?:-\p{L}+)?(?:\s+(?:по\s+\p{Ll}+|па\s+\p{Ll}+|з\s+\p{Ll}+|суд\p{Ll}+\s+(?:заседания|пасяджэння|засідання)|склад[ау]|участка|дільниці|отдела|аддзела|відділу|отделения|аддзялення|відділення|филиала|філіяла|філії))?)\b|\b(?:(?:managing|finance|general|executive|sales|warehouse|office)\s+)?(?:director|manager|partner|supervisor|chairman|chairwoman)\b|\b(?:amministrat(?:ore|rice)(?:\s+(?:unic[oa]|delegat[oa]))?|direttor[ei](?:\s+generale)?|direttrice(?:\s+generale)?|presidente|rettore|rettrice)\b",
         )
     });
     POSTS.find_iter(text).map(|m| m.range()).collect()
@@ -191,7 +203,7 @@ pub fn posts(text: &str) -> Vec<Range<usize>> {
 pub fn titled(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
     static TITLED: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"\b(?:(?P<en>(?:Mr|Mrs|Ms|Miss)\b\.?)|(?:[Ss]ig\.(?:\s?ra|na)?|[Ss]ignor[ae]?|[Dd]ott\.(?:\s?ssa)?|[Dd]ottor(?:e|essa)|[Aa]vv\.|[Ii]ng\.|[Gg]eom\.|[Rr]ag\.))[ \u{a0}]+(?P<name>\p{Lu}[\p{L}'’-]*\p{Ll}(?:[ \u{a0}]+\p{Lu}[\p{L}'’-]*\p{L}){0,3})",
+            r"\b(?:(?P<en>(?:Mr|Mrs|Ms|Miss|Dr)\b\.?)|(?:[Ss]ig\.(?:\s?ra|na)?|[Ss]ignor[ae]?|[Dd]ott\.(?:\s?ssa)?|[Dd]ottor(?:e|essa)|[Aa]vv\.|[Ii]ng\.|[Gg]eom\.|[Rr]ag\.))[ \u{a0}]+(?P<name>(?:\p{Lu}\.[ \u{a0}]?){0,3}\p{Lu}[\p{L}'’-]*\p{Ll}(?:[ \u{a0}]+\p{Lu}[\p{L}'’-]*\p{L}){0,3})",
         )
     });
     let place = |c: regex::Captures| {
@@ -204,6 +216,62 @@ pub fn titled(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
 /// Candidates for organisations; the caller filters out roles in quotes («Продавец»).
 pub fn organisations(text: &str) -> Vec<Range<usize>> {
     ORGS.iter().flat_map(|r| r.find_iter(text).map(|m| m.range())).collect()
+}
+
+/// A surname with two initials: «Жабриков Н.С.», «О. М. Жовтобрюх».
+pub fn initialled(text: &str) -> Vec<Range<usize>> {
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        let surname = r"\p{Lu}[\p{L}’'ʼ]+(?:-\p{Lu}[\p{L}’'ʼ]+)?";
+        let two = r"[А-ЯЁІЇЄҐЎ]\.[ \u{a0}]?[А-ЯЁІЇЄҐЎ]\.";
+        re(&format!(
+            r"\b{surname}[ \u{{a0}}]+{two}|\b{two}[ \u{{a0}}]?{surname}|\b[A-Z]\.[ \u{{a0}}][A-Z]\.[ \u{{a0}}]{surname}"
+        ))
+    });
+    NAMES.find_iter(text).map(|m| m.range()).collect()
+}
+
+/// Places named by their kind: «г. Старая Крушня», «Костромская обл.».
+pub fn places(text: &str) -> Vec<Range<usize>> {
+    static TOWN: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"\b(?:г|гор|м|аг|пос|дер|смт|с)\.[ \u{a0}]*(?P<v>\p{Lu}\p{L}+(?:-\p{L}+)*(?:[ \u{a0}]\p{Lu}\p{Ll}{2,}(?:-\p{L}+)*)?)",
+        )
+    });
+    static REGION: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"\b(?P<v>\p{Lu}\p{L}+(?:ск|цк|ськ|цьк|зьк)(?:ая|ой|ую|ий|ого|ому|ом|а|ої|ій|у|ою|ай|аю|і|ага|аму|ім))[ \u{a0}]+(?:обл\b|област|вобласц|район|раён|р-н)",
+        )
+    });
+    // «2016 г. Иванов», «54 кв. м. Цена»: a year and metres are not towns.
+    let unit = |at: usize| {
+        let before = text[..at].trim_end();
+        before.ends_with(|c: char| c.is_ascii_digit()) || before.ends_with("кв.") || before.ends_with("куб.")
+    };
+    let towns = TOWN.captures_iter(text).filter(|c| !unit(c.get(0).map_or(0, |m| m.start())));
+    towns.chain(REGION.captures_iter(text)).filter_map(|c| c.name("v")).map(|m| m.range()).collect()
+}
+
+/// Names in quotation marks after an ordinary word: «у цэнтры «Зёлкавы Гай»». Defined terms («далее «Заёмщик»») and
+/// titles of laws are left out.
+pub fn quoted(text: &str) -> Vec<Range<usize>> {
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?P<before>\p{Ll}{3,})[ \u{a0}]+(?P<v>[«“„\x22]\p{Lu}[^«»“”„\x22\n]{2,80}[»”“\x22])"));
+    static TERM: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^(?:дальн\p{L}+|далей\p{L}*|далее|далі|надалі|имену\p{L}+|назыв\p{L}+|назв\p{L}+|named|called|the|seguito|denominat\p{L}|закон\p{L}*|раздел\p{L}*|пункт\p{L}*|тэме|тему|теме|слов\p{L}*)$",
+        )
+    });
+    QUOTED
+        .captures_iter(text)
+        .filter(|c| !TERM.is_match(&c["before"]))
+        .filter_map(|c| c.name("v"))
+        .filter(|m| {
+            !["О ", "Об ", "Про ", "Аб "]
+                .iter()
+                .any(|t| m.as_str().trim_start_matches(['«', '“', '„', '"']).starts_with(t))
+        })
+        .map(|m| m.range())
+        .collect()
 }
 
 /// Legal acts: their number and date are public and help the translation.
@@ -229,15 +297,18 @@ pub fn acts(text: &str) -> Vec<Range<usize>> {
 
 static LAWS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let num = r"(?:(?:№|N[o°.]?\.?|n\.|nr\.?)\s*\d[\p{L}\d/-]*)";
-    let date =
-        format!(r"(?:\d{{1,2}}[./]\d{{1,2}}[./]\d{{2,4}}|\d{{1,2}}\s+{MONTHS}\s+\d{{4}})(?:\s*(?:года|року|г\.|р\.))?");
+    let date = format!(
+        r"(?:\d{{1,2}}[./]\d{{1,2}}[./]\d{{2,4}}|\d{{1,2}}\s+(?i:{MONTHS})\s+\d{{4}})(?:\s*(?:года|року|г\.|р\.))?"
+    );
     // Only words about the state are allowed between the kind of act and the number: otherwise any text
     // would fall under the exception.
-    let country = r"(?:\s+(?:Республик[иі]|Рэспублік[іа]|Беларусь|Российской|Федерации|РФ|РБ|України|Украины|Итальянской|Президента|Прэзідэнта|о|об|аб|про|и|і|та|в|у|\(|\)|браке|семье|шлюбе|сям'і|Гражданск\p{L}{2,3}|Трудов\p{L}{2,3}|Налогов\p{L}{2,3}))*";
+    let country = r"(?:\s+(?:Республик[иі]|Рэспублік[іа]|Беларусь|Российской|Федерации|РФ|РБ|України|Украины|Итальянской|Президента|Прэзідэнта|о|об|аб|про|и|і|та|в|у|\(|\)|браке|семье|шлюбе|сям'і|Гражданск\p{L}{2,3}|Трудов\p{L}{2,3}|Налогов\p{L}{2,3}|\([Чч]аст\p{L}{1,3}\s+\p{L}{4,9}\)))*";
+    // The title of the law in quotation marks: «Про дорожній рух».
+    let title = r"(?:\s+[«“„\x22](?:О|Об|Про|Аб|On)\s[^«»“”„\x22\n\d]{3,200}[»”“\x22])?";
     let ending = format!(
         r"\s*,?\s*(?:{num}(?:\s*[-,(]?\s*(?:от|dated|of|del|від|ад|з|dd\.?)?\s*{date})?|(?:от|dated|of|del|від|ад|dd\.?)\s*{date}(?:\s*,?\s*{num})?|{date}\s*,?\s*{num})"
     );
-    let tail = format!(r"\b{country}{ending}");
+    let tail = format!(r"\b{country}{title}{ending}");
     // Only words from the list may stand between the body and the number. Any other word ends the exception
     // and the number is hidden: otherwise a passport or contract number from the same phrase would stay visible.
     let [en, ru, be, uk, it] = SUBJECTS;
@@ -250,7 +321,7 @@ static LAWS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let state = r"(?:Министерств\p{L}{1,2}|Министров|Правительств\p{L}{1,2}|Совет\p{L}{0,2}\s+Министров|Пленум\p{L}{0,2}|Верховн\p{L}{2,3}\s+Суд\p{L}{0,2}|Президент\p{L}{0,2}|Национальн\p{L}{2,3}\s+банк\p{L}{0,2}|Міністэрств\p{L}{1,2}|Савет\p{L}{0,2}\s+Міністраў|Міністерств\p{L}{1,2}|Кабінет\p{L}{0,2}\s+Міністрів|Ministry|Council\s+of\s+Ministers|Government|Ministero|Consiglio\s+dei\s+[Mm]inistri|КМУ|МНС|Минюст\p{L}{0,2}|Минфин\p{L}{0,2})\b";
     vec![
         re(&format!(
-            r"\b(?:Закон(?:ом|а|у|е|і)?|Кодекс(?:ом|а|у|е)?|Указ(?:ом|а|у|е|і)?|Декрет(?:ом|а|у|е|і)?|Дэкрэт(?:ам|а|у|е)?){tail}"
+            r"\b(?:(?:Федеральн\p{{L}}{{2,3}}\s+з|З)акон(?:ом|ам|а|у|е|і|ы|и)?|[Кк]од[еэ]кс(?:ом|ам|а|у|е|і)?|Указ(?:ом|ам|а|у|е|і)?|Декрет(?:ом|а|у|е|і)?|Дэкрэт(?:ам|а|у|е)?){tail}"
         )),
         re(&format!(
             r"\b(?i:постановлени(?:е|я|ю|ем|и)|приказ(?:ом|а|у|е)?|пастанов(?:а|ы|е|ай|у)|загад(?:ам|а|у|зе)?|постанов(?:а|и|і|ою|у)|наказ(?:ом|у|і)?)\s+{state}{body}"
@@ -261,10 +332,10 @@ static LAWS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         re(&format!(
             r"(?i)\b(?:legge(?:\s+regionale)?|decreto(?:\s+legislativo|\s+legge|-legge|\s+ministeriale|\s+del\s+presidente\s+della\s+repubblica)|d\.\s?lgs\.?|d\.\s?l\.|d\.\s?p\.\s?r\.|d\.\s?m\.|l\.)\s*(?:(?:{num}\s*(?:del|/)\s*(?:{date}|\d{{4}}))|(?:(?:del\s+)?{date}\s*,?\s*{num})|(?:n\.\s*)?\d{{1,4}}/\d{{4}})"
         )),
-        ACT.clone(),
-        re(
-            r"\b(?:Regulation|Directive|Regolamento|Direttiva|Регламент|Директива)\s+\((?:EU|EC|EEC|UE|CE|ЕС|ЄС)\)\s*(?:No\.?\s*|n\.\s*|№\s*)?\d{2,4}/\d{1,4}\b",
-        ),
+        re(&format!(r"{}(?:\s+\(c\.\s*\d+\))?(?:\s+(?:of|dated)\s+{date})?", ACT.as_str())),
+        re(&format!(
+            r"\b(?:Regulation|Directive|Regolamento|Direttiva|Регламент|Директива)\s+\((?:EU|EC|EEC|UE|CE|ЕС|ЄС)\)\s*(?:No\.?\s*|n\.\s*|№\s*)?\d{{2,4}}/\d{{1,4}}\b(?:\s+(?:del|of|от|від|ад)\s+{date})?"
+        )),
     ]
 });
 
@@ -377,7 +448,7 @@ fn structure(text: &str) -> Vec<Range<usize>> {
 fn articles(text: &str, list: Range<usize>) -> Range<usize> {
     static NEXT: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"^\s*(?:$|[.,;:)\]»”/]|(?i:настоящ|данн|этого|указан|договор|соглашен|контракт|закон|кодекс|устав|положен|инструкц|правил|приложен|гражданск|трудов|налогов|семейн|уголовн|процессуальн|конституц|гэтага|дагавор|пагаднен|статут|грамадзянск|працоўн|цього|статут|цивільн|кримінальн|сімейн|господарськ|податков|трудов|конституці|of|to|in|above|hereof|del|dell|dello|della|c\.|cod|ст|ч|п|и|та|і|или|або|або|and|or|e|ed)(?:\p{L}|\b)|(?:ГК|ТК|НК|УК|ГПК|УПК|ХПК|КоБС|КоАП|СК|КК|ЦК|ЦПК|КПК|КЗпП|ГК|КАС|АПК|ЖК|ЗК|РБ|РФ|Закон|Кодекс|Конституц|Гражданск|Трудов|Налогов|Семейн|Уголовн|Цивільн|Грамадзянск|Працоўн|Act|Law)\p{L}*)",
+            r"^\s*(?:$|[.,;:)\]»”/]|(?i:настоящ|данн|этого|указан|договор|соглашен|контракт|закон|кодекс|кодэкс|устав|положен|инструкц|правил|приложен|гражданск|трудов|налогов|семейн|уголовн|процессуальн|конституц|гэтага|дагавор|пагаднен|статут|грамадзянск|працоўн|цього|статут|цивільн|кримінальн|сімейн|господарськ|податков|трудов|конституці|of|to|in|above|hereof|del|dell|dello|della|c\.|cod|ст|ч|п|и|та|і|или|або|або|and|or|e|ed)(?:\p{L}|\b)|(?:Код[еэ]кс|Жил|Жыл|Земельн|Зямельн|Господарськ|Сімейн|Шлюбн|ГК|ТК|НК|УК|ГПК|УПК|ХПК|КоБС|КоАП|СК|КК|ЦК|ЦПК|КПК|КЗпП|ГК|КАС|АПК|ЖК|ЗК|РБ|РФ|Закон|Кодекс|Конституц|Гражданск|Трудов|Налогов|Семейн|Уголовн|Цивільн|Грамадзянск|Працоўн|Act|Law)\p{L}*)",
         )
     });
     static LAST: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\s*(?:,|и|та|і|and|e|-|–)\s*[\d.]+$"));
