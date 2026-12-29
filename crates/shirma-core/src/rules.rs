@@ -218,16 +218,25 @@ pub fn organisations(text: &str) -> Vec<Range<usize>> {
     ORGS.iter().flat_map(|r| r.find_iter(text).map(|m| m.range())).collect()
 }
 
-/// A surname with two initials: «Жабриков Н.С.», «О. М. Жовтобрюх».
-pub fn initialled(text: &str) -> Vec<Range<usize>> {
-    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
-        let surname = r"\p{Lu}[\p{L}’'ʼ]+(?:-\p{Lu}[\p{L}’'ʼ]+)?";
-        let two = r"[А-ЯЁІЇЄҐЎ]\.[ \u{a0}]?[А-ЯЁІЇЄҐЎ]\.";
-        re(&format!(
-            r"\b{surname}[ \u{{a0}}]+{two}|\b{two}[ \u{{a0}}]?{surname}|\b[A-Z]\.[ \u{{a0}}][A-Z]\.[ \u{{a0}}]{surname}"
-        ))
+/// A surname with two initials: «Жабриков Н.С.», «О. М. Жовтобрюх». `is_name` rejects roles and ordinary words.
+///
+/// With possible names on both sides («Директор О. М. Жовтобрюх») both are taken: it is unknown which one is the name.
+pub fn initialled(text: &str, is_name: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
+    static INITIALS: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?:(?P<before>\p{Lu}[\p{L}’'ʼ]+(?:-\p{Lu}[\p{L}’'ʼ]+)?)[ \u{a0}]+|\b)(?P<two>[А-ЯЁІЇЄҐЎ]\.[ \u{a0}]?[А-ЯЁІЇЄҐЎ]\.|[A-Z]\.[ \u{a0}][A-Z]\.)(?:[ \u{a0}]?(?P<after>\p{Lu}[\p{L}’'ʼ]+(?:-\p{Lu}[\p{L}’'ʼ]+)?))?",
+        )
     });
-    NAMES.find_iter(text).map(|m| m.range()).collect()
+    INITIALS
+        .captures_iter(text)
+        .filter_map(|c| {
+            let two = c.name("two")?.range();
+            let side = |n| c.name(n).filter(|m| is_name(m.as_str())).map(|m| m.range());
+            let (before, after) = (side("before"), side("after"));
+            (before.is_some() || after.is_some())
+                .then(|| before.map_or(two.start, |r| r.start)..after.map_or(two.end, |r| r.end))
+        })
+        .collect()
 }
 
 /// Places named by their kind: «г. Старая Крушня», «Костромская обл.».

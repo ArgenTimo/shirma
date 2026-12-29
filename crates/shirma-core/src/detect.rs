@@ -188,13 +188,8 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
         found.extend(by(rules::numerals(&p.text), Kind::Amount));
         let titled = rules::titled(&p.text).into_iter().filter(|(_, name)| is_data(&p.text[name.clone()]));
         found.extend(titled.map(|(range, _)| Finding { range, kind: Kind::Person }));
-        let signed = rules::initialled(&p.text).into_iter().filter(|r| {
-            words(&p.text[r.clone()])
-                .into_iter()
-                .map(|w| &p.text[r.clone()][w])
-                .all(|w| is_data(w) && !is_legal_word(w))
-        });
-        found.extend(signed.map(|range| Finding { range, kind: Kind::Person }));
+        let signed = rules::initialled(&p.text, |w| is_data(w) && !is_legal_word(w));
+        found.extend(signed.into_iter().map(|range| Finding { range, kind: Kind::Person }));
         found.extend(by(rules::places(&p.text), Kind::City));
         let pairs = with_patronymic(&p.text, &found);
         found.extend(pairs.into_iter().map(|range| Finding { range, kind: Kind::Person }));
@@ -1346,12 +1341,22 @@ mod tests {
             "Жабриков Н.С.",
             "підпис О. М. Жовтобрюх, далі",
             "Покупатель А. Б.",
+            "Суддзя Э. Б. Мурзянок",
+            "Иванов И. И. Покупатель",
             "157440, Костромская обл., г. Старая Крушня",
             "в 2016 г. Цена и 54 кв. м. Пол",
         ];
         let ps = ps.map(para);
         let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
-        let want = ["#", "підпис #, далі", "Покупатель А. Б.", "#, # обл., г. #", "в # г. Цена и # кв. м. Пол"];
+        let want = [
+            "#",
+            "підпис #, далі",
+            "Покупатель А. Б.",
+            "Суддзя #",
+            "# Покупатель",
+            "#, # обл., г. #",
+            "в # г. Цена и # кв. м. Пол",
+        ];
         assert_eq!(masked(&ps, &d), want);
     }
 
