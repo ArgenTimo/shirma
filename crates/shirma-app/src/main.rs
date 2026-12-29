@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use tauri::{Manager, State};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 struct Office {
     desk: Desk,
-    documents: PathBuf,
 }
 
 /// Where releases live. To test updating, set the address and the key at build time.
@@ -73,12 +72,14 @@ fn update_install(app: tauri::AppHandle, updater: State<'_, Updater>) -> Result<
             updater.percent.store(done * 100 / all.max(1), Ordering::Relaxed);
         })
         .map_err(explain)?;
-    std::process::Command::new(installer)
-        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1"])
-        .spawn()
-        .map_err(|_| texts::UPDATE_NOT_STARTED.to_string())?;
+    run_installer(&installer).map_err(|_| texts::UPDATE_NOT_STARTED.to_string())?;
     app.exit(0);
     Ok(())
+}
+
+fn run_installer(installer: &Path) -> std::io::Result<()> {
+    let options = ["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1"];
+    std::process::Command::new(installer).args(options).spawn().map(|_| ())
 }
 
 #[tauri::command]
@@ -99,27 +100,83 @@ fn pick(app: tauri::AppHandle) -> Option<PathBuf> {
 
 /// The window may open only what the program itself saved to its own folder.
 fn ours(office: &Office, path: &Path) -> Result<PathBuf, String> {
-    let gone = || texts::FILE_GONE.to_string();
-    let path = path.canonicalize().map_err(|_| gone())?;
-    let folder = office.documents.canonicalize().map_err(|_| gone())?;
-    let word = path.extension().is_some_and(|e| e == "docx");
-    if word && path.starts_with(folder) { Ok(path) } else { Err(gone()) }
+    office.desk.saved(path).then(|| path.to_path_buf()).ok_or_else(|| texts::FILE_GONE.to_string())
 }
 
 #[tauri::command(async)]
 fn reveal(app: tauri::AppHandle, office: State<'_, Office>, path: PathBuf) -> Result<(), String> {
-    ours(&office, &path)?;
+    let path = ours(&office, &path)?;
     app.opener().reveal_item_in_dir(path).map_err(|_| texts::FOLDER_NOT_OPENED.to_string())
 }
 
 #[tauri::command(async)]
 fn open_file(app: tauri::AppHandle, office: State<'_, Office>, path: PathBuf) -> Result<(), String> {
-    ours(&office, &path)?;
+    let path = ours(&office, &path)?;
     let path = path.to_string_lossy().into_owned();
     app.opener().open_path(path, None::<&str>).map_err(|_| texts::FILE_NOT_OPENED.to_string())
 }
 
+/// Why the window cannot open.
+enum Trouble {
+    Message(String),
+    /// Program files are missing, but the installer of the last update is still here.
+    Unfinished(PathBuf),
+}
+
+impl From<String> for Trouble {
+    fn from(text: String) -> Self {
+        Self::Message(text)
+    }
+}
+
+/// Everything the window needs.
+fn prepare(app: &tauri::App) -> Result<(Office, Updater), Trouble> {
+    let folders = app.path();
+    let data = folders.app_local_data_dir().map_err(|_| texts::no_folder(texts::VAULT_IO))?;
+    let updater = Updater {
+        updates: Updates { address: RELEASES.into(), key: KEY.into(), current: env!("CARGO_PKG_VERSION").into() },
+        folder: data.join("update"),
+        found: Mutex::new(None),
+        percent: AtomicU64::new(0),
+    };
+    let programs = folders.resource_dir().map_err(|_| texts::INCOMPLETE.to_string())?.join("llama");
+    let binary = programs.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
+    let pdfium = programs.join(if cfg!(windows) { "pdfium.dll" } else { "libpdfium.so" });
+    let model = data.join("models").join("Qwen3.5-4B-Q4_K_M.gguf");
+    if !binary.is_file() || !pdfium.is_file() || !model.is_file() {
+        let kept = updater.updates.unfinished(&updater.folder);
+        return Err(kept.map_or_else(|| Trouble::Message(texts::INCOMPLETE.into()), Trouble::Unfinished));
+    }
+    // The system may have no Documents folder, or it may refuse to write there.
+    let clouds: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+        .collect();
+    let documents = desk::folders(folders.document_dir().ok(), folders.home_dir().ok(), &data, &clouds);
+    let desk = Desk::new(&data, &documents, &pdfium, desk::wake(binary, model, std::env::var("SHIRMA_DEVICE").ok()))?;
+    Ok((Office { desk }, updater))
+}
+
+fn finish_update(app: tauri::AppHandle, installer: PathBuf) -> impl FnOnce(bool) + Send + 'static {
+    move |pressed| {
+        if !pressed {
+            std::process::exit(1);
+        }
+        if run_installer(&installer).is_ok() {
+            std::process::exit(0);
+        }
+        let end = |_| std::process::exit(1);
+        app.dialog().message(texts::INCOMPLETE).title(texts::APP).kind(MessageDialogKind::Error).show(end);
+    }
+}
+
 fn main() {
+    // The default message of a panic may quote the document. Only the place in the code is written.
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(place) = info.location() {
+            eprintln!("panic at {place}");
+        }
+    }));
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(w) = app.get_webview_window("main") {
@@ -143,32 +200,36 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_title(texts::APP);
             }
-            let data = app.path().app_local_data_dir()?;
-            let documents = app.path().document_dir()?.join(texts::APP);
-            let programs = app.path().resource_dir()?.join("llama");
-            let binary = programs.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
-            let pdfium = programs.join(if cfg!(windows) { "pdfium.dll" } else { "libpdfium.so" });
-            let model = data.join("models").join("Qwen3.5-4B-Q4_K_M.gguf");
-            let missing = !binary.is_file() || !pdfium.is_file() || !model.is_file();
-            match Desk::new(&data, &documents, &pdfium, desk::wake(binary, model, std::env::var("SHIRMA_DEVICE").ok()))
-            {
-                Ok(desk) if !missing => {
-                    app.manage(Office { desk, documents });
-                    let current = env!("CARGO_PKG_VERSION").to_string();
-                    app.manage(Updater {
-                        updates: Updates { address: RELEASES.into(), key: KEY.into(), current },
-                        folder: data.join("update"),
-                        found: Mutex::new(None),
-                        percent: AtomicU64::new(0),
-                    });
-                    Ok(())
+            // Dialogs here must not block: the main thread draws them.
+            let say = |text: &str| app.dialog().message(text).title(texts::APP);
+            match prepare(app) {
+                Ok((office, updater)) => {
+                    if let Some(text) = office.desk.warning() {
+                        say(text).kind(MessageDialogKind::Warning).show(|_| ());
+                    }
+                    app.manage(office);
+                    app.manage(updater);
                 }
-                other => {
-                    let text = other.err().unwrap_or_else(|| texts::INCOMPLETE.into());
-                    app.dialog().message(text).kind(MessageDialogKind::Error).title(texts::APP).blocking_show();
-                    std::process::exit(1);
+                Err(trouble) => {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.hide();
+                    }
+                    match trouble {
+                        Trouble::Message(text) => {
+                            say(&text).kind(MessageDialogKind::Error).show(|_| std::process::exit(1));
+                        }
+                        // Only on a press: started by itself, a failing installer would open the program again and again.
+                        Trouble::Unfinished(installer) => say(texts::UNFINISHED)
+                            .kind(MessageDialogKind::Warning)
+                            .buttons(MessageDialogButtons::OkCancelCustom(
+                                texts::FINISH_UPDATE.into(),
+                                texts::CLOSE.into(),
+                            ))
+                            .show(finish_update(app.handle().clone(), installer)),
+                    }
                 }
             }
+            Ok(())
         })
         .run(tauri::generate_context!());
     if app.is_err() {
