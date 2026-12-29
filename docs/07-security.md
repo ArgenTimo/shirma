@@ -20,20 +20,21 @@ The content of documents and the "mock → original" table.
 
 The document with mocks that the program produces is not encrypted: it is meant for sending. The finished translation contains real data and lies where the person saved it. The program does not remind about this yet.
 
-## Decided, not in 0.2.0
+## Where files lie and what deletion removes
 
-These changes are being made for the next version:
+- **OneDrive.** If "Documents" lies in OneDrive, its files go to the cloud. Then, and also when the folder does not exist or refuses, the program saves to the folder `Ширма` in the user's home folder.
+- **Deleting a document** also deletes the files the program made for it: the ones with mocks and the finished translation. If one of them is open, nothing is deleted. A file the person has changed stays, and the program names it. The original is never touched.
+- **Removing the program** keeps the encrypted cases, their key and the finished files; the browser cache and downloaded updates are removed.
 
-- **OneDrive.** If "Documents" lies in OneDrive, its files go to the cloud. Then the program saves to the folder `Ширма` in the user's home folder instead.
-- **Deleting a document** also deletes the files the program made for it: the one with mocks and the finished translation. The original is not touched. In 0.2.0 only the encrypted case is deleted.
-- **Dates far from the others**, such as a date of birth, get their own shift: with one shift for the whole document, one guessed date gives away all of them.
-- **An empty model answer** on a page with names makes the page unchecked. In 0.2.0 an empty answer is accepted, and only names inside sentences are shown, as doubts.
+## Ways around the search
+
+`crates/shirma-core/tests/privacy.rs` holds 26 ways to get real data into the file for the translator, found by an audit of 0.2.0: words in the document that tell the model to return nothing, other spellings of a found name, logins, invoice numbers that look like a law, Latin text in the markup. All are closed since 0.3.0. When the model names little or nothing on a page with visible names, the page is asked again and, if that does not help, has to be read by the person.
 
 ## Network
 
 The only address is the project's releases page on GitHub. The request is sent by the "Update" button and contains nothing about the documents, the user or the installed version.
 
-Proof on Windows: in the `windows-check` workflow the firewall blocks all outgoing connections of the program, `llama-server` and WebView2. The update button then reports that there is no connection, and the full path works: a PDF is hidden and restored, a scan is read. This passed on Windows Server 2025 with 0.2.0 (29.12.2026).
+Proof on Windows: in the `windows-check` workflow the firewall blocks all outgoing connections of the program, `llama-server` and WebView2. The update button then reports that there is no connection, and the full path works: a PDF is hidden and restored, a scan is read. This passed on Windows Server 2025 and on Windows 11 (ARM, x64 program under emulation) with 0.2.0 (29.12.2026).
 
 ## Before starting work with real documents
 

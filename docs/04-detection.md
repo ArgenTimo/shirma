@@ -36,7 +36,7 @@ A page is unchecked if the model gave no usable answer or an answer that does no
 
 Before saving there is one more search: hidden words and numbers that are still visible elsewhere stop the saving and are shown as exact words, see [Interface](02-ux.md).
 
-An empty answer is accepted in 0.2.0; that it should make a page with names unchecked is [decided](07-security.md).
+An empty or very poor answer on a page with visible names is not trusted: the page is asked again, framed as data. If three or more name-like words are still unnamed, the person has to read the page; one or two are shown as doubts.
 
 ## Where else we look in DOCX
 
