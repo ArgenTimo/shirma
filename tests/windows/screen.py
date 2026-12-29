@@ -1,0 +1,73 @@
+"""The window on the screens of ordinary laptops: does it fit, are the main buttons above the taskbar?"""
+import ctypes, struct, sys, time
+import win32api, win32con, win32gui
+from playwright.sync_api import sync_playwright
+import window as w
+
+SCALES = [100, 125, 150, 175, 200, 225, 250, 300, 350]
+user32 = ctypes.windll.user32
+
+
+def scale(percent):
+    """Sets the display scale the way the Settings window does; it has no documented function."""
+    n, m = ctypes.c_uint32(), ctypes.c_uint32()
+    user32.GetDisplayConfigBufferSizes(2, ctypes.byref(n), ctypes.byref(m))
+    paths, modes = (ctypes.c_ubyte * (72 * n.value))(), (ctypes.c_ubyte * (64 * m.value))()
+    if user32.QueryDisplayConfig(2, ctypes.byref(n), paths, ctypes.byref(m), modes, None):
+        return "the display cannot be asked"
+    source = bytes(paths[:12])
+    get = ctypes.create_string_buffer(struct.pack("<iI", -3, 32) + source + bytes(12), 32)
+    if user32.DisplayConfigGetDeviceInfo(get):
+        return "the scale cannot be read"
+    low, now, high = struct.unpack("<iii", get.raw[20:32])
+    step = SCALES.index(percent) + low
+    if step > high:
+        return f"the largest scale of this display is {SCALES[high - low]}"
+    put = ctypes.create_string_buffer(struct.pack("<iI", -4, 24) + source + struct.pack("<i", step), 24)
+    r = user32.DisplayConfigSetDeviceInfo(put)
+    time.sleep(3)
+    return r and f"error {r}"
+
+
+def size(x, y):
+    m = win32api.EnumDisplaySettings(None, win32con.ENUM_CURRENT_SETTINGS)
+    m.PelsWidth, m.PelsHeight = x, y
+    m.Fields = win32con.DM_PELSWIDTH | win32con.DM_PELSHEIGHT
+    r = win32api.ChangeDisplaySettings(m, 0)
+    time.sleep(2)
+    return r
+
+
+def look(p, x, y, percent):
+    w.stop()
+    refused = scale(100) or size(x, y) or scale(percent)
+    if refused:
+        return f"not checked: {refused}"
+    g = w.launch(p)
+    time.sleep(2)
+    h = w.main_window()
+    monitor = win32api.GetMonitorInfo(win32api.MonitorFromWindow(h))
+    work, whole, box = monitor["Work"], monitor["Monitor"], win32gui.GetWindowRect(h)
+    dpi = user32.GetDpiForWindow(h)
+    name = f"screen-{x}x{y}-{percent}"
+    w.read(g, w.contract(w.documents / "Договор.docx"))
+    time.sleep(1)
+    w.screen(name)
+    origin = win32gui.ClientToScreen(h, (0, 0))
+    ratio = g.evaluate("devicePixelRatio")
+    b = w.button(g, "save").bounding_box()
+    bottom = round(origin[1] + (b["y"] + b["height"]) * ratio)
+    # Without a running desktop there is no taskbar: count the usual 48 points for it.
+    floor = min(work[3], whole[3] - round(48 * percent / 100))
+    facts = f"dpi {dpi}, pixel ratio {ratio}, work area {work}, window {box}, the save button ends at {bottom}, the taskbar begins at {floor}"
+    assert dpi == 96 * percent // 100, facts
+    assert bottom <= floor, "the main button is under the taskbar: " + facts
+    assert box[1] >= whole[1] - 10, "the title is above the screen: " + facts
+    return facts
+
+
+with sync_playwright() as p:
+    for x, y, percent in [(1920, 1080, 100), (1920, 1080, 125), (1920, 1080, 150), (1920, 1200, 150), (1280, 720, 100), (1366, 768, 100)]:
+        w.check(f"{x}x{y} at {percent} %", lambda: look(p, x, y, percent))
+    w.stop()
+w.finish()

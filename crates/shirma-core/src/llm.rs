@@ -1,5 +1,6 @@
 //! The local model: a llama-server child process reachable only from this computer.
 
+use crate::desk::Mind;
 use crate::detect::{FindError, Finder};
 use crate::lang::Lang;
 use crate::orphan;
@@ -11,8 +12,9 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 const SYSTEM: &str = "You find confidential data in legal and personal documents (Belarusian, Russian, Ukrainian, English, Italian) before they leave the computer.
@@ -39,6 +41,9 @@ const KINDS: [(&str, Kind); 6] = [
 // Reaching the limit means the answer may be cut off, so such an answer is rejected.
 const MAX_ITEMS: usize = 40;
 const MAX_LENGTH: usize = 200;
+
+/// How many connections in a row may fail before the start counts as failed. A loading model does answer.
+const REFUSED: u32 = 50;
 
 pub struct Server {
     child: Child,
@@ -67,6 +72,8 @@ impl Server {
         cmd.arg("-m").arg(o.model);
         cmd.args(["--host", "127.0.0.1", "--port", "0"]);
         cmd.args(["-c", "8192", "-np", "1", "-t", &o.threads.to_string()]);
+        // Nothing but our own requests: no web page, no view of the texts in work, no network.
+        cmd.args(["--no-ui", "--no-slots", "--offline"]);
         cmd.args(["-ngl", if o.gpu { "99" } else { "0" }]);
         if let Some(d) = o.device {
             cmd.args(["-dev", d]);
@@ -94,8 +101,9 @@ impl Server {
         let (tell, port) = mpsc::channel();
         if let Some(log) = log {
             std::thread::spawn(move || {
-                for line in BufReader::new(log).lines().map_while(Result::ok) {
-                    if let Some(port) = listening_port(&line) {
+                // Split by bytes: a folder name in the log may be in any encoding, and reading must go on after it.
+                for line in BufReader::new(log).split(b'\n').map_while(Result::ok) {
+                    if let Some(port) = listening_port(&String::from_utf8_lossy(&line)) {
                         let _ = tell.send(port);
                     }
                     // Read and discard the rest so that the pipe does not fill up.
@@ -103,14 +111,24 @@ impl Server {
             });
         }
         // No time limit: a slow or busy computer needs longer, and that is not a failure.
+        let mut refused = 0;
         loop {
             if server.addr.port() == 0 {
-                if let Ok(p) = port.recv_timeout(Duration::from_millis(200)) {
-                    server.addr.set_port(p);
+                match port.recv_timeout(Duration::from_millis(200)) {
+                    Ok(p) => server.addr.set_port(p),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // The log is closed: the port will never be known.
+                    Err(RecvTimeoutError::Disconnected) => return Err(FindError::Unavailable),
                 }
-            } else if matches!(server.request("GET", "/health", None), Ok((200, _))) {
-                return Ok(server);
             } else {
+                match server.request("GET", "/health", None) {
+                    Ok((200, _)) => return Ok(server),
+                    // The model is still loading.
+                    Ok(_) => refused = 0,
+                    // The process listens but does not let us in: something on the computer blocks the connection.
+                    Err(_) if refused == REFUSED => return Err(FindError::Unavailable),
+                    Err(_) => refused += 1,
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
             if !server.working() {
@@ -119,12 +137,12 @@ impl Server {
         }
     }
 
-    fn alive(&mut self) -> bool {
+    fn running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
     fn working(&mut self) -> bool {
-        self.alive() && !self.stop.load(Ordering::Relaxed)
+        self.running() && !self.stop.load(Ordering::Relaxed)
     }
 
     /// Waits for the answer as long as the model process lives and nobody has pressed Cancel.
@@ -136,11 +154,10 @@ impl Server {
         let auth = body.map_or(String::new(), |_| format!("Authorization: Bearer {}\r\n", self.key));
         let body = body.unwrap_or("");
         let length = body.len();
-        write!(
-            s,
+        let whole = format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-        )
-        .map_err(io)?;
+        );
+        s.write_all(whole.as_bytes()).map_err(io)?;
         let mut raw = Vec::new();
         let mut part = [0; 8192];
         loop {
@@ -189,7 +206,7 @@ fn parse_response(raw: &[u8]) -> Option<(u16, String)> {
 
 impl Finder for Server {
     fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError> {
-        if !self.alive() {
+        if !self.running() {
             return Err(FindError::Unavailable);
         }
         // The limits keep the model from looping on repeats.
@@ -208,10 +225,20 @@ impl Finder for Server {
             "response_format":{"type":"json_schema","json_schema":{"name":"found","schema":schema}}
         });
         let (status, answer) = self.request("POST", "/v1/chat/completions", Some(&body.to_string()))?;
+        if status >= 500 {
+            // The graphics card is lost, for example after sleep: such a process never recovers by itself.
+            return Err(FindError::Unavailable);
+        }
         if status != 200 {
             return Err(FindError::BadAnswer);
         }
         parse_answer(&answer).ok_or(FindError::BadAnswer)
+    }
+}
+
+impl Mind for Server {
+    fn alive(&mut self) -> bool {
+        matches!(self.request("GET", "/health", None), Ok((200, _)))
     }
 }
 
@@ -347,5 +374,97 @@ mod tests {
         assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nhi").unwrap(), (200, "hi".into()));
         let c = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n1\r\n!\r\n0\r\n\r\n";
         assert_eq!(parse_response(c).unwrap(), (200, "hi!".into()));
+    }
+
+    /// A stand-in for llama-server: a shell script that writes the given log and then behaves as told.
+    #[cfg(unix)]
+    fn script(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("shirma-model-{}-{name}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn begin(binary: &Path, stop: Arc<AtomicBool>) -> Result<Server, FindError> {
+        Server::start(&Options { binary, model: Path::new("m"), device: None, gpu: false, threads: 1, stop })
+    }
+
+    /// Answers every request with one status.
+    #[cfg(unix)]
+    fn answering(status: u16) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let (mut asked, mut part) = (Vec::new(), [0; 65536]);
+                // To the end of the request: closing earlier would break the connection for the other side.
+                while let Ok(n @ 1..) = s.read(&mut part) {
+                    asked.extend_from_slice(&part[..n]);
+                }
+                let status = if asked.starts_with(b"GET") { 200 } else { status };
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Length: 2\r\n\r\n{{}}");
+            }
+        });
+        port
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_in_any_encoding_does_not_hang_the_start() {
+        let port = answering(500);
+        let log = format!(
+            "printf 'C:\\\\\\310\\342\\340\\355\\n' >&2; echo 'listening on http://127.0.0.1:{port}' >&2; exec sleep 60"
+        );
+        let path = script("log", &log);
+        let mut server = begin(&path, Arc::default()).unwrap();
+        assert!(server.alive());
+        // The card was lost during sleep: every answer is an error, so the model has to be started again.
+        assert_eq!(server.find("x"), Err(FindError::Unavailable));
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        assert_eq!(server.find("x"), Err(FindError::Unavailable));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_start_ends_and_does_not_wait_forever() {
+        assert!(begin(Path::new("/nonexistent"), Arc::default()).is_err(), "deleted by an antivirus");
+        for (name, body) in [("exit", "exit 1"), ("closed", "exec sleep 60 2>&-")] {
+            let path = script(name, body);
+            assert!(begin(&path, Arc::default()).is_err(), "{name}");
+            std::fs::remove_file(path).unwrap();
+        }
+        // A port that lets nobody in.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let path = script("port", &format!("echo 'listening on http://127.0.0.1:{closed}' >&2; exec sleep 60"));
+        assert!(begin(&path, Arc::default()).is_err());
+        std::fs::remove_file(path).unwrap();
+        // A silent process is waited for until Cancel.
+        let path = script("silent", "exec sleep 60");
+        let stop = Arc::<AtomicBool>::default();
+        let press = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            press.store(true, Ordering::Relaxed);
+        });
+        let clock = std::time::Instant::now();
+        assert!(begin(&path, stop).is_err());
+        assert!((500..1500).contains(&clock.elapsed().as_millis()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_model_yields_to_other_programs() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cut -d' ' -f19 /proc/$$/stat"]).stdout(Stdio::piped());
+        orphan::prepare(&mut cmd);
+        let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+        let nice: i32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
+        assert!(nice >= 10, "{nice}");
     }
 }

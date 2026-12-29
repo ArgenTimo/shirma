@@ -12,17 +12,19 @@ pub fn run(ui: &str, port: &str) -> Result<()> {
     let home = PathBuf::from(var("SHIRMA_HOME")?);
     let wake =
         desk::wake(var("SHIRMA_SERVER")?.into(), var("SHIRMA_MODEL")?.into(), std::env::var("SHIRMA_DEVICE").ok());
-    let desk = Desk::new(&home, &home.join("documents"), Path::new(&var("SHIRMA_PDFIUM")?), wake)?;
+    let desk = Desk::new(&home, &[home.join("documents")], Path::new(&var("SHIRMA_PDFIUM")?), wake)?;
     let listener = TcpListener::bind(("127.0.0.1", port.parse()?))?;
     let host = listener.local_addr()?.to_string();
     let mut raw = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     println!("http://{host}/#{token}");
-    for stream in listener.incoming().flatten() {
-        // One request at a time is enough: long work runs in the core thread.
-        let _ = answer(stream, &desk, Path::new(ui), &home, &host, &token);
-    }
+    std::thread::scope(|all| {
+        for stream in listener.incoming().flatten() {
+            // Each in its own thread: browsers open spare connections and keep them silent.
+            all.spawn(|| answer(stream, &desk, Path::new(ui), &home, &host, &token));
+        }
+    });
     Ok(())
 }
 

@@ -80,7 +80,11 @@ async function home() {
     el("span", { className: "name", textContent: c.title }),
     el("span", { className: "state", textContent: `${T.state[c.masked ? c.state : "review"]}, ${new Date(c.created * 1000).toLocaleDateString("ru")}` }),
     button(T.openCase, "plain", () => c.masked ? saved(c) : review(c.id)),
-    button(T.remove, "link", () => notice(T.removeAsk, [T.no, "big", () => {}], [T.removeYes, "plain", async () => { await core("delete", { id: c.id }); await home(); }])),
+    button(T.remove, "link", () => notice(T.removeAsk, [T.no, "big", () => {}], [T.removeYes, "plain", async () => {
+      const r = await core("delete", { id: c.id });
+      await home();
+      if (r && r.message) notice(r.message);
+    }])),
   ));
   const version = await send("version");
   // The person has already gone somewhere else.

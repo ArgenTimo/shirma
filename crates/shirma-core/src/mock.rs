@@ -4,7 +4,7 @@
 //! is carried over from the original. So «Ковалёвой» → «Дубровой», and «Ковалёв» → «Дубров».
 
 use crate::lang::year_word;
-use crate::lang::{Date, Lang, dates, is_cyrillic, like_case, plain_date, skeleton};
+use crate::lang::{Date, Lang, date_in_words, dates, distance, is_cyrillic, like_case, plain_date, skeleton};
 use crate::rules::{Kind, numerals, written_dates};
 use crate::xml::splice;
 use regex::Regex;
@@ -219,25 +219,43 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
             .collect::<Vec<_>>()
     };
     let list = match (class, lang) {
-        (Class::PatronymicM, Lang::Be) => words("аркадзевіч цімафеевіч антонавіч германавіч лявонавіч захаравіч"),
-        (Class::PatronymicM, Lang::Uk) => words("аркадійович тимофійович антонович германович захарович левкович"),
-        (Class::PatronymicM, _) => words("аркадьевич тимофеевич антонович германович захарович львович"),
-        (Class::PatronymicF, Lang::Be) => words("аркадзеўн цімафееўн антонаўн германаўн лявонаўн захараўн"),
-        (Class::PatronymicF, Lang::Uk) => words("аркадіївн тимофіївн антонівн германівн захарівн левківн"),
-        (Class::PatronymicF, _) => words("аркадьевн тимофеевн антоновн германовн захаровн львовн"),
-        (Class::NameHard, Lang::Be) => words("антон герман захар макар нестар клім"),
-        (Class::NameHard, Lang::Uk) => words("антон герман захар макар нестор клим"),
-        (Class::NameHard, _) => words("антон герман захар макар нестор клим"),
-        (Class::NameJ, Lang::Be) => words("мацве цімафе елісе макары"),
-        (Class::NameJ, Lang::Uk) => words("матві тимофі єлисі макарі"),
-        (Class::NameJ, _) => words("матве тимофе елисе макари"),
-        (Class::NameSoft, _) => words("лазар цезар"),
-        (Class::NameA, Lang::Be) => words("альбін эльвір сабін нон эм"),
-        (Class::NameA, Lang::Uk) => words("альбін ельвір сабін нонн емм"),
-        (Class::NameA, _) => words("альбин эльвир сабин нонн эмм"),
-        (Class::NameYa, Lang::Be) => words("аўрэлі эмілі клаўдзі стэфані"),
-        (Class::NameYa, Lang::Uk) => words("аврелі емілі клавді стефані"),
-        (Class::NameYa, _) => words("аврели эмили клавди стефани"),
+        (Class::PatronymicM, Lang::Be) => words(
+            "аркадзевіч цімафеевіч антонавіч германавіч лявонавіч захаравіч макаравіч эдуардавіч робертавіч давыдавіч нестаравіч альбертавіч",
+        ),
+        (Class::PatronymicM, Lang::Uk) => words(
+            "аркадійович тимофійович антонович германович захарович левкович макарович едуардович робертович давидович несторович альбертович",
+        ),
+        (Class::PatronymicM, _) => words(
+            "аркадьевич тимофеевич антонович германович захарович львович макарович эдуардович робертович давыдович несторович альбертович",
+        ),
+        (Class::PatronymicF, Lang::Be) => words(
+            "аркадзеўн цімафееўн антонаўн германаўн лявонаўн захараўн макараўн эдуардаўн робертаўн давыдаўн нестараўн альбертаўн",
+        ),
+        (Class::PatronymicF, Lang::Uk) => words(
+            "аркадіївн тимофіївн антонівн германівн захарівн левківн макарівн едуардівн робертівн давидівн несторівн альбертівн",
+        ),
+        (Class::PatronymicF, _) => words(
+            "аркадьевн тимофеевн антоновн германовн захаровн львовн макаровн эдуардовн робертовн давыдовн несторовн альбертовн",
+        ),
+        (Class::NameHard, Lang::Be) => {
+            words("антон герман захар макар нестар клім эдуард роберт альберт давыд феафан рудольф")
+        }
+        (Class::NameHard, Lang::Uk) => {
+            words("антон герман захар макар нестор клим едуард роберт альберт давид феофан рудольф")
+        }
+        (Class::NameHard, _) => {
+            words("антон герман захар макар нестор клим эдуард роберт альберт давыд феофан рудольф")
+        }
+        (Class::NameJ, Lang::Be) => words("мацве цімафе елісе макары дарафе"),
+        (Class::NameJ, Lang::Uk) => words("матві тимофі єлисі макарі дорофі"),
+        (Class::NameJ, _) => words("матве тимофе елисе макари дорофе"),
+        (Class::NameSoft, _) => words("лазар шамил равил"),
+        (Class::NameA, Lang::Be) => words("альбін эльвір сабін берт магд барбар стэл разалінд"),
+        (Class::NameA, Lang::Uk) => words("альбін ельвір сабін берт магд барбар стелл розалінд"),
+        (Class::NameA, _) => words("альбин эльвир сабин берт магд барбар стелл розалинд"),
+        (Class::NameYa, Lang::Be) => words("аўрэлі эмілі клаўдзі стэфані карнэлі"),
+        (Class::NameYa, Lang::Uk) => words("аврелі емілі клавді стефані корнелі"),
+        (Class::NameYa, _) => words("аврели эмили клавди стефани корнели"),
         (Class::Adjective, _) => roots("овск"),
         (Class::Ov, _) => roots("ов"),
         (Class::In, _) => roots("ин"),
@@ -247,7 +265,7 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
         (Class::A, _) => roots("ог"),
         (Class::Plural, _) => roots("ич"),
         (Class::LatinGivenM, Lang::It) => words("Matteo Davide Pietro Marcello Tommaso Edoardo Fabrizio Gaetano"),
-        (Class::LatinGivenF, Lang::It) => words("Chiara Elisa Martina Silvia Federica Ornella Beatrice Livia"),
+        (Class::LatinGivenF, Lang::It) => words("Roberta Elisa Martina Silvia Federica Ornella Beatrice Loredana"),
         (Class::LatinGivenM, _) => words("Martin Howard Gordon Stuart Leonard Clifford Edmund Vincent"),
         (Class::LatinGivenF, _) => words("Helen Laura Monica Sandra Beatrice Florence Audrey Vivian"),
         (Class::LatinWord, Lang::It) => {
@@ -263,6 +281,29 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
         }
     };
     list.into_iter().map(|w| spell(&w, class, lang)).collect()
+}
+
+/// Words for a document with more names than the dictionary has.
+fn made_of_two(class: Class, lang: Lang) -> Vec<String> {
+    let end = match class {
+        Class::LatinGivenM | Class::LatinGivenF | Class::LatinWord => {
+            let list = pool(Class::LatinWord, lang);
+            return list.iter().flat_map(|a| list.iter().map(move |b| format!("{a}{}", b.to_lowercase()))).collect();
+        }
+        Class::PatronymicM => "ович",
+        Class::PatronymicF => "овн",
+        Class::NameJ => "е",
+        Class::NameYa => "и",
+        Class::NameA | Class::A => "ог",
+        Class::Adjective => "овск",
+        Class::Ov => "ов",
+        Class::In => "ин",
+        Class::Ko => "енк",
+        _ => "ук",
+    };
+    let bare = |r: &str| r.trim_end_matches('ь').to_string();
+    let pairs = ROOTS.iter().flat_map(|a| ROOTS.iter().map(move |b| (a, b))).filter(|(a, b)| a != b);
+    pairs.map(|(a, b)| spell(&format!("{}о{}{end}", bare(a), bare(b)), Class::Ov, lang)).collect()
 }
 
 /// The roots are written in Russian; here they are converted to the letters of the target language.
@@ -310,6 +351,16 @@ const POSITIONS: Words = Words {
         ["аператар", "оператор", "оператор", "operator", "operatore"],
         ["рэдактар", "редактор", "редактор", "editor", "redattore"],
         ["кансультант", "консультант", "консультант", "consultant", "consulente"],
+        ["дыспетчар", "диспетчер", "диспетчер", "dispatcher", "addetto allo smistamento"],
+        ["архіварыус", "архивариус", "архіваріус", "archivist", "archivista"],
+        ["картограф", "картограф", "картограф", "cartographer", "cartografo"],
+        ["біёлаг", "биолог", "біолог", "biologist", "biologo"],
+        ["геолаг", "геолог", "геолог", "geologist", "geologo"],
+        ["астраном", "астроном", "астроном", "astronomer", "astronomo"],
+        ["хімік", "химик", "хімік", "chemist", "chimico"],
+        ["фатограф", "фотограф", "фотограф", "photographer", "fotografo"],
+        ["батанік", "ботаник", "ботанік", "botanist", "botanico"],
+        ["метэаролаг", "метеоролог", "метеоролог", "meteorologist", "meteorologo"],
         ["лабарант", "лаборант", "лаборант", "laboratory assistant", "assistente di laboratorio"],
     ],
 };
@@ -323,6 +374,12 @@ const ORGS: Words = Words {
         ["Залаты колас", "Золотой колос", "Золотий колос", "Golden Ear", "Spiga d'Oro"],
         ["Ціхі сад", "Тихий сад", "Тихий сад", "Quiet Garden", "Giardino Quieto"],
         ["Медны ліхтар", "Медный фонарь", "Мідний ліхтар", "Copper Lantern", "Lanterna di Rame"],
+        ["Высокая сасна", "Высокая сосна", "Висока сосна", "Tall Pine", "Pino Alto"],
+        ["Чырвоны клён", "Красный клён", "Червоний клен", "Red Maple", "Acero Rosso"],
+        ["Зялёная даліна", "Зелёная долина", "Зелена долина", "Green Valley", "Valle Verde"],
+        ["Срэбная рака", "Серебряная река", "Срібна ріка", "Silver River", "Fiume d'Argento"],
+        ["Чорны лебедзь", "Чёрный лебедь", "Чорний лебідь", "Black Swan", "Cigno Nero"],
+        ["Каменны мост", "Каменный мост", "Кам'яний міст", "Stone Bridge", "Ponte di Pietra"],
         ["Зімовы шлях", "Зимний путь", "Зимовий шлях", "Winter Path", "Sentiero d'Inverno"],
     ],
 };
@@ -454,6 +511,15 @@ pub struct Mocker {
     initials: BTreeMap<char, char>,
     used: BTreeSet<String>,
     used_skeletons: BTreeSet<String>,
+    mock_skeletons: BTreeSet<String>,
+    /// Number of a mock → its original: two originals must not share it.
+    numbers: BTreeMap<String, String>,
+    /// Numbers that stay visible in the document: a short mock must differ from them.
+    visible: BTreeSet<String>,
+    /// Where each group of close dates begins (in days) and its own shift.
+    groups: Vec<(i64, i64)>,
+    /// The document in lower case: invented addresses must not occur in it.
+    document: String,
     /// Words of the original: a mock must not match them.
     taken: BTreeSet<String>,
     counter: usize,
@@ -481,13 +547,84 @@ impl Mocker {
             initials: BTreeMap::new(),
             used: BTreeSet::new(),
             used_skeletons,
+            mock_skeletons: BTreeSet::new(),
+            numbers: BTreeMap::new(),
+            visible: BTreeSet::new(),
+            groups: Vec::new(),
+            document: document.to_lowercase(),
             taken,
             counter: 0,
         }
     }
 
+    /// The text around the hidden places.
+    pub fn stays_visible(&mut self, text: &str) {
+        self.visible.extend(number_groups(text));
+    }
+
+    /// Dates far from each other move apart: a period that is easy to guess must not give away a birth date.
+    /// The gap between groups is much longer than any shift, so the order of dates is kept.
+    fn learn_dates(&mut self, surfaces: &[(Kind, String)]) {
+        const GAP: i64 = 5 * 365;
+        let of = |s: &str| date_in_words(s).into_iter().chain(dates(s).into_iter().map(|d| d.date)).collect::<Vec<_>>();
+        let mut days: Vec<i64> = surfaces
+            .iter()
+            .filter(|(k, _)| *k == Kind::Date)
+            .flat_map(|(_, s)| of(s))
+            .filter_map(Date::number)
+            .collect();
+        days.sort_unstable();
+        days.dedup();
+        let mut last = None;
+        for day in days {
+            if last.is_none_or(|l| day - l >= GAP) {
+                let mut shift = self.days;
+                while self.groups.iter().any(|(_, s)| *s == shift) {
+                    shift = (47 + self.rng.below(280) as i64) * if self.rng.below(2) == 0 { -1 } else { 1 };
+                }
+                self.groups.push((day, shift));
+            }
+            last = Some(day);
+        }
+    }
+
+    /// Whether a mock with numbers can be told from everything else in the document.
+    fn distinct(&self, kind: Kind, original: &str, mock: &str) -> bool {
+        let pairs: Vec<(String, String)> = if kind == Kind::Address {
+            number_groups(mock).into_iter().zip(number_groups(original)).collect()
+        } else {
+            vec![(solid(mock), solid(original))]
+        };
+        pairs.iter().enumerate().all(|(i, (m, o))| {
+            let short = m.chars().count() < 5;
+            !(short && self.visible.contains(m))
+                && self.numbers.get(m).is_none_or(|known| known == o)
+                && pairs[..i].iter().all(|(m2, o2)| m2 != m || o2 == o)
+        })
+    }
+
+    /// A numbered key: it hides the data when no plausible mock can be made.
+    pub fn key(&mut self, kind: Kind, original: &str) -> String {
+        loop {
+            self.counter += 1;
+            let key = format!("X{:04}", self.counter);
+            if key != original && !self.document.contains(&key.to_lowercase()) && self.used.insert(key.clone()) {
+                let name = original.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.done.insert((kind, name), key.clone());
+                return key;
+            }
+        }
+    }
+
+    /// A domain reserved for examples that the document does not mention.
+    fn domain(&self) -> Option<&'static str> {
+        const DOMAINS: [&str; 5] = ["example.org", "example.net", "example.com", "sample.example", "demo.example"];
+        DOMAINS.into_iter().find(|d| !self.document.contains(d))
+    }
+
     /// Looks at all names in advance: «Шульга» alone does not reveal the declension, «Шульгой» does.
     pub fn learn(&mut self, surfaces: &[(Kind, String)]) {
+        self.learn_dates(surfaces);
         for (kind, s) in surfaces {
             if !matches!(kind, Kind::Person | Kind::City | Kind::Address | Kind::Org) {
                 continue;
@@ -499,6 +636,7 @@ impl Mocker {
                 let (class, stem, ending) = split(w, *kind == Kind::Person && (i > 0 || known_name(w).is_some()));
                 // «-ой» and «-ом» tell the declension more precisely than «-а» and «-у».
                 let sure = ending.chars().count() >= 2 || ending == "ь";
+                let stem = root(stem);
                 match self.classes.get(&stem) {
                     Some(_) if !sure => {}
                     _ => {
@@ -518,9 +656,23 @@ impl Mocker {
             return m.clone();
         }
         let mut mock = original.to_string();
-        for _ in 0..20 {
+        let numeric = original.contains(|c: char| c.is_ascii_digit())
+            && matches!(
+                kind,
+                Kind::Address | Kind::Amount | Kind::Number | Kind::Account | Kind::DocNumber | Kind::Phone
+            );
+        let mut unique = false;
+        // There are few one-digit numbers. When they run out, the mock gets one digit more.
+        let bare = original.len() < 4 && !original.starts_with('0') && original.chars().all(|c| c.is_ascii_digit());
+        for attempt in 0..300 {
+            if !numeric && attempt >= 20 {
+                break;
+            }
             mock = match kind {
-                Kind::Person => self.person(original),
+                Kind::Person => {
+                    let name = self.person(original);
+                    if name.contains(|c: char| c.is_ascii_digit()) { self.digits(&name, false) } else { name }
+                }
                 Kind::City | Kind::Other => self.proper(original),
                 Kind::Address => {
                     let words = self.proper(original);
@@ -531,7 +683,8 @@ impl Mocker {
                 Kind::Date => self.date(original),
                 Kind::Amount | Kind::Number => {
                     if original.chars().any(|c| c.is_ascii_digit()) {
-                        self.digits(original, false)
+                        let longer = if bare && attempt >= 60 { format!("{original}1") } else { original.to_string() };
+                        self.digits(&longer, false)
                     } else {
                         self.written_number(original)
                     }
@@ -539,24 +692,33 @@ impl Mocker {
                 Kind::Account | Kind::DocNumber | Kind::Phone => self.digits(original, true),
                 Kind::Email => {
                     self.counter += 1;
-                    format!("contact{}@example.org", self.counter)
+                    self.domain().map_or_else(String::new, |d| format!("contact{}@{d}", self.counter))
                 }
                 Kind::Url => {
                     self.counter += 1;
-                    format!("https://example.org/{}", self.counter)
+                    self.domain().map_or_else(String::new, |d| format!("https://{d}/{}", self.counter))
                 }
             };
             // Names are built from words that are already unique; numbers are compared whole.
-            if mock != original && (is_wordy(kind) || self.used.insert(mock.clone())) {
+            let clear = !numeric || self.distinct(kind, original, &mock);
+            // Two ways to write one date have one mock.
+            let date = kind == Kind::Date && !dates(&mock).is_empty();
+            if mock != original && clear && (is_wordy(kind) || self.used.insert(mock.clone()) || date) {
+                unique = true;
                 break;
             }
         }
         // Nothing plausible came out: a plain numbered key hides the data just as well and is found again.
-        while mock == original || mock.trim().is_empty() {
-            self.counter += 1;
-            let key = format!("X{:04}", self.counter);
-            if key != original && !self.taken.contains(&key.to_lowercase()) && self.used.insert(key.clone()) {
-                mock = key;
+        // An address keeps its invented street even when a house number repeats: the street tells them apart.
+        if mock == original || mock.trim().is_empty() || !unique && !is_wordy(kind) && kind != Kind::Address {
+            return self.key(kind, original);
+        }
+        if numeric {
+            if kind == Kind::Address {
+                let pairs: Vec<_> = number_groups(&mock).into_iter().zip(number_groups(original)).collect();
+                self.numbers.extend(pairs);
+            } else {
+                self.numbers.insert(solid(&mock), solid(original));
             }
         }
         self.done.insert(key, mock.clone());
@@ -570,19 +732,30 @@ impl Mocker {
         let start = self.rng.below(plain);
         let order: Vec<&String> = list[..plain].iter().cycle().skip(start).take(plain).chain(&list[plain..]).collect();
         let begin = |w: &str| w.to_lowercase().chars().take(4).collect::<String>();
+        // One letter apart, two names could be taken for each other in another alphabet.
+        let near = |w: &str| {
+            let s = skeleton(w);
+            self.mock_skeletons.iter().any(|m| distance(m, &s) <= 1)
+        };
         let ok = |w: &String, strict: bool| {
             let l = w.to_lowercase();
             l != avoid.to_lowercase()
                 && !self.used.contains(&l)
                 && !self.taken.iter().any(|t| t.starts_with(&l))
                 && (!strict
-                    || !self.used_skeletons.contains(&skeleton(w)) && !self.used.iter().any(|u| begin(u) == begin(w)))
+                    || !self.used_skeletons.contains(&skeleton(w))
+                        && !near(w)
+                        && !self.used.iter().any(|u| begin(u) == begin(w)))
         };
         let word = order
             .iter()
             .find(|w| ok(w, true))
             .or_else(|| order.iter().find(|w| ok(w, false)))
-            .map_or_else(|| list[start].clone(), |w| (*w).clone());
+            .map(|w| (*w).clone())
+            // The dictionary is over: two people must never share a mock, so the word is made of two roots.
+            .or_else(|| made_of_two(class, self.lang).into_iter().find(|w| ok(w, false)))
+            .unwrap_or_else(|| list[start].clone());
+        self.mock_skeletons.insert(skeleton(&word));
         self.used.insert(word.to_lowercase());
         self.used_skeletons.insert(skeleton(&word));
         word
@@ -598,6 +771,9 @@ impl Mocker {
             return like_case_latin(word, &self.stems[&key]);
         }
         let (guess, mut stem, mut ending) = split(word, given);
+        // «Кавалёў» and «Кавалёва» are one surname.
+        let short_u = stem.ends_with('ў');
+        stem = root(stem);
         let mut class = guess;
         // Another form of the same word was already seen with a longer or shorter stem.
         let lower = word.to_lowercase();
@@ -624,7 +800,8 @@ impl Mocker {
             self.stems.insert(stem.clone(), m);
         }
         let mock_stem = self.stems[&stem].clone();
-        like_case(word, &join(&mock_stem, &ending, &stem, self.lang))
+        let sample = if short_u { stem.trim_end_matches('в').to_string() + "ў" } else { stem };
+        like_case(word, &join(&mock_stem, &ending, &sample, self.lang))
     }
 
     fn initial(&mut self, c: char) -> char {
@@ -708,12 +885,23 @@ impl Mocker {
                 out.push_str(piece);
             }
         }
-        if !changed && !original.chars().any(|c| c.is_ascii_digit()) {
-            // A name in lower case: change the first significant word anyway.
-            if let Some(w) = name_words(original).into_iter().find(|w| w.chars().count() > 3 && !keeps(w)) {
-                let m = self.word(w, false, Class::LatinWord);
-                return original.replacen(w, &m, 1);
-            }
+        if !changed {
+            // Nothing is capitalised: any of the words may be the name, so all of them change.
+            out = parts
+                .iter()
+                .enumerate()
+                .map(|(i, piece)| {
+                    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+                    let code = i > 0 && digit(parts[i - 1].chars().last())
+                        || digit(parts.get(i + 1).and_then(|p| p.chars().next()));
+                    let word = piece.chars().next().is_some_and(char::is_alphabetic) && piece.chars().count() > 2;
+                    if word && !code && !keeps(piece) {
+                        self.word(piece, false, Class::LatinWord)
+                    } else {
+                        (*piece).to_string()
+                    }
+                })
+                .collect();
         }
         if out.chars().any(|c| c.is_ascii_digit()) { self.digits(&out, false) } else { out }
     }
@@ -766,18 +954,24 @@ impl Mocker {
                 return (*name).to_string();
             }
         }
-        self.counter += 1;
-        format!("{} {}", names.first().unwrap_or(&ORGS.rows[start][column(self.lang)]), self.counter + 1)
+        if self.lang.is_slavic() {
+            let end = if self.lang == Lang::Be { "і" } else { "ий" };
+            like_case("Аб", &format!("{}{end}", self.fresh(Class::Adjective, "")))
+        } else {
+            self.fresh(Class::LatinWord, "")
+        }
     }
 
     fn position(&mut self, original: &str) -> String {
         let start = self.rng.below(POSITIONS.rows.len());
-        let row = (0..POSITIONS.rows.len())
-            .map(|i| POSITIONS.rows[(start + i) % POSITIONS.rows.len()])
-            .find(|r| {
-                !self.used.contains(r[column(self.lang)]) && !original.to_lowercase().contains(r[column(self.lang)])
-            })
-            .unwrap_or(POSITIONS.rows[start]);
+        let row = (0..POSITIONS.rows.len()).map(|i| POSITIONS.rows[(start + i) % POSITIONS.rows.len()]).find(|r| {
+            let word = r[column(self.lang)];
+            // A visible «оператор» would be taken for the mock.
+            let seen = self.taken.iter().any(|t| word.split(' ').any(|w| t.starts_with(w)));
+            !self.used.contains(word) && !seen
+        });
+        // All of them are used: a numbered key will be made.
+        let Some(row) = row else { return original.to_string() };
         let word = row[column(self.lang)];
         self.used.insert(word.to_string());
         if !self.lang.is_slavic() {
@@ -801,14 +995,15 @@ impl Mocker {
     }
 
     fn date(&mut self, original: &str) -> String {
-        if !written_dates(original).is_empty() {
+        if !written_dates(original).is_empty() || dates(original).is_empty() && date_in_words(original).is_some() {
             // A date in words (even partly) becomes an ordinary one: otherwise some of the words would stay real.
-            let year = 1990 + self.rng.below(35) as i32;
-            let date = Date {
+            let random = Date {
                 day: Some(1 + self.rng.below(28) as u32),
                 month: 1 + self.rng.below(12) as u32,
-                year: Some(year),
+                year: Some(1990 + self.rng.below(35) as i32),
             };
+            // The same date in digits elsewhere must get the same mock.
+            let date = date_in_words(original).map_or(random, |d| self.shift(d));
             return plain_date(date, self.lang) + year_word(original).unwrap_or("");
         }
         let found = dates(original);
@@ -821,7 +1016,7 @@ impl Mocker {
                 out.push_str(&self.around_date(&between));
                 let part = &original[d.range.clone()];
                 let inner = &dates(part)[0];
-                out.push_str(&splice(part, inner.edits(part, inner.date.shift(self.days), self.lang)));
+                out.push_str(&splice(part, inner.edits(part, self.shift(inner.date), self.lang)));
                 pos = d.range.end;
             }
             let rest = original[pos..].to_string();
@@ -864,10 +1059,56 @@ impl Mocker {
     }
 
     pub fn shift(&self, date: Date) -> Date {
-        date.shift(self.days)
+        let group = date.number().and_then(|n| self.groups.iter().rev().find(|(start, _)| *start <= n));
+        date.shift(group.map_or(self.days, |(_, shift)| *shift))
+    }
+
+    /// A login keeps no part of the name: three or more letters attached to digits change («melnikova85»).
+    fn letters_by_digits(&mut self, text: &str) -> String {
+        const UNITS: &str = "руб грн коп usd eur uah byn rub byr год года году year дней days кг";
+        let mut out = String::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let solid = rest.chars().next().is_some_and(char::is_alphanumeric);
+            let end = rest.find(|c: char| c.is_alphanumeric() != solid).unwrap_or(rest.len());
+            let (token, tail) = rest.split_at(end);
+            rest = tail;
+            if !solid || !token.contains(|c: char| c.is_ascii_digit()) {
+                out.push_str(token);
+                continue;
+            }
+            let runs: Vec<&str> = token.split(|c: char| !c.is_alphabetic()).collect();
+            let long = |r: &str| r.chars().count() >= 3 && !UNITS.split(' ').any(|u| u == r.to_lowercase());
+            let mut vowel = false;
+            let mut run = 0;
+            for c in token.chars() {
+                if !c.is_alphabetic() {
+                    out.push(c);
+                    run += 1;
+                    continue;
+                }
+                if !long(runs[run]) {
+                    out.push(c);
+                    continue;
+                }
+                let list = match (is_cyrillic(c), vowel) {
+                    (true, true) => "аеиоу",
+                    (true, false) => "бвдзклмнпрст",
+                    (false, true) => "aeiou",
+                    (false, false) => "bdfklmnprstv",
+                };
+                vowel = !vowel;
+                let small = c.to_lowercase().next().unwrap_or(c);
+                let list: Vec<char> = list.chars().filter(|l| *l != small).collect();
+                let new = list[self.rng.below(list.len())];
+                out.extend(if c.is_uppercase() { new.to_uppercase().collect::<Vec<_>>() } else { vec![new] });
+            }
+        }
+        out
     }
 
     fn digits(&mut self, original: &str, letters: bool) -> String {
+        let original = &self.letters_by_digits(original);
         let mut out = String::new();
         let mut prev_digit = false;
         for (i, c) in original.char_indices() {
@@ -888,6 +1129,10 @@ impl Mocker {
                 let country = original.len() > 14 && i < 2;
                 if letters && c.is_ascii_uppercase() && !country {
                     out.push(char::from(b"ABCEHKMPTX"[self.rng.below(10)]));
+                } else if letters && is_cyrillic(c) && c.is_uppercase() && !original.contains(char::is_lowercase) {
+                    // Letters that sound and look the same in Latin, so the series is recognised in any translation.
+                    let list: Vec<char> = "АЕКМОТ".chars().filter(|l| *l != c).collect();
+                    out.push(list[self.rng.below(list.len())]);
                 } else {
                     out.push(c);
                 }
@@ -895,6 +1140,23 @@ impl Mocker {
         }
         out
     }
+}
+
+/// «Кавалёў» → «кавалёв»: the stem all forms of the surname share.
+fn root(stem: String) -> String {
+    match stem.strip_suffix('ў') {
+        Some(s) => format!("{s}в"),
+        None => stem,
+    }
+}
+
+/// Letters and digits only.
+fn solid(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
+}
+
+fn number_groups(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|t| t.contains(|c: char| c.is_ascii_digit())).map(solid).collect()
 }
 
 /// The legal form at the end of a Latin name, with the space or comma before it.
@@ -1099,5 +1361,71 @@ mod tests {
         ] {
             assert_eq!(shape(&m.mock(k, s)), shape(s));
         }
+    }
+
+    #[test]
+    fn different_originals_never_share_a_mock() {
+        let check = |lang: Lang, document: &str, kind: Kind, list: &[String]| {
+            for seed in 0..5 {
+                let mut m = Mocker::new(lang, seed, document);
+                m.stays_visible(document);
+                m.learn(&list.iter().map(|s| (kind, s.clone())).collect::<Vec<_>>());
+                let mocks: BTreeSet<String> = list.iter().map(|s| m.mock(kind, s).to_lowercase()).collect();
+                assert_eq!(mocks.len(), list.len(), "{kind:?} {mocks:?}");
+                if kind == Kind::Number {
+                    assert!(!mocks.contains("7") && !mocks.contains("4"), "visible: {mocks:?}");
+                }
+            }
+        };
+        let numbers: Vec<String> = (1..=60).map(|n| n.to_string()).collect();
+        check(Lang::Ru, "по пункту 7 в 4 экземплярах", Kind::Number, &numbers);
+        let words = |s: &str, f: &str| s.split(' ').map(|w| f.replace('_', w)).collect::<Vec<_>>();
+        let list =
+            "Альфа Бета Гамма Дельта Сигма Омега Лямбда Каппа Тета Йота Эпсилон Дзета Омикрон Ипсилон Кси Тау Ро Мю";
+        check(Lang::Ru, "", Kind::Org, &words(list, "ООО «_»"));
+        let jobs = "директор бухгалтер повар слесарь врач юрист инженер токарь маляр водитель сторож электрик плотник \
+                    столяр механик кассир агроном ветеринар учитель";
+        check(Lang::Ru, "", Kind::Position, &jobs.split_whitespace().map(str::to_string).collect::<Vec<_>>());
+        let men =
+            "Иван Борис Вадим Глеб Егор Кирилл Лев Максим Марк Олег Пётр Роман Руслан Семён Степан Тарас Фёдор Артём";
+        check(Lang::Ru, "", Kind::Person, &words(men, "_"));
+    }
+
+    #[test]
+    fn forms_with_a_short_u_are_one_surname() {
+        let mut m = mocker(Lang::Be, "", &[]);
+        let (a, b) = (m.mock(Kind::Person, "Кавалёў Ігар"), m.mock(Kind::Person, "Кавалёвым"));
+        let a = a.split(' ').next().unwrap().trim_end_matches('ў').to_string();
+        assert!(b.starts_with(&a), "{a} {b}");
+    }
+
+    #[test]
+    fn one_date_in_words_and_in_digits_has_one_mock_and_far_dates_move_apart() {
+        for (lang, words, digits) in [
+            (Lang::Ru, "двадцать шестого апреля две тысячи двадцать четвёртого года", "26.04.2024"),
+            (Lang::Ru, "семнадцатого августа тысяча девятьсот восемьдесят четвёртого года", "17.08.1984"),
+            (Lang::Be, "дваццаць шостага красавіка дзве тысячы дваццаць чацвёртага года", "26.04.2024"),
+            (Lang::Uk, "двадцять шостого квітня дві тисячі двадцять четвертого року", "26.04.2024"),
+            (Lang::En, "the twenty-sixth of April two thousand and twenty-four", "26.04.2024"),
+            (Lang::It, "ventisei aprile duemilaventiquattro", "26.04.2024"),
+        ] {
+            assert_eq!(date_in_words(words), Some(dates(digits)[0].date), "{words}");
+            let mut m = mocker(lang, "", &[(Kind::Date, words), (Kind::Date, digits)]);
+            let (a, b) = (m.mock(Kind::Date, words), m.mock(Kind::Date, digits));
+            assert_eq!(dates(&a)[0].date, dates(&b)[0].date, "{a} {b}");
+        }
+        let list = ["17.08.1984", "11.05.2009", "01.01.2023", "31.12.2023"].map(|d| (Kind::Date, d));
+        let mut m = mocker(Lang::Ru, "", &list);
+        let day = |s: &str| dates(s)[0].date.number().unwrap();
+        let shifts: Vec<i64> = list.iter().map(|(k, d)| day(&m.mock(*k, d)) - day(d)).collect();
+        assert!(shifts[2] == shifts[3] && shifts[0] != shifts[2] && shifts[1] != shifts[2], "{shifts:?}");
+    }
+
+    #[test]
+    fn invented_addresses_do_not_occur_in_the_document() {
+        let text = "Образец: https://example.org/1, contact1@example.org";
+        let mut m = mocker(Lang::Ru, text, &[]);
+        let (a, b) = (m.mock(Kind::Url, "https://example.org/1"), m.mock(Kind::Email, "contact1@example.org"));
+        assert!(!a.contains("example.org") && !b.contains("example.org"), "{a} {b}");
     }
 }

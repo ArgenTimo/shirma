@@ -17,6 +17,7 @@ type Known = &'static [(Kind, &'static str)];
 
 /// A model that answers with these quotes when they are on the page.
 struct Model(Known);
+impl Mind for Model {}
 impl Finder for Model {
     fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError> {
         Ok(self.0.iter().filter(|(_, t)| page.contains(t)).map(|(k, t)| (*k, (*t).to_string())).collect())
@@ -46,7 +47,7 @@ impl Table {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let wake = Box::new(move |_: &_, _| Ok(Box::new(Model(model)) as Box<dyn Mind>));
-        let desk = Desk::new(&dir.join("data"), &dir.join("out"), Path::new("missing.so"), wake).unwrap();
+        let desk = Desk::new(&dir.join("data"), &[dir.join("out")], Path::new("missing.so"), wake).unwrap();
         Self { desk, dir }
     }
 

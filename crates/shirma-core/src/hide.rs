@@ -1,13 +1,13 @@
 //! First half of the way: a document with findings → a document with mocks.
 
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
-use crate::lang::Lang;
-use crate::mock::{Mocker, keeps, name_words, split};
+use crate::lang::{Lang, distance, is_cyrillic, plain_latin, skeleton, to_latin};
+use crate::mock::{Mocker, keeps, split};
 use crate::rules::{self, Finding, Kind};
 use crate::sanitize::{self, Report};
 use crate::xml::{self, Scanner, TokenKind, splice};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// One replacement. This is enough to put everything back.
@@ -46,12 +46,14 @@ pub fn hide_allowing(
     seed: u64,
     allowed: &BTreeSet<String>,
 ) -> Result<Hidden, DocxError> {
-    let mut best = hide_once(pkg, ps, findings, seed, allowed)?;
+    let mut best = hide_once(pkg, ps, findings, seed, allowed, false)?;
     for i in 1..ATTEMPTS {
         if best.leaks.is_empty() {
             break;
         }
-        let next = hide_once(pkg, ps, findings, seed.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)), allowed)?;
+        let seed = seed.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        // The last attempt puts numbered keys where a mock still repeats real data, so there is always a way out.
+        let next = hide_once(pkg, ps, findings, seed, allowed, i + 1 == ATTEMPTS)?;
         if next.leaks.len() < best.leaks.len() {
             best = next;
         }
@@ -61,49 +63,36 @@ pub fn hide_allowing(
 
 /// Every form in which a piece of text is compared with hidden data: each word and the whole without separators.
 pub fn forms(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = tokens(text).iter().map(|t| t.to_lowercase()).collect();
+    let mut out: Vec<String> = tokens(text).into_iter().map(|(_, t)| t.to_lowercase()).collect();
     out.push(squash(text).into_iter().map(|(c, ..)| c).collect());
     out
 }
 
 /// Visible places that repeat hidden data: the same word elsewhere, the same number in another notation.
 pub fn exposed(ps: &[Paragraph], findings: &[Vec<Finding>], allowed: &BTreeSet<String>) -> Vec<(usize, Range<usize>)> {
-    let replacements: Vec<Replacement> = findings
-        .iter()
-        .enumerate()
-        .flat_map(|(paragraph, fs)| {
-            fs.iter().map(move |f| Replacement {
-                paragraph,
-                range: f.range.clone(),
-                kind: f.kind,
-                original: ps[paragraph].text[f.range.clone()].to_string(),
-                mock: String::new(),
-            })
-        })
-        .collect();
-    let secrets = Secrets::new(&replacements, allowed);
+    let secrets = Secrets::new(&hidden(ps, findings), allowed);
     let mut out = Vec::new();
     for (i, p) in ps.iter().enumerate() {
         // Hidden places and laws turn into spaces, so positions stay the same.
         let closed = findings[i].iter().map(|f| f.range.clone()).chain(rules::law_numbers(&p.text));
         let text =
             splice(&p.text, merge(closed.collect()).into_iter().map(|r| (r.clone(), " ".repeat(r.len()))).collect());
-        let mut found: Vec<Range<usize>> = secrets.places(&text);
-        let mut start = None;
-        for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
-            if c.is_alphanumeric() || matches!(c, '\'' | '’') && start.is_some() {
-                start.get_or_insert(at);
-            } else if let Some(from) = start.take() {
-                let word = &text[from..at];
-                let secret = |t: &String| t.chars().next().is_some_and(char::is_uppercase) && secrets.word(t);
-                if tokens(word).iter().any(secret) {
-                    found.push(from..at);
-                }
-            }
-        }
+        let found = secrets.hits(&text, true);
         out.extend(merge(found).into_iter().map(|r| (i, r)));
     }
     out
+}
+
+/// The hidden places without mocks: enough to know what is secret.
+fn hidden(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<Replacement> {
+    let place = |paragraph: usize, f: &Finding| Replacement {
+        paragraph,
+        range: f.range.clone(),
+        kind: f.kind,
+        original: ps[paragraph].text[f.range.clone()].to_string(),
+        mock: String::new(),
+    };
+    findings.iter().enumerate().flat_map(|(i, fs)| fs.iter().map(move |f| place(i, f))).collect()
 }
 
 fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
@@ -124,6 +113,7 @@ fn hide_once(
     findings: &[Vec<Finding>],
     seed: u64,
     allowed: &BTreeSet<String>,
+    keys: bool,
 ) -> Result<Hidden, DocxError> {
     let whole = ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
     let lang = Lang::detect(&whole);
@@ -132,6 +122,10 @@ fn hide_once(
     let all: Vec<(Kind, String)> =
         findings.iter().enumerate().flat_map(|(i, fs)| fs.iter().map(move |f| (f.kind, surface(i, f)))).collect();
     mocker.learn(&all);
+    for (p, fs) in ps.iter().zip(findings) {
+        mocker.stays_visible(&splice(&p.text, fs.iter().map(|f| (f.range.clone(), " ".to_string())).collect()));
+    }
+    let secrets = Secrets::new(&hidden(ps, findings), allowed);
 
     let mut replacements = Vec::new();
     let mut edits = Vec::new();
@@ -139,7 +133,10 @@ fn hide_once(
         let mut list = Vec::new();
         for f in fs {
             let original = surface(paragraph, f);
-            let mock = mocker.mock(f.kind, &original);
+            let mut mock = mocker.mock(f.kind, &original);
+            if keys && !secrets.hits(&mock, false).is_empty() {
+                mock = mocker.key(f.kind, &original);
+            }
             list.push((f.range.clone(), mock.clone()));
             replacements.push(Replacement { paragraph, range: f.range.clone(), kind: f.kind, original, mock });
         }
@@ -153,7 +150,11 @@ fn hide_once(
         return Err(DocxError::Unrecorded);
     }
     let cleaned = sanitize::sanitize(&mut out)?;
-    let leaks = leaks(&out, &replacements, allowed)?;
+    let mut leaks = leaks(&out, &replacements, &secrets)?;
+    // The same search that asks the person, so nothing is refused without a question.
+    leaks.extend(exposed(ps, findings, allowed).into_iter().map(|(i, _)| i));
+    leaks.sort_unstable();
+    leaks.dedup();
     Ok(Hidden { file: out.write()?, lang, replacements, cleaned, leaks })
 }
 
@@ -184,63 +185,147 @@ struct Secrets {
     words: BTreeSet<String>,
     /// Stems of names and cities: they catch other grammatical cases.
     stems: BTreeSet<String>,
+    /// Words and stems of people and towns: they are noticed in lower case too.
+    names: BTreeSet<String>,
+    name_stems: BTreeSet<String>,
+    /// Stems of organisations: «Берёзкой».
+    org_stems: BTreeSet<String>,
+    /// Surnames of three letters in all their forms: only exact matches count.
+    short: BTreeSet<String>,
+    /// Consonants → the Latin spelling, separately for names written in Cyrillic and in Latin letters.
+    sounds: [BTreeMap<String, String>; 2],
     /// Numbers, phones, dates and amounts without spaces and punctuation.
     values: BTreeSet<Vec<char>>,
     /// Left visible by the person.
     allowed: BTreeSet<String>,
 }
 
+/// Mail services used by everybody: they say nothing about the person.
+const MAIL: &str = "gmail.com mail.ru yandex.ru yandex.by ya.ru tut.by bk.ru list.ru inbox.ru rambler.ru ukr.net i.ua \
+    meta.ua outlook.com hotmail.com icloud.com yahoo.com yahoo.it libero.it virgilio.it tiscali.it alice.it proton.me \
+    gmx.com example.org example.com example.net";
+
 impl Secrets {
     fn new(replacements: &[Replacement], allowed: &BTreeSet<String>) -> Self {
-        let mut s = Self { allowed: allowed.clone(), ..Self::default() };
+        let solid = |t: &str| squash(t).into_iter().map(|(c, ..)| c).collect::<String>();
+        let mut s = Self::default();
+        for a in allowed {
+            s.allowed.extend(tokens(a).into_iter().map(|(_, t)| t.to_lowercase()));
+            s.allowed.insert(solid(a));
+        }
         for r in replacements {
-            let named = matches!(r.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other);
+            let person = matches!(r.kind, Kind::Person | Kind::City);
+            let named = person || matches!(r.kind, Kind::Address | Kind::Other);
             let coded = matches!(r.kind, Kind::DocNumber | Kind::Account | Kind::Number | Kind::Amount);
             if named || coded || r.kind == Kind::Org {
-                for t in tokens(&r.original) {
+                for (_, t) in tokens(&r.original) {
                     let capital = t.chars().next().is_some_and(char::is_uppercase);
-                    if !capital || t.chars().count() < 4 || keeps(&t) || t.chars().any(|c| c.is_ascii_digit()) {
+                    let low = t.to_lowercase();
+                    let size = low.chars().count();
+                    if t.chars().any(|c| c.is_ascii_digit()) {
+                        // The name inside a login: «melnikova85».
+                        if !matches!(r.kind, Kind::Account | Kind::DocNumber | Kind::Address) && size >= 5 {
+                            let runs = low.split(|c: char| !c.is_alphabetic()).filter(|x| x.chars().count() >= 5);
+                            s.names.extend(runs.map(str::to_string));
+                        }
+                        continue;
+                    }
+                    if keeps(&t) || !(capital || r.kind == Kind::Person) {
+                        continue;
+                    }
+                    if size == 3 && r.kind == Kind::Person {
+                        s.short.extend(forms_of_three(&low));
+                    }
+                    if size < 4 {
                         continue;
                     }
                     let stem = split(&t, false).1;
-                    if named && stem.chars().count() >= 4 {
-                        s.stems.insert(stem);
+                    let long = stem.chars().count() >= 4;
+                    if named && long {
+                        s.stems.insert(stem.clone());
                     }
-                    s.words.insert(t.to_lowercase());
+                    if r.kind == Kind::Org && stem.chars().count() >= 5 {
+                        s.org_stems.insert(stem.clone());
+                    }
+                    if person {
+                        s.names.insert(low.clone());
+                        if long {
+                            s.name_stems.insert(stem.clone());
+                        }
+                    }
+                    if person || r.kind == Kind::Org {
+                        let cyrillic = low.chars().any(is_cyrillic);
+                        let base = if cyrillic { to_latin(&stem, Lang::Ru) } else { low.clone() };
+                        s.sounds[usize::from(!cyrillic)].insert(skeleton(&stem), base);
+                    }
+                    s.words.insert(low);
                 }
             }
             let digits = r.original.chars().filter(char::is_ascii_digit).count();
             if digits >= 5 || matches!(r.kind, Kind::Email | Kind::Url) {
-                s.values.insert(squash(&r.original).into_iter().map(|(c, ..)| c).collect());
+                s.values.insert(solid(&r.original).chars().collect());
             }
-            for t in tokens(&r.original).into_iter().filter(|t| t.chars().filter(char::is_ascii_digit).count() >= 5) {
-                s.values.insert(squash(&t).into_iter().map(|(c, ..)| c).collect());
+            for (_, t) in tokens(&r.original) {
+                let digits = t.chars().filter(char::is_ascii_digit).count();
+                if digits >= 5 || digits > 0 && t.chars().filter(|c| c.is_alphabetic()).count() >= 4 {
+                    s.values.insert(solid(&t).chars().collect());
+                }
+            }
+            if let Some(domain) = domain(r) {
+                s.values.insert(solid(&domain).chars().collect());
             }
         }
-        s.words.retain(|w| !allowed.contains(w));
-        s.values.retain(|v| v.len() >= 5 && !allowed.contains(&v.iter().collect::<String>()));
+        let open = s.allowed.clone();
+        for list in [&mut s.words, &mut s.names, &mut s.short] {
+            list.retain(|w| !open.contains(w));
+        }
+        s.values.retain(|v| v.len() >= 5 && !open.contains(&v.iter().collect::<String>()));
         s
     }
 
-    fn word(&self, token: &str) -> bool {
+    /// Whether a word is secret. `weak`: also the signs that need a person's opinion.
+    fn word(&self, token: &str, weak: bool) -> bool {
         let low = token.to_lowercase();
         if self.allowed.contains(&low) {
             return false;
         }
         let length = low.chars().count();
-        self.words.contains(&low)
-            || self.stems.iter().any(|s| low.starts_with(s.as_str()) && length <= s.chars().count() + 3)
+        let capital = token.chars().next().is_some_and(char::is_uppercase);
+        let grows = |stems: &BTreeSet<String>| {
+            stems.iter().any(|s| low.starts_with(s.as_str()) && length <= s.chars().count() + 3)
+        };
+        if capital && (self.words.contains(&low) || grows(&self.stems)) {
+            return true;
+        }
+        if !weak {
+            return false;
+        }
+        if token.contains(|c: char| c.is_ascii_digit()) {
+            let runs = token.split(|c: char| !c.is_alphabetic());
+            return runs.filter(|r| r.chars().count() >= 5).any(|r| self.word(r, true));
+        }
+        if self.names.contains(&low)
+            || grows(&self.name_stems)
+            || capital && (self.short.contains(&low) || grows(&self.org_stems))
+        {
+            return true;
+        }
+        // The same name in the other alphabet.
+        let cyrillic = low.chars().any(is_cyrillic);
+        let sound = skeleton(&low);
+        let size = sound.chars().count();
+        let Some(known) = self.sounds[usize::from(cyrillic)].get(&sound).filter(|_| length >= 4) else { return false };
+        let spelled = if cyrillic { to_latin(&low, Lang::Ru) } else { low };
+        (capital || size >= 5) && size >= 3 && distance(known, &spelled) <= if size >= 5 { 5 } else { 3 }
     }
 
-    /// The whole value, from boundary to boundary: "10000" inside someone else's account number does not count.
-    fn value(&self, text: &str, shortest: usize) -> bool {
-        let chars = squash(text);
-        self.values.iter().filter(|v| v.len() >= shortest).any(|v| {
-            chars.windows(v.len()).any(|w| w[0].1 && w[v.len() - 1].2 && w.iter().zip(v).all(|((c, ..), k)| c == k))
-        })
+    /// Where the secrets are, in bytes. Values are compared whole: "10000" inside another number does not count.
+    fn hits(&self, text: &str, weak: bool) -> Vec<Range<usize>> {
+        let mut out = self.places(text);
+        out.extend(tokens(text).into_iter().filter(|(_, t)| self.word(t, weak)).map(|(r, _)| r));
+        out
     }
 
-    /// Where the values are, in bytes.
     fn places(&self, text: &str) -> Vec<Range<usize>> {
         let chars = squash(text);
         let mut out = Vec::new();
@@ -260,31 +345,130 @@ impl Secrets {
     }
 
     fn in_text(&self, text: &str) -> bool {
-        let capital = |t: &String| t.chars().next().is_some_and(char::is_uppercase);
-        tokens(text).iter().filter(|t| capital(t)).any(|t| self.word(t)) || self.value(text, 5)
+        !self.hits(text, false).is_empty()
     }
 
     /// Attributes hold many sizes like `w:w="10000"`, so short numbers are not searched for there.
     fn in_attribute(&self, value: &str) -> bool {
-        tokens(value).iter().any(|t| self.words.contains(&t.to_lowercase())) || self.value(value, 7)
+        tokens(value).iter().any(|(_, t)| self.words.contains(&t.to_lowercase()))
+            || self.places(value).iter().any(|r| squash(&value[r.clone()]).len() >= 7)
     }
 }
 
+/// «Цой» → «Цоя», «Ким» → «Кима».
+fn forms_of_three(word: &str) -> Vec<String> {
+    let mut out = vec![word.to_string()];
+    if let Some(stem) = word.strip_suffix('й') {
+        out.extend(["я", "ю", "ем", "е"].map(|e| format!("{stem}{e}")));
+    } else if word.chars().all(is_cyrillic) && !word.ends_with(['а', 'я', 'о', 'е', 'и', 'у', 'ь']) {
+        out.extend(["а", "у", "ом", "ем", "е", "ым"].map(|e| format!("{word}{e}")));
+    }
+    out
+}
+
+/// The site a hidden address belongs to, unless it is a common mail service.
+fn domain(r: &Replacement) -> Option<String> {
+    let low = r.original.trim().to_lowercase();
+    let host = match r.kind {
+        Kind::Email => low.rsplit_once('@')?.1.to_string(),
+        Kind::Url => {
+            let rest = low.split_once("://").map_or(low.as_str(), |(_, x)| x);
+            rest.split(['/', '?', '#', ':']).next()?.trim_start_matches("www.").to_string()
+        }
+        _ => return None,
+    };
+    (host.contains('.') && !MAIL.split_whitespace().any(|m| m == host)).then_some(host)
+}
+
+/// Text as a person sees it: without invisible characters, with composed letters and without the dots of «ё».
+/// Each character comes with its bytes in the source.
+fn folded(text: &str) -> Vec<(char, Range<usize>)> {
+    let mut out: Vec<(char, Range<usize>)> = Vec::new();
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        {
+            continue;
+        }
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            if let Some((base, at)) = out.last_mut() {
+                *base = match (*base, c) {
+                    ('и', '\u{306}') => 'й',
+                    ('И', '\u{306}') => 'Й',
+                    ('у', '\u{306}') => 'ў',
+                    ('У', '\u{306}') => 'Ў',
+                    ('і', '\u{308}') => 'ї',
+                    ('І', '\u{308}') => 'Ї',
+                    (b, _) => b,
+                };
+                at.end = end;
+            }
+            continue;
+        }
+        let c = match c {
+            'ё' => 'е',
+            'Ё' => 'Е',
+            '’' | 'ʼ' | '`' => '\'',
+            c if c.is_ascii() || is_cyrillic(c) => c,
+            c if c.is_uppercase() => {
+                let small = c.to_lowercase().next().unwrap_or(c);
+                let plain = plain_latin(small);
+                if plain == small { c } else { plain.to_ascii_uppercase() }
+            }
+            c => plain_latin(c),
+        };
+        out.push((c, i..end));
+    }
+    out
+}
+
+const LOOK_ALIKE: [(char, char); 26] = [
+    ('А', 'A'),
+    ('В', 'B'),
+    ('Е', 'E'),
+    ('К', 'K'),
+    ('М', 'M'),
+    ('Н', 'H'),
+    ('О', 'O'),
+    ('Р', 'P'),
+    ('С', 'C'),
+    ('Т', 'T'),
+    ('Х', 'X'),
+    ('У', 'Y'),
+    ('І', 'I'),
+    ('Ј', 'J'),
+    ('Ѕ', 'S'),
+    ('а', 'a'),
+    ('е', 'e'),
+    ('о', 'o'),
+    ('р', 'p'),
+    ('с', 'c'),
+    ('х', 'x'),
+    ('у', 'y'),
+    ('і', 'i'),
+    ('к', 'k'),
+    ('ј', 'j'),
+    ('ѕ', 's'),
+];
+
 /// Letters and digits without separators: the character, whether it starts a word, whether it ends one, its byte.
 fn squash(text: &str) -> Vec<(char, bool, bool, usize)> {
-    let (bytes, chars): (Vec<usize>, Vec<char>) = text.char_indices().unzip();
-    let solid = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|c| c.is_alphanumeric());
+    let chars = folded(text);
+    let solid = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|(c, _)| c.is_alphanumeric());
     let mut out = Vec::new();
-    for (i, c) in chars.iter().enumerate().filter(|(_, c)| c.is_alphanumeric()) {
+    for (i, (c, at)) in chars.iter().enumerate().filter(|(_, (c, _))| c.is_alphanumeric()) {
         let (starts, ends) = (!solid(i.checked_sub(1)), !solid(Some(i + 1)));
-        out.extend(c.to_lowercase().map(|c| (c, starts, ends, bytes[i])));
+        // Capitals look alike in more letters than small ones: «НВ» and "HB".
+        for upper in c.to_uppercase() {
+            let c = LOOK_ALIKE.iter().find(|(from, _)| *from == upper).map_or(upper, |(_, to)| *to);
+            out.extend(c.to_lowercase().map(|c| (c, starts, ends, at.start)));
+        }
     }
     out
 }
 
 /// Looks for the originals in the finished file: in the text, the properties and any attributes.
-fn leaks(pkg: &Package, replacements: &[Replacement], allowed: &BTreeSet<String>) -> Result<Vec<usize>, DocxError> {
-    let secrets = Secrets::new(replacements, allowed);
+fn leaks(pkg: &Package, replacements: &[Replacement], secrets: &Secrets) -> Result<Vec<usize>, DocxError> {
     let mut out: BTreeSet<usize> = replacements.iter().filter(|r| r.mock == r.original).map(|r| r.paragraph).collect();
     for (i, p) in pkg.paragraphs()?.iter().enumerate() {
         // Numbers and dates of laws stay visible by the owner's decision.
@@ -316,11 +500,56 @@ fn leaks(pkg: &Package, replacements: &[Replacement], allowed: &BTreeSet<String>
     Ok(out.into_iter().collect())
 }
 
-fn tokens(text: &str) -> Vec<String> {
-    let mut out: Vec<String> =
-        text.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect();
-    out.extend(name_words(text).into_iter().filter(|w| w.contains(['\'', '’'])).map(str::to_string));
+/// Words of the text and their places. A word broken by a hyphen or with an apostrophe comes both in parts and whole.
+fn tokens(text: &str) -> Vec<(Range<usize>, String)> {
+    let chars = folded(text);
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    for (i, (c, _)) in chars.iter().enumerate() {
+        match parts.last_mut() {
+            Some(p) if c.is_alphanumeric() && p.end == i => p.end = i + 1,
+            _ if c.is_alphanumeric() => parts.push(i..i + 1),
+            _ => {}
+        }
+    }
+    let bytes = |r: &Range<usize>| chars[r.start].1.start..chars[r.end - 1].1.end;
+    let word = |r: &Range<usize>| one_alphabet(&chars[r.clone()].iter().map(|(c, _)| *c).collect::<String>());
+    let mut out: Vec<(Range<usize>, String)> = parts.iter().map(|r| (bytes(r), word(r))).collect();
+    let letter = |i: usize| chars[i].0.is_alphabetic();
+    for w in parts.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if !letter(a.end - 1) || !letter(b.start) {
+            continue;
+        }
+        let between: String = chars[a.end..b.start].iter().map(|(c, _)| *c).collect();
+        let whole = bytes(&(a.start..b.end));
+        // A hidden place turned into a long row of spaces does not join its neighbours.
+        if between.len() > 4 {
+            continue;
+        }
+        if between == "'" {
+            out.push((whole, word(a) + "'" + &word(b)));
+        } else if between.starts_with(['-', '‐', '¬', '\n'])
+            && between.trim_start_matches(['-', '‐', '¬']).trim().is_empty()
+            && chars[b.start].0.is_lowercase()
+        {
+            out.push((whole, one_alphabet(&(word(a) + &word(b)))));
+        }
+    }
     out
+}
+
+/// A word that mixes alphabets («Мeльникова» with a Latin "e") is rewritten in the one most of its letters belong to.
+fn one_alphabet(word: &str) -> String {
+    let cyrillic = word.chars().filter(|c| is_cyrillic(*c)).count();
+    let latin = word.chars().filter(char::is_ascii_alphabetic).count();
+    if cyrillic == 0 || latin == 0 {
+        return word.to_string();
+    }
+    let swap = |c: char| {
+        let pair = LOOK_ALIKE.iter().find(|(a, b)| if cyrillic >= latin { *b == c } else { *a == c });
+        pair.map_or(c, |(a, b)| if cyrillic >= latin { *a } else { *b })
+    };
+    word.chars().map(swap).collect()
 }
 
 #[cfg(test)]
@@ -386,5 +615,97 @@ mod tests {
             assert!(!s.in_text(t), "{t}");
         }
         assert!(s.in_attribute("melnik/мельникова.docx") && !s.in_attribute("10000"));
+    }
+
+    type Marked = (String, Vec<Paragraph>, Package, Vec<Vec<Finding>>);
+
+    fn corpora() -> Vec<Marked> {
+        let mut out = Vec::new();
+        for raw in [
+            include_str!("../../../tests/fixtures/synthetic/corpus.json"),
+            include_str!("../../../tests/fixtures/synthetic/control.json"),
+        ] {
+            let docs: BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+            for (code, doc) in docs {
+                let (mut lines, mut findings) = (vec![], vec![]);
+                for line in doc.lines().filter(|l| !l.trim().is_empty()) {
+                    let (mut text, mut found) = (String::new(), vec![]);
+                    for (i, part) in line.split("[[").enumerate() {
+                        let Some((mark, rest)) = part.split_once("]]").filter(|_| i > 0) else {
+                            text.push_str(part);
+                            continue;
+                        };
+                        let (kind, value) = mark.split_once('|').unwrap();
+                        let kind = match kind {
+                            "PERSON" => Kind::Person,
+                            "ORG" => Kind::Org,
+                            "ADDRESS" => Kind::Address,
+                            "CITY" => Kind::City,
+                            "DATE" => Kind::Date,
+                            "AMOUNT" => Kind::Amount,
+                            "ACCOUNT" => Kind::Account,
+                            "DOCNUM" => Kind::DocNumber,
+                            "PHONE" => Kind::Phone,
+                            "EMAIL" => Kind::Email,
+                            "POSITION" => Kind::Position,
+                            _ => Kind::Number,
+                        };
+                        found.push(Finding { range: text.len()..text.len() + value.len(), kind });
+                        text.push_str(value);
+                        text.push_str(rest);
+                    }
+                    lines.push(text);
+                    findings.push(found);
+                }
+                let pkg = Package::plain(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+                out.push((code, pkg.paragraphs().unwrap(), pkg, findings));
+            }
+        }
+        out
+    }
+
+    /// With everything marked in the corpora hidden, the last check asks about nothing.
+    #[test]
+    fn there_are_no_false_questions_about_the_corpora() {
+        let mut asked = Vec::new();
+        for (code, ps, _, findings) in corpora() {
+            for (i, r) in exposed(&ps, &findings, &BTreeSet::new()) {
+                asked.push(format!("{code}: {}", &ps[i].text[r]));
+            }
+        }
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    /// Whatever stops the file is also asked about, so "Hide all" always leads to a file.
+    #[test]
+    fn a_refusal_always_comes_with_a_question() {
+        let mut questions = 0;
+        for (code, ps, pkg, mut findings) in corpora() {
+            // The model missed every third place.
+            let mut n = 0;
+            for list in &mut findings {
+                list.retain(|_| {
+                    n += 1;
+                    n % 3 != 0
+                });
+            }
+            let mut done = false;
+            for round in 0..4 {
+                let h = hide(&pkg, &ps, &findings, 7 + round).unwrap();
+                let asked = exposed(&ps, &findings, &BTreeSet::new());
+                assert!(h.leaks.is_empty() == asked.is_empty(), "{code}: {:?} {asked:?}", h.leaks);
+                questions += asked.len();
+                if asked.is_empty() {
+                    done = true;
+                    break;
+                }
+                for (i, r) in asked {
+                    findings[i].push(Finding { range: r, kind: Kind::Other });
+                    findings[i].sort_by_key(|f| f.range.start);
+                }
+            }
+            assert!(done, "{code}: questions without end");
+        }
+        assert!(questions > 0);
     }
 }

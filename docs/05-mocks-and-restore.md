@@ -8,11 +8,11 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - Does not match words of the original document or another mock.
 - One original, one mock across the whole document.
 - Names and cities come from a hand-made dictionary with ready case forms. Organisations and job titles in it also have expected spellings in the other languages.
-- Numbers keep their shape: digits change, Latin capital letters change, the country code of an IBAN and Cyrillic letters of a passport series stay. The mock is random: its checksum is not made wrong on purpose, and phones do not come from ranges reserved for examples.
-- Email at `example.org`, links to `https://example.org/`.
-- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. A date in words becomes an ordinary date. A separate shift for dates far from the others is [decided](07-security.md), not in 0.2.0.
+- Numbers keep their shape: digits and the letters of a series change, the country code of an IBAN stays. The mock is random: its checksum is not made wrong on purpose, and phones do not come from ranges reserved for examples.
+- Email at `example.org`, links to `https://example.org/`, or another example domain when the document mentions this one.
+- Dates are shifted by a random number of days: the order of events is preserved and the year stays plausible. Dates separated by five years or more (a birth, an old passport) get different shifts, so a period that is easy to guess does not reveal them; time spans are exact only between close dates. The same date in digits and in words gets one mock.
 - Amounts get a new value of the same shape. An amount in digits and the same amount in words get unrelated mocks, and totals do not add up; the request for the AI says not to correct them.
-- Short numbers (`3`, `30`) are not unique, so they are searched for only near their place.
+- Short numbers (`3`, `30`) get mocks that differ from each other and from the numbers left visible, growing by one digit when one-digit ones run out. In the translation such a number is replaced only if the paragraph has no more of them than there were mocks; otherwise the place is listed for the person.
 
 ## The record
 
@@ -33,6 +33,10 @@ The translation is accepted as a Word file or as pasted text.
 5. The remainder is listed for the person. The model is not used in this search.
 
 All the places found are replaced in one pass, so that an inserted original is not taken for another mock. Words that still resemble mocks are listed too.
+
+A name comes back whole or not at all: when a part of it is not found, or two hidden parts of one name do not both come back, the whole name stays invented and is listed. A real surname next to an invented initial would look right and go unnoticed. A repeated mock is replaced everywhere, and anything that still looks like a mock is reported.
+
+Text pasted from a chat loses its Markdown marks and the greeting line; a Markdown table becomes cells again when that gives the structure of the original.
 
 ## How to write real data in another language
 

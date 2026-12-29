@@ -1,4 +1,11 @@
-# The whole journey on clean Windows: install, update by the button, a document there and back. Started by hand.
+# Shirma on clean Windows, started by hand. Jobs:
+#   update  update by the button, then documents there and back without a network
+#   fresh   the full installer by hand for an ordinary user who never has a network, Windows Server 2025 and Windows 11
+#   life    closing, crashes, locked files, moved folders, installing over, removal
+#   failures  an update killed half-way or met by a locked file
+#   module  the tests of the update module, built for Windows
+#   screen  sizes and scales of ordinary laptop screens
+#   trust   what Defender and SmartScreen say about the unsigned installer
 name: windows-check
 on:
   workflow_dispatch:
@@ -6,16 +13,36 @@ on:
       from:
         description: Version to update from
         default: "0.1.1"
+      version:
+        description: Published version to check
+        default: "0.2.0"
+      only:
+        description: Jobs to run, separated by spaces (all if empty)
+        default: ""
 permissions:
   contents: read
+env:
+  MODEL: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf
+  MODEL_SHA256: 00FE7986FF5F6B463E62455821146049DB6F9313603938A70800D1FB69EF11A4
+  PACKAGES: playwright==1.* python-docx==1.* pillow psutil pywin32 pywinauto
+  RELEASE: https://github.com/ArgenTimo/shirma/releases/download
+  PYTHONUTF8: "1"
+  # Inputs reach the scripts only through the environment, and only after the check in the first step of each job.
+  VERSION: ${{ inputs.version }}
+  FROM: ${{ inputs.from }}
 jobs:
-  check:
+  update:
+    if: inputs.only == '' || contains(inputs.only, 'update')
     runs-on: windows-2025
     timeout-minutes: 45
     env:
-      PYTHONUTF8: "1"
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222
     steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       - name: User folders with a Cyrillic name and a space
         shell: pwsh
@@ -35,7 +62,7 @@ jobs:
       - name: Install the earlier version silently
         shell: pwsh
         run: |
-          $v = "${{ inputs.from }}"
+          $v = $env:FROM
           curl.exe -sSfL -o setup.exe "https://github.com/ArgenTimo/shirma/releases/download/v$v/Shirma-Update-$v.exe"
           $p = Start-Process .\setup.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log" -PassThru -Wait
           "setup exit code $($p.ExitCode)"
@@ -46,13 +73,208 @@ jobs:
         run: |
           $d = "$env:HOME2\AppData\Local\app.shirma.desktop\models"
           New-Item -ItemType Directory -Force $d | Out-Null
-          curl.exe -sSfL -o "$d\Qwen3.5-4B-Q4_K_M.gguf" "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
-          if ((Get-FileHash "$d\Qwen3.5-4B-Q4_K_M.gguf").Hash -ne "00FE7986FF5F6B463E62455821146049DB6F9313603938A70800D1FB69EF11A4") { exit 1 }
-      - run: pip install -q playwright==1.* python-docx==1.* pillow
+          curl.exe -sSfL -o "$d\Qwen3.5-4B-Q4_K_M.gguf" $env:MODEL
+          if ((Get-FileHash "$d\Qwen3.5-4B-Q4_K_M.gguf").Hash -ne $env:MODEL_SHA256) { exit 1 }
+      - run: pip install -q $env:PACKAGES.Split()
+        shell: pwsh
       - name: The whole journey in the program window
         run: python tests/windows/walk.py
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shots
+          name: shots-update
           path: shots
+
+  fresh:
+    if: inputs.only == '' || contains(inputs.only, 'fresh')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", architecture: x64 }
+      - run: pip install -q $env:PACKAGES.Split()
+        shell: pwsh
+      # The real full installer is larger than GitHub allows for a release file, so an equal one is built here:
+      # the published program files, the published model and the same packaging/shirma.iss.
+      - name: Build the full installer
+        shell: pwsh
+        run: |
+          $v = $env:VERSION
+          (Get-CimInstance Win32_OperatingSystem).Caption; Get-Culture | Select-Object Name
+          New-Item -ItemType Directory -Force files, build | Out-Null
+          curl.exe -sSfL -o build\update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          $p = Start-Process build\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
+          "update exit code $($p.ExitCode)"
+          Copy-Item -Recurse "$env:LOCALAPPDATA\Programs\Shirma" build\stage
+          Copy-Item crates\shirma-app\icons\icon.ico build\stage
+          curl.exe -sSfL -o build\Qwen3.5-4B-Q4_K_M.gguf $env:MODEL
+          if ((Get-FileHash build\Qwen3.5-4B-Q4_K_M.gguf).Hash -ne $env:MODEL_SHA256) { exit 1 }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Select-Object -Last 3 }
+          & $iscc /Qp "/DVersion=$v" "/DStage=$PWD\build\stage" "/DModel=$PWD\build\Qwen3.5-4B-Q4_K_M.gguf" "/DOutputName=Shirma-Setup-$v" "/O$PWD\files" packaging\shirma.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Remove-Item -Recurse build
+          Get-ChildItem files | Select-Object Name, Length
+      - name: First day of an ordinary user without a network
+        shell: pwsh
+        run: tests/windows/user.ps1 fresh.py "files\Shirma-Setup-$env:VERSION.exe"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-fresh-${{ matrix.os }}
+          path: shots
+
+  life:
+    if: inputs.only == '' || contains(inputs.only, 'life')
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      - name: Files
+        shell: pwsh
+        run: |
+          pip install -q $env:PACKAGES.Split()
+          $v = $env:VERSION
+          New-Item -ItemType Directory -Force files | Out-Null
+          curl.exe -sSfL -o "files\Shirma-Update-$v.exe" "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          curl.exe -sSfL -o files\Qwen3.5-4B-Q4_K_M.gguf $env:MODEL
+          if ((Get-FileHash files\Qwen3.5-4B-Q4_K_M.gguf).Hash -ne $env:MODEL_SHA256) { exit 1 }
+      - name: Ordinary life
+        shell: pwsh
+        run: tests/windows/user.ps1 life.py "files\Shirma-Update-$env:VERSION.exe", "files\Qwen3.5-4B-Q4_K_M.gguf"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-life
+          path: shots
+
+  screen:
+    if: inputs.only == '' || contains(inputs.only, 'screen')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      - name: Install
+        shell: pwsh
+        run: |
+          pip install -q $env:PACKAGES.Split()
+          $v = $env:VERSION
+          curl.exe -sSfL -o update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          $p = Start-Process .\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
+          "setup exit code $($p.ExitCode)"
+          $d = "$env:LOCALAPPDATA\app.shirma.desktop\models"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          curl.exe -sSfL -o "$d\Qwen3.5-4B-Q4_K_M.gguf" $env:MODEL
+          if ((Get-FileHash "$d\Qwen3.5-4B-Q4_K_M.gguf").Hash -ne $env:MODEL_SHA256) { exit 1 }
+          $k = "HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+          New-Item -Force $k | Out-Null
+          Set-ItemProperty $k "shirma.exe" "--remote-debugging-port=9222"
+      - run: python tests/windows/screen.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-screen
+          path: shots
+
+  trust:
+    if: inputs.only == '' || contains(inputs.only, 'trust')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", architecture: x64 }
+      - name: Defender and SmartScreen
+        shell: pwsh
+        run: |
+          pip install -q $env:PACKAGES.Split()
+          $v = $env:VERSION
+          curl.exe -sSfL -o update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          tests/windows/trust.ps1 .\update.exe
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-trust-${{ matrix.os }}
+          path: shots
+
+  failures:
+    if: inputs.only == '' || contains(inputs.only, 'failures')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      # Two installers from packaging/shirma.iss: the "earlier" one has a file that the "later" one no longer has.
+      - name: Build two versions
+        shell: pwsh
+        run: |
+          pip install -q $env:PACKAGES.Split()
+          $v = $env:VERSION
+          New-Item -ItemType Directory -Force files, build | Out-Null
+          curl.exe -sSfL -o build\update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          $p = Start-Process build\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
+          "setup exit code $($p.ExitCode)"
+          Copy-Item -Recurse "$env:LOCALAPPDATA\Programs\Shirma" build\one
+          Copy-Item crates\shirma-app\icons\icon.ico build\one
+          Copy-Item -Recurse build\one build\two
+          "x" > build\one\llama\stale.txt
+          "x" > build\two\llama\aaa.txt
+          $big = [byte[]]::new(300MB); [Random]::new(1).NextBytes($big); [IO.File]::WriteAllBytes("$PWD\build\two\llama\bbb.bin", $big)
+          (Get-ChildItem build\two\llama).Name > files\new.txt
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Select-Object -Last 3 }
+          & $iscc /Qp /DVersion=9.0.1 "/DStage=$PWD\build\one" /DOutputName=Shirma-Old "/O$PWD\files" packaging\shirma.iss
+          if ($LASTEXITCODE) { exit 1 }
+          & $iscc /Qp /DVersion=9.0.2 "/DStage=$PWD\build\two" /DOutputName=Shirma-New "/O$PWD\files" packaging\shirma.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Updates that go wrong
+        shell: pwsh
+        run: tests/windows/user.ps1 failures.py files\Shirma-Old.exe, files\Shirma-New.exe
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-failures
+          path: shots
+
+  module:
+    if: inputs.only == '' || contains(inputs.only, 'module')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p shirma-update
