@@ -107,6 +107,15 @@ def main_window():
     return None
 
 
+def notices():
+    """What Windows keeps in its list of notifications from the program."""
+    ask = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+           "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+           "[Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('app.shirma.desktop') | % { $_.Content.InnerText }")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ask], capture_output=True, encoding="utf-8", errors="replace")
+    return [x.strip() for x in r.stdout.splitlines() if x.strip()]
+
+
 def connect(p, limit=90):
     """Waits for the window and takes hold of its page."""
     end = time.time() + limit

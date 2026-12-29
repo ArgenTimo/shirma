@@ -1,6 +1,7 @@
 """First day: the full installer by hand, first start, Word and PDF there and back, removal. No network at any moment."""
 import person  # noqa: F401
 import ctypes, os, pathlib, shutil, socket, sys
+import win32con, win32gui
 from playwright.sync_api import sync_playwright
 import window as w
 
@@ -51,6 +52,22 @@ with sync_playwright() as p:
     scan = w.documents / "Скан.pdf"
     scan.write_bytes(pathlib.Path("tests/fixtures/synthetic/scan.pdf").read_bytes())
     w.check("a scan there and back", lambda: w.there_and_back(g, scan, "scan"))
+
+    def told():
+        before = w.notices()
+        handle = w.main_window()
+        win32gui.ShowWindow(handle, win32con.SW_MINIMIZE)
+        g.evaluate("p => { run(() => openDocument(p)) }", str(pdf))
+        said = w.until(lambda: [x for x in w.notices() if x not in before], 300, 2)
+        w.screen("notice")
+        win32gui.ShowWindow(handle, win32con.SW_RESTORE)
+        g.wait_for_selector(".sheet", timeout=60000)
+        g.evaluate("run(home)")
+        g.wait_for_selector(".card")
+        assert said, "Windows has no notification from the program"
+        assert not [x for x in said if pdf.stem in x], "a notification names the document"
+        return said
+    w.check("a notification when a document is read behind other windows", told)
 
     def offline():
         w.button(g, "update").click()
