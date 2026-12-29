@@ -29,7 +29,7 @@ Both the full installer and the update are made by Inno Setup from one file, `pa
 1. When pressed, the program reads `latest.json` and its signature from the latest release on GitHub. It does not go online by itself, without a press.
 2. It checks the ed25519 signature. The description contains the version, size and sha256 of the installer, so signing the description is enough. An older or identical version is not installed.
 3. It shows what has changed and asks.
-4. It downloads the installer, verifies the checksum, runs it without questions and closes. The installer opens the new version.
+4. It downloads the installer (a broken download continues from where it stopped; it gives up only after 60 s without any data), verifies the checksum of the file on disk, runs it without questions and closes. The installer opens the new version.
 
 The model and cases are kept separately from the program; an update does not touch them. The button works only on Windows. There is no rollback to the previous version yet.
 
@@ -38,8 +38,8 @@ Updates are finished, tested builds, not code from a branch.
 ## How to release a version
 
 1. Raise `version` in `Cargo.toml`.
-2. `packaging/build-windows.sh`, then `packaging/build-installer.sh update`.
-3. `packaging/release.sh "What's new, in Russian" "The same in English"` signs the release and publishes it on GitHub. The first text is shown by the "Update" button.
+2. Commit everything on `main`, then `packaging/build-windows.sh` and `packaging/build-installer.sh update`. The build leaves a stamp with the commit and the checksum of the program.
+3. `packaging/release.sh "What's new, in Russian" "The same in English"` signs the release and publishes it on GitHub. The first text is shown by the "Update" button. The script refuses a missing or foreign stamp, uncommitted changes, another branch, an existing or older version and a wrong key, and compares the uploaded files with the local ones before publishing.
 4. If a model or library changes, update `models.lock.json` in the same commit.
 5. Run the `windows-check` workflow: it installs an earlier version, updates it with the button and goes through the whole path with outgoing connections blocked.
 
