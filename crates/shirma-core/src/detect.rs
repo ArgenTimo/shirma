@@ -59,12 +59,13 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
     let pages = pages(ps);
     for (n, page) in pages.iter().enumerate() {
         progress(n, pages.len());
-        // Lines of digits only are handled by rules; the model does not need repeats.
+        // Lines of digits only are handled by rules; the model does not need repeats. Clauses that differ only in
+        // digits are repeats too: the model starts to repeat itself on them.
         let mut seen = BTreeSet::new();
         let text: Vec<&str> = ps[page.clone()]
             .iter()
             .map(|p| p.text.trim())
-            .filter(|t| t.chars().any(char::is_alphabetic) && seen.insert(*t))
+            .filter(|t| t.chars().any(char::is_alphabetic) && seen.insert(t.replace(|c: char| c.is_ascii_digit(), "")))
             .collect();
         let text = text.join("\n");
         if !text.chars().any(char::is_alphabetic) {
@@ -1263,6 +1264,23 @@ mod tests {
         assert_eq!(masked(&ps, &d), ["счёт # у Бобровой"]);
         assert_eq!((d.unchecked_pages.len(), d.unchecked_pages[0].clone()), (1, 0..1));
         assert_eq!(d.doubts.len(), 1);
+    }
+
+    #[test]
+    fn clauses_that_differ_only_in_digits_are_sent_once() {
+        struct Reader(Vec<String>);
+        impl Finder for Reader {
+            fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError> {
+                self.0.push(page.to_string());
+                Ok(vec![(Kind::Person, "Орлова".into())])
+            }
+        }
+        let clause = |n: usize, who: &str| para(&format!("{n}. Работу за {n} дней принимает {who}"));
+        let ps = [clause(1, "Орлова"), clause(2, "Орлова"), clause(3, "Зуев"), clause(4, "Орлова")];
+        let mut reader = Reader(vec![]);
+        let d = detect(&ps, &mut reader, |_, _| {});
+        assert_eq!(reader.0, ["1. Работу за 1 дней принимает Орлова\n3. Работу за 3 дней принимает Зуев"]);
+        assert!(masked(&ps, &d).iter().all(|t| !t.contains("Орлова")), "the name is hidden in every clause");
     }
 
     #[test]
