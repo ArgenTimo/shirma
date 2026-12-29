@@ -18,6 +18,8 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 
 Every hidden place has a record: the original, the mock, the paragraph and the exact position in it. Before a file is saved the program checks that each place has a record and that the document holds exactly these mocks in these positions; otherwise no file is made. If no plausible mock can be made, a numbered key like `X0001` takes its place. Data whose mock is not found in the translation is listed for the person together with its place in the original.
 
+A mock depends only on the secret seed of the case and on the hidden text, not on the other marks. When the marks change after a file was saved, the earlier list of mocks is kept in the case, and the translation is compared with every saved list.
+
 ## Request for the AI
 
 Copied with a button: translate the attached Word document into the chosen language and return a finished `.docx`; do not create the document anew but replace the text paragraph by paragraph; keep all paragraphs and tables in the same order; add no headings, notes or explanations; carry names, numbers, dates and amounts over exactly, even if they look strange or a total does not add up; write names the same way throughout.
@@ -30,6 +32,8 @@ The translation is accepted as a Word file or as pasted text.
 2. Paragraphs of the original and the translation are matched by order, digits, mocks and length.
 3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Exact kinds go first, names and short numbers last.
 4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
+5. Real data that already stands in the translation is reported as such: the translation was probably made from the original.
+6. The last resort, only if the paragraphs match one to one: when a paragraph has exactly as many unexplained numbers of the same look as hidden ones that were not found, the originals are put there in order and listed for checking.
 5. The remainder is listed for the person. The model is not used in this search.
 
 All the places found are replaced in one pass, so that an inserted original is not taken for another mock. Words that still resemble mocks are listed too.

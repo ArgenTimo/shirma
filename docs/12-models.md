@@ -12,19 +12,22 @@ Versions, sources, licences and checksums are in [`models.lock.json`](../models.
 
 ## Finding data, measured on 29.12.2026
 
-Two sets of made-up documents, one per language: `corpus.json` (the rules were tuned on it) and `control.json` (written before the first run; the rules were not fitted to it, except for one fix below). A finding counts if all its letters and digits are hidden. The first column was measured with the code of 0.2.0.
+Two sets of made-up documents, one per language: `corpus.json` (the rules were tuned on it) and `control.json` (written before the first run; the rules were not fitted to it, except for one fix below). A finding counts if all its letters and digits are hidden. The first column was measured with the detection code of 0.3.0; the times are from 0.2.0.
 
 | | Qwen3.5-4B Q4_K_M + rules | GLiNER2 PII multi + "any digit" |
 |---|---|---|
 | Control set | **54 of 54** | 48 of 54 |
 | of which Belarusian | 11 of 11 | 10 of 11 |
-| Working set | 67 of 72 | 60 of 72 |
+| Working set | 72 of 72 | 60 of 72 |
+| Eleven long documents, all languages | 187 of 189 | not measured |
+| Eight new documents with difficult wording | 440 of 495 | not measured |
 | Time per document of the set | 32–68 s, integrated Radeon Vega (Ryzen 9 5900HX) | 0.2–0.5 s per half page, CPU |
 | Size | 2.74 GB | 1.23 GB |
 | Licence | Apache-2.0 | Apache-2.0 |
 
 - The first run on the control set gave 53 of 54. The miss was the second occurrence of `Dal Pozzo`; it was shown as a doubtful place. After the rule was fixed, the set gives 54 of 54, so it is no longer fully independent.
-- Working set: Belarusian 12 of 12, Russian 19 of 19, Ukrainian 12 of 13, English 13 of 14, Italian 11 of 14. In two misses only `Mr` and `року` stay visible. The three Italian ones are real: two names, shown as doubts, and one job title, not shown; one Italian page was marked as unchecked.
+- Long documents: one miss was shown as a doubt, the other is the job title `ufficiale dello stato civile`, not shown.
+- Eight new documents (`be`, `en`, `it`, `ru`, `uk`): most of the 55 places that are not fully hidden are amounts whose digits are hidden while the currency word stays. The others are general words (`the`, `Unit`, `нотариус`), and one name that was shown as a doubt. These documents were used to improve the rules, so they are not independent any more.
 - GLiNER2 was tested **without** our rules for email, documents, addresses, numbers in words and repetitions. Most of its misses are exactly there; with the rules the result should be higher, but this has not been measured yet.
 - Other programs with local models were also running on the measurement laptop, so the time is overstated and fluctuates. Not checked on the target Radeon 780M.
 - The sets are small: they are grounds for a choice, not confirmation of the Q1 threshold. The large set from M0-T2 is needed.

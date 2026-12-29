@@ -13,8 +13,8 @@ The order is chosen by risk: first, whatever could break the idea. The acceptanc
 | M1-T2 | replacement works; every hidden place has a record checked before saving; no separate tests for headers, footers and footnotes |
 | M1-T3 | cleaning and leak check done; the warning shows the exact words left visible |
 | M2-T1 | done on the available sets |
-| M2-T2 | works without time limits, restarts after a crash; on Linux and on Windows Server 2025 (on the CPU); graphics card on Windows not checked |
-| M2-T3 | works; control set 54 of 54, working set 67 of 72: in two cases only "Mr" and "року" are exposed, 3 real misses, all in Italian |
+| M2-T2 | works without time limits, restarts after a crash; on Linux, on Windows Server 2025 and on Windows 11 for ARM (on the CPU); graphics card on Windows not checked |
+| M2-T3 | works; control set 54 of 54, working set 72 of 72, long documents 187 of 189 |
 | M2-T4 | progress with elapsed and expected time, cancellation; no resuming; 300 pages not checked |
 | M2-T5 | not connected; the program uses one language model |
 | M3 | done, except the report on 10 documents (M3-T5); checked on Claude translations, not on ChatGPT |
