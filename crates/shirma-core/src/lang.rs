@@ -236,26 +236,37 @@ pub struct DateSpot {
 
 static DATE_WORDS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
     let mut names: Vec<&str> = MONTHS.iter().flat_map(|(_, m)| m.iter().flat_map(|(a, b)| [*a, *b])).collect();
+    names.extend(SHORT_MONTHS);
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     names.dedup();
     let m = names.join("|");
     let re = |p: String| Regex::new(&p).expect("valid rule");
     (
         re(format!(
-            r"(?i)\b(?P<d>\d{{1,2}})(?:-?(?:го|е|st|nd|rd|th)|º|°)?[»”\x22]?\s+(?:of\s+|di\s+)?(?P<m>{m})\b(?:[,.]?\s+(?:del\s+)?(?P<y>\d{{4}}))?"
+            r"(?i)\b(?P<d>\d{{1,2}})(?:-?(?:го|е|st|nd|rd|th)|º|°)?[»”\x22]?\s+(?:day\s+)?(?:of\s+|di\s+)?(?P<m>{m})\b(?:[,.]{{0,2}}\s+(?:del\s+)?(?P<y>\d{{4}}))?"
         )),
-        re(format!(r"(?i)\b(?P<m>{m})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>\d{{4}}))\b")),
+        re(format!(r"(?i)\b(?P<m>{m})\.?\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>\d{{4}}))\b")),
         re(format!(r"(?i)\b(?P<m>{m})\s+(?P<y>\d{{4}})\b")),
     )
 });
+/// English months cut to three letters: "25 Nov 2023".
+const SHORT_MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+static DATE_MDY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?P<m>\d{1,2})[/-](?P<d>\d{1,2})[/-](?P<y>\d{4}|\d{2})\b").expect("valid rule"));
 static DATE_DMY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?P<d>\d{1,2})[./-](?P<m>\d{1,2})[./-](?P<y>\d{4}|\d{2})\b").expect("valid rule"));
 static DATE_YMD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})\b").expect("valid rule"));
 
 pub fn dates(text: &str) -> Vec<DateSpot> {
+    dates_in(text, false)
+}
+
+/// `american`: in a date made of numbers the month comes first.
+pub fn dates_in(text: &str, american: bool) -> Vec<DateSpot> {
+    let numeric = if american { &*DATE_MDY } else { &*DATE_DMY };
     let mut out: Vec<DateSpot> = Vec::new();
-    for rule in [&DATE_WORDS.0, &DATE_WORDS.1, &DATE_WORDS.2, &*DATE_YMD, &*DATE_DMY] {
+    for rule in [&DATE_WORDS.0, &DATE_WORDS.1, &DATE_WORDS.2, &*DATE_YMD, numeric, &*DATE_DMY] {
         for c in rule.captures_iter(text) {
             let range = c.get(0).expect("there is a match").range();
             if out.iter().any(|o| o.range.start < range.end && range.start < o.range.end) {
@@ -309,10 +320,16 @@ fn month_word(word: &str) -> Option<(Lang, bool, u32)> {
             }
         }
     }
-    None
+    let short = SHORT_MONTHS.iter().position(|m| m.to_lowercase() == w)?;
+    Some((Lang::En, false, short as u32 + 1))
 }
 
 impl DateSpot {
+    /// Written with numbers only.
+    pub fn is_numeric(&self) -> bool {
+        self.word.is_none()
+    }
+
     /// Replacements inside the text that put another date in the same format in this place.
     pub fn edits(&self, text: &str, new: Date, lang: Lang) -> Vec<(Range<usize>, String)> {
         let same_width = |r: &Range<usize>, n: u32| {
@@ -324,7 +341,19 @@ impl DateSpot {
         };
         let mut out = Vec::new();
         if let (Some(r), Some(d)) = (&self.day, new.day) {
-            out.push((r.clone(), same_width(r, d)));
+            // "1st" → "14th", "1º" → "14".
+            let tail = text[r.end..].to_lowercase();
+            let old = ["st", "nd", "rd", "th", "º", "°"].into_iter().find(|s| tail.starts_with(s));
+            let suffix = match (old, d) {
+                (None, _) => "",
+                (Some("º" | "°"), 1) => "º",
+                (Some("º" | "°"), _) => "",
+                (_, 1 | 21 | 31) => "st",
+                (_, 2 | 22) => "nd",
+                (_, 3 | 23) => "rd",
+                _ => "th",
+            };
+            out.push((r.start..r.end + old.map_or(0, str::len), same_width(r, d) + suffix));
         }
         let month = match self.word {
             Some((guess, genitive)) => {
@@ -333,6 +362,14 @@ impl DateSpot {
                 let lang = if here { lang } else { guess };
                 let table = &MONTHS.iter().find(|(l, _)| *l == lang).expect("a language from the table").1;
                 let pair = table[new.month as usize - 1];
+                let sample = &text[self.month.clone()];
+                if lang == Lang::En && sample.len() == 3 && !sample.eq_ignore_ascii_case("may") {
+                    out.push((self.month.clone(), like_case(sample, SHORT_MONTHS[new.month as usize - 1])));
+                    if let (Some(r), Some(y)) = (&self.year, new.year) {
+                        out.push((r.clone(), y.to_string()));
+                    }
+                    return out;
+                }
                 like_case(&text[self.month.clone()], if genitive { pair.1 } else { pair.0 })
             }
             None => same_width(&self.month, new.month),
