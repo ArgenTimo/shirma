@@ -137,6 +137,8 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
         review: Review::default(),
         masked: None,
         finished: None,
+        made: vec![],
+        tracked: true,
     };
     println!("case {}", vault.add(&case, &original)?);
     std::fs::write(output, h.file)?;
