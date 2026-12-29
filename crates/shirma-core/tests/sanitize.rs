@@ -222,3 +222,75 @@ fn bookmarks_change_in_every_field_code_and_other_text_is_cut() {
     assert!(doc.contains("instr=\" REF n1 \\h \"") && doc.contains("instr=\" PAGE \""), "{doc}");
     assert!(!doc.to_uppercase().contains("SECRET"));
 }
+
+fn mark(kind: &str) -> String {
+    format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>")
+}
+
+fn code(text: &str) -> String {
+    format!("<w:r><w:instrText xml:space=\"preserve\">{text}</w:instrText></w:r>")
+}
+
+/// A document with these codes, and its paragraphs after cleaning.
+fn cleaned(body: &str) -> Vec<String> {
+    let bookmark = "<w:bookmarkStart w:name=\"Place\"/>";
+    let mut p = with(&[("word/document.xml", format!("<w:document {NS}>{bookmark}{body}</w:document>"))]);
+    sanitize(&mut p).unwrap();
+    let doc = p.part_str("word/document.xml").unwrap();
+    assert!(!doc.contains("SECRET"), "{doc}");
+    p.paragraphs().unwrap().into_iter().map(|p| p.text).collect()
+}
+
+#[test]
+fn the_rest_of_a_cut_field_is_cut_after_a_field_inside_it() {
+    let (begin, end, separate) = (mark("begin"), mark("end"), mark("separate"));
+    let page = format!("{begin}{}{separate}<w:r><w:t>7</w:t></w:r>{end}", code(" PAGE "));
+    for command in ["INCLUDEPICTURE", "INCLUDETEXT", "IF", "NOSUCHFIELD", "MERGEFIELD"] {
+        for rest in [" SECRET ", " C:\\\\SECRET\\\\a.png \\SECRET ", " = 1 \"SECRET\" SECRET ", "SECRET"] {
+            let body = format!(
+                "<w:p>{begin}{}{page}{}{page}{}{end}</w:p>",
+                code(&format!(" {command} ")),
+                code(rest),
+                code(rest)
+            );
+            let texts = cleaned(&body);
+            assert_eq!(texts[0].matches(" PAGE 7").count(), 2, "{texts:?}");
+            // The command itself may also be cut into runs.
+            let (a, b) = command.split_at(2);
+            cleaned(&format!("<w:p>{begin}{}{}{page}{}{end}</w:p>", code(a), code(b), code(rest)));
+        }
+    }
+}
+
+#[test]
+fn the_rest_of_a_cut_field_is_cut_in_the_next_paragraphs() {
+    let (begin, end) = (mark("begin"), mark("end"));
+    let rest = format!("<w:p>{}</w:p>", code(" SECRET \\SECRET "));
+    for close in [end.as_str(), ""] {
+        let body = format!(
+            "<w:p>{begin}{}</w:p>{rest}{rest}<w:p>{close}<w:r><w:t>да</w:t></w:r></w:p>",
+            code(" INCLUDETEXT SECRET ")
+        );
+        let texts = cleaned(&body);
+        // No paragraph becomes empty: each one needs its pair in the translation.
+        assert_eq!(texts.len(), 4);
+        assert!(texts.iter().all(|t| !t.trim().is_empty()), "{texts:?}");
+    }
+}
+
+#[test]
+fn fields_that_stay_work_after_a_field_inside_them() {
+    let (begin, end) = (mark("begin"), mark("end"));
+    let inner = format!("{begin}{}{end}", code(" PAGE "));
+    let body = format!(
+        "<w:p>{begin}{}{inner}{}{end}</w:p><w:p>{begin}{}</w:p><w:p>{}{end}</w:p><w:p>{begin}{}{inner}{}{end}</w:p>",
+        code(" = "),
+        code(" + Place "),
+        code(" TOC \\o \"1-3\" "),
+        code(" \\h \\b Place "),
+        code(" REF Place "),
+        code(" \\h "),
+    );
+    let texts = cleaned(&body);
+    assert_eq!(texts, [" =  PAGE  + n1 ", " TOC \\o \"1-3\" ", " \\h \\b n1 ", " REF n1  PAGE  \\h "]);
+}

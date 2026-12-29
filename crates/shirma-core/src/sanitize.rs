@@ -2,7 +2,7 @@
 //!
 //! Nothing needs to be put back: the finished translation is built on the original's frame.
 
-use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, prefixes};
+use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, Piece, prefixes};
 use crate::numbering;
 use crate::xml::{self, Scanner, TokenKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,7 +125,9 @@ impl Names {
             }
         }
         for p in pkg.paragraphs()? {
-            codes.extend(p.codes().into_iter().filter(|(_, first)| *first).map(|(r, _)| p.text[r].to_string()));
+            codes.extend(
+                p.codes().into_iter().filter(|(_, piece)| *piece == Piece::First).map(|(r, _)| p.text[r].to_string()),
+            );
         }
         // A reference can point to a bookmark that is no longer there.
         for code in codes {
@@ -171,8 +173,13 @@ impl Names {
         named.iter().find_map(|n| self.given.get(&Self::key(*n, name)))
     }
 
-    /// A field code for outside eyes. `first` is false for the rest of a code after a field inside it.
-    pub(crate) fn clean_code(&self, code: &str, first: bool) -> String {
+    /// A field code for outside eyes.
+    pub(crate) fn clean_code(&self, code: &str, piece: Piece) -> String {
+        if piece == Piece::Cut {
+            // Not empty: a paragraph with nothing but this code must still have its pair in the translation.
+            return " \\* MERGEFORMAT ".to_string();
+        }
+        let first = piece == Piece::First;
         const ANY: [Named; 3] = [Named::Bookmark, Named::Sequence, Named::StyleName];
         let words = words(code);
         let Some(head) = words.first() else { return code.to_string() };
@@ -230,7 +237,7 @@ impl Names {
 
     /// A field inside a single tag is not shown to the person, so only what cannot hold a text stays.
     fn clean_simple(&self, code: &str) -> String {
-        let new = self.clean_code(code, true);
+        let new = self.clean_code(code, Piece::First);
         let words = words(&new);
         let command = words.first().map(|r| new[r.clone()].to_uppercase()).unwrap_or_default();
         let number = ["PAGE", "NUMPAGES", "SECTIONPAGES"].contains(&command.as_str());
@@ -315,6 +322,12 @@ const CUT_FIELDS: [&str; 31] = [
     "TA",
 ];
 
+/// Whether the rest of a field with this code may stay after a field inside it or in the next paragraph.
+pub(crate) fn keeps_text(code: &str) -> bool {
+    let command = words(code).first().map(|r| code[r.clone()].to_uppercase()).unwrap_or_default();
+    command.starts_with('=') || KEPT_FIELDS.contains(&command.as_str())
+}
+
 /// Words of a field code as Word reads them: a quote starts a new word even without a space before it.
 fn words(code: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -348,9 +361,9 @@ fn bare(word: &str) -> &str {
 fn clean_codes(pkg: &mut Package, names: &Names) -> Result<(), DocxError> {
     let ps = pkg.paragraphs()?;
     let edit = |(paragraph, p): (usize, &Paragraph)| {
-        let new = |(r, first): (Range<usize>, bool)| {
+        let new = |(r, piece): (Range<usize>, Piece)| {
             let code = &p.text[r.clone()];
-            let clean = names.clean_code(code, first);
+            let clean = names.clean_code(code, piece);
             (clean != code).then_some((r, clean))
         };
         ParagraphEdit { paragraph, replacements: p.codes().into_iter().filter_map(new).collect() }
