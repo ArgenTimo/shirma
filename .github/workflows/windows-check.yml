@@ -26,7 +26,7 @@ jobs:
             New-Item -ItemType Directory -Force "$home2\$($p[1])" | Out-Null
             Set-ItemProperty $key $p[0] "$home2\$($p[1])" -Type ExpandString
           }
-          $k = "HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+          $k = "HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
           New-Item -Force $k | Out-Null
           Set-ItemProperty $k "shirma.exe" "--remote-debugging-port=9222"
           "HOME2=$home2" >> $env:GITHUB_ENV
