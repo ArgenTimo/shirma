@@ -55,7 +55,7 @@ with sync_playwright() as p:
     shutil.copy(model, w.data / "models")
 
     word = w.contract(w.documents / "Мои договоры/Договор № 48 (копия).docx")
-    long = w.contract(w.documents / "Длинный договор.docx", 700)
+    long = w.contract(w.documents / "Длинный договор.docx", 40)
 
     def shortcut():
         global g

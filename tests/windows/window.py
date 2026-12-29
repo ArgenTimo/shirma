@@ -1,5 +1,5 @@
 """Shared by the Windows checks: the real window, its processes, documents, the screen."""
-import ctypes, os, pathlib, subprocess, sys, time, traceback
+import ctypes, json, os, pathlib, re, subprocess, sys, time, traceback
 
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # real pixels
 import psutil, pywintypes, win32con, win32gui, win32process
@@ -212,21 +212,13 @@ def there_and_back(g, path, shot):
     return seen
 
 
-def contract(path, clauses=6):
-    """An invented contract as a Word file. Many clauses make a document that takes long to read."""
+def contract(path, copies=1):
+    """The invented contract of the test set as a Word file; many copies make a document that takes long to read."""
+    corpus = json.loads(pathlib.Path("tests/fixtures/synthetic/corpus.json").read_text(encoding="utf-8"))
     d = Document()
-    d.add_heading("ДОГОВОР № 48-К", 0)
-    d.add_paragraph("г. Минск, 14 марта 2025 г.")
-    d.add_paragraph("Гражданин Ковалевич Артём Сергеевич, паспорт MP2847561, проживающий по адресу: г. Минск, "
-                    "ул. Садовая, д. 12, кв. 7, и гражданка Мельникова Ольга Петровна заключили настоящий договор.")
-    d.add_paragraph("Расчёты ведёт бухгалтер Барыкина Нина Львовна, счёт BY86AKBB30120000751930000000.")
-    for n in range(clauses):
-        d.add_paragraph(f"{n + 1}. Стороны выполняют обязательства в срок. Исполнитель передаёт работу по акту, а Заказчик "
-                        f"принимает её в течение {n % 20 + 3} рабочих дней. Споры решаются переговорами, а при "
-                        "недостижении согласия в суде по месту нахождения ответчика.")
-    t = d.add_table(rows=2, cols=2)
-    for c, v in zip([c for r in t.rows for c in r.cells], ["Заказчик", "Исполнитель", "Ковалевич А. С.", "Мельникова О. П."]):
-        c.text = v
+    for _ in range(copies):
+        for line in re.sub(r"\[\[\w+\|(.*?)\]\]", r"\1", corpus["ru"]).splitlines():
+            d.add_paragraph(line)
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     d.save(path)

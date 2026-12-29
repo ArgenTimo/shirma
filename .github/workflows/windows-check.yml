@@ -2,6 +2,7 @@
 #   update  update by the button, then documents there and back without a network
 #   fresh   the full installer by hand for an ordinary user who never has a network, Windows Server 2025 and Windows 11
 #   life    closing, crashes, locked files, moved folders, installing over, removal
+#   failures  an update killed half-way or met by a locked file
 #   screen  sizes and scales of ordinary laptop screens
 #   trust   what Defender and SmartScreen say about the unsigned installer
 name: windows-check
@@ -224,4 +225,47 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: shots-trust-${{ matrix.os }}
+          path: shots
+
+  failures:
+    if: inputs.only == '' || contains(inputs.only, 'failures')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      # Two installers from packaging/shirma.iss: the "earlier" one has a file that the "later" one no longer has.
+      - name: Build two versions
+        shell: pwsh
+        run: |
+          pip install -q $env:PACKAGES.Split()
+          $v = $env:VERSION
+          New-Item -ItemType Directory -Force files, build | Out-Null
+          curl.exe -sSfL -o build\update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          $p = Start-Process build\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
+          "setup exit code $($p.ExitCode)"
+          Copy-Item -Recurse "$env:LOCALAPPDATA\Programs\Shirma" build\one
+          Copy-Item crates\shirma-app\icons\icon.ico build\one
+          Copy-Item -Recurse build\one build\two
+          "x" > build\one\llama\stale.txt
+          "x" > build\two\llama\aaa.txt
+          $big = [byte[]]::new(300MB); [Random]::new(1).NextBytes($big); [IO.File]::WriteAllBytes("$PWD\build\two\llama\bbb.bin", $big)
+          (Get-ChildItem build\two\llama).Name > files\new.txt
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Select-Object -Last 3 }
+          & $iscc /Qp /DVersion=9.0.1 "/DStage=$PWD\build\one" /DOutputName=Shirma-Old "/O$PWD\files" packaging\shirma.iss
+          if ($LASTEXITCODE) { exit 1 }
+          & $iscc /Qp /DVersion=9.0.2 "/DStage=$PWD\build\two" /DOutputName=Shirma-New "/O$PWD\files" packaging\shirma.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Updates that go wrong
+        shell: pwsh
+        run: tests/windows/user.ps1 failures.py files\Shirma-Old.exe, files\Shirma-New.exe
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-failures
           path: shots

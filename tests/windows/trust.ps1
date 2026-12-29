@@ -34,6 +34,8 @@ Set-ItemProperty $k ShellSmartScreenLevel Warn
 $d = "$env:USERPROFILE\Downloads"; New-Item -ItemType Directory -Force $d | Out-Null
 $f = "$d\Shirma-Setup.exe"; Copy-Item $Setup $f
 Set-Content $f -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://example.com/Shirma-Setup.exe"
+# The first-day questions of Windows 11 would cover the screen.
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker, SystemPropertiesPerformance -ErrorAction SilentlyContinue | Stop-Process -Force
 if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer; Start-Sleep 5 }
 Start-Process explorer.exe "`"$f`""
 Start-Sleep 20
@@ -45,6 +47,26 @@ for h, o, t in w.windows():
     print('window:', w.psutil.Process(o).name(), '|', w.texts_of(h)[:700])
 "@
 Get-Process smartscreen, consent, Shirma* -ErrorAction SilentlyContinue | Select-Object Name, StartTime
+"--- More info, Run anyway"
+python -X utf8 -c @"
+import sys, time; sys.path.insert(0, 'tests/windows')
+import window as w
+from pywinauto import Desktop
+import win32gui
+for name in ('More info', 'Run anyway'):
+    done = False
+    for x in Desktop(backend='uia').windows():
+        try:
+            for c in x.descendants():
+                if c.window_text() == name and not done:
+                    c.click_input(); done = True
+        except Exception as e:
+            pass
+    print(name, 'pressed' if done else 'not found', flush=True)
+    time.sleep(3); w.screen('smartscreen-' + name.replace(' ', '-'))
+time.sleep(5); w.screen('smartscreen-after')
+print([w.texts_of(h)[:300] for h, _, t in w.windows() if 'Установ' in t])
+"@
 "--- blocked files in the log (3076, 3077)"
 Get-WinEvent -FilterHashtable @{LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076, 3077 } -MaxEvents 10 -ErrorAction SilentlyContinue | ForEach-Object Message
 exit 0
