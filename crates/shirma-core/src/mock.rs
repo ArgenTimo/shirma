@@ -8,6 +8,7 @@ use crate::lang::{Date, Lang, date_in_words, dates, distance, is_cyrillic, like_
 use crate::rules::{Kind, numerals, written_dates};
 use crate::xml::splice;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -501,6 +502,7 @@ pub fn translations(mock: &str) -> Vec<&'static str> {
 pub struct Mocker {
     lang: Lang,
     rng: Rng,
+    seed: u64,
     days: i64,
     /// Ready replacements: one original, one mock.
     done: BTreeMap<(Kind, String), String>,
@@ -540,6 +542,7 @@ impl Mocker {
         Self {
             lang,
             rng,
+            seed,
             days,
             done: BTreeMap::new(),
             stems: BTreeMap::new(),
@@ -586,6 +589,14 @@ impl Mocker {
             }
             last = Some(day);
         }
+    }
+
+    /// Every mock has its own start of the generator, so a mark added elsewhere does not change the other mocks:
+    /// a translation of a file saved earlier still fits.
+    fn start(&mut self, original: &str) {
+        // One-way: whoever knows one hidden word and its mock learns neither the seed nor the other words.
+        let digest = Sha256::new().chain_update(self.seed.to_le_bytes()).chain_update(original).finalize();
+        self.rng = Rng::new(digest.iter().take(8).fold(0, |n, b| n << 8 | u64::from(*b)));
     }
 
     /// Whether a mock with numbers can be told from everything else in the document.
@@ -645,6 +656,7 @@ impl Mocker {
                 }
             }
             if *kind == Kind::Person && s.split_whitespace().count() > 1 {
+                self.start(s);
                 self.person(s);
             }
         }
@@ -655,6 +667,7 @@ impl Mocker {
         if let Some(m) = self.done.get(&key) {
             return m.clone();
         }
+        self.start(&key.1);
         let mut mock = original.to_string();
         let numeric = original.contains(|c: char| c.is_ascii_digit())
             && matches!(

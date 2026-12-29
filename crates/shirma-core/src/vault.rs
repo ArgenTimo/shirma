@@ -62,6 +62,9 @@ pub struct Case {
     pub title: String,
     pub lang: Lang,
     pub replacements: Vec<Replacement>,
+    /// The replacements of files saved before the marks were changed: their translations may still come back.
+    #[serde(default)]
+    pub earlier: Vec<Vec<Replacement>>,
     /// Spellings checked by a person: the target language and the table.
     pub spellings: Option<(Lang, Vec<Spelling>)>,
     #[serde(default)]
@@ -90,6 +93,17 @@ pub struct Made {
     pub path: PathBuf,
     /// Shows whether somebody has changed the file since then. Empty in cases of earlier versions.
     pub print: String,
+}
+
+impl Case {
+    /// Puts the current replacements aside; `new` takes their place.
+    pub fn replace(&mut self, new: Vec<Replacement>) {
+        let old = std::mem::replace(&mut self.replacements, new);
+        self.earlier.retain(|e| *e != self.replacements && *e != old);
+        if !old.is_empty() && old != self.replacements {
+            self.earlier.push(old);
+        }
+    }
 }
 
 pub struct Vault {
@@ -371,6 +385,7 @@ mod tests {
             title: "договор.docx".into(),
             lang: Lang::Ru,
             replacements: vec![r],
+            earlier: vec![],
             seen: vec![],
             spellings: None,
             review: Review::default(),

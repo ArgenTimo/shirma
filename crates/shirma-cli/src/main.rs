@@ -115,7 +115,9 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
     let mut server = server()?;
     let d = detect::detect(&ps, &mut server, |n, all| eprintln!("page {n} of {all}"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let h = hide::hide(&pkg, &ps, &d.findings, now.as_nanos() as u64)?;
+    // The standard library keys its hashes with system randomness.
+    let seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0);
+    let h = hide::hide(&pkg, &ps, &d.findings, seed)?;
     println!("language: {}, replacements: {}, removed: {:?}", h.lang.code(), h.replacements.len(), h.cleaned);
     println!("doubts: {}, unchecked pages: {}", d.doubts.len(), d.unchecked_pages.len());
     if !(d.unchecked_pages.is_empty() && d.doubts.is_empty()) && !reviewed {
@@ -132,6 +134,7 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
         title,
         lang: h.lang,
         replacements: h.replacements,
+        earlier: vec![],
         seen: vec![],
         spellings: None,
         review: Review::default(),
