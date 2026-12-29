@@ -5,6 +5,7 @@
 #   failures  an update killed half-way or met by a locked file
 #   module  the tests of the update module, built for Windows
 #   screen  sizes and scales of ordinary laptop screens
+#   notice  a notification when a step ends behind other windows
 #   trust   what Defender and SmartScreen say about the unsigned installer
 name: windows-check
 on:
@@ -204,6 +205,48 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: shots-screen
+          path: shots
+
+  notice:
+    if: inputs.only == '' || contains(inputs.only, 'notice')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222
+    steps:
+      - name: Version numbers
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
+          if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", architecture: x64 }
+      - name: Install
+        shell: pwsh
+        run: |
+          pip install -q $env:PACKAGES.Split()
+          $v = $env:VERSION
+          curl.exe -sSfL -o update.exe "$env:RELEASE/$env:TAG/Shirma-Update-$v.exe"
+          $p = Start-Process .\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
+          "setup exit code $($p.ExitCode)"
+          $d = "$env:LOCALAPPDATA\app.shirma.desktop\models"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          curl.exe -sSfL -o "$d\Qwen3.5-4B-Q4_K_M.gguf" $env:MODEL
+          if ((Get-FileHash "$d\Qwen3.5-4B-Q4_K_M.gguf").Hash -ne $env:MODEL_SHA256) { exit 1 }
+          $k = "HKLM:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+          New-Item -Force $k | Out-Null
+          Set-ItemProperty $k "shirma.exe" "--remote-debugging-port=9222"
+      - run: python tests/windows/notice.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shots-notice-${{ matrix.os }}
           path: shots
 
   trust:
