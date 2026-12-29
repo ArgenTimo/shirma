@@ -37,7 +37,7 @@ def update(limit=90):
                     continue
                 said.append(w.texts_of(h))
                 w.screen(f"message-{len(said)}")
-                w.win32gui.PostMessage(h, win32con.WM_COMMAND, 1, 0)  # OK
+                w.win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)  # the same as OK
             except w.win32gui.error:
                 continue  # the window has just closed by itself
             time.sleep(1)
