@@ -18,3 +18,5 @@
 **004.** The reason: the 2 GiB per file limit in GitHub Releases, and the fact that the model changes much less often than the program.
 
 **005.** The external service may return a Word file with lost formatting. By taking only the text from it, we do not depend on that. The risk: the service changes the order or number of paragraphs; fallback cases are described for this.
+
+**006.** Three small models, about 26 MB together, on the processor, without the internet. The small detector finds lines; the Cyrillic model reads them; the Latin one rereads Latin lines and long numbers, where it is more exact. Apache-2.0. The [measurement](../12-models.md) compares one page per language and quality. Rejected: Tesseract (gave nothing on poor scans). Open: PP-OCRv6_small_rec_cyrillic reads poor Belarusian and Ukrainian pages better and English and Italian ones worse; with the Latin model beside it, it may be the better choice. Compare them inside the program and on real scans before accepting this decision.
