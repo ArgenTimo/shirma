@@ -17,8 +17,10 @@ fn left(text: &str) -> String {
 /// Markup like [[TYPE|text]] → the text and the positions.
 type Gold = Vec<(String, std::ops::Range<usize>)>;
 
-fn corpus() -> Vec<(String, Gold)> {
-    let raw = include_str!("../../../tests/fixtures/synthetic/corpus.json");
+const CORPUS: &str = include_str!("../../../tests/fixtures/synthetic/corpus.json");
+const DOCUMENTS: &str = include_str!("../../../tests/fixtures/synthetic/documents.json");
+
+fn marked(raw: &str) -> Vec<(String, Gold)> {
     let docs: std::collections::BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
     docs.into_values()
         .flat_map(|d| d.lines().map(str::to_string).collect::<Vec<_>>())
@@ -41,7 +43,7 @@ fn corpus() -> Vec<(String, Gold)> {
 #[test]
 fn every_exact_number_in_the_corpus_is_covered_completely() {
     let mut missed = vec![];
-    for (text, gold) in corpus() {
+    for (text, gold) in marked(CORPUS).into_iter().chain(marked(DOCUMENTS)) {
         let found = find(&text);
         for (kind, r) in gold {
             if !["ACCOUNT", "DOCNUM", "PHONE", "EMAIL", "NUMBER"].contains(&kind.as_str()) {
@@ -58,7 +60,7 @@ fn every_exact_number_in_the_corpus_is_covered_completely() {
 
 #[test]
 fn no_digit_survives_except_structure() {
-    for (text, _) in corpus() {
+    for (text, _) in marked(CORPUS) {
         let rest = left(&text);
         let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
         assert!(digits.len() <= 1, "{rest}");
@@ -217,5 +219,116 @@ fn whole_written_date_is_found_in_every_language() {
         let found: Vec<&str> = written_dates(&long).into_iter().map(|r| &long[r]).collect();
         let year = t.rsplit_once(' ').unwrap().0;
         assert!(found.iter().any(|f| f.starts_with(year)), "{t}: {found:?}");
+    }
+}
+
+#[test]
+fn the_word_year_belongs_to_a_written_date() {
+    for t in [
+        "п'ятого лютого дві тисячі двадцять п'ятого року",
+        "п’ятого лютого дві тисячі двадцять п’ятого року",
+        "двадцать шестого апреля две тысячи двадцать четвёртого года",
+        "дванаццатага сакавіка дзве тысячы дваццаць трэцяга года",
+        "дваццаць сёмага ліпеня дзве тысячы дзевятнаццатага года",
+        "седьмого мая две тысячи семнадцатого года",
+        "двадцять сьомого травня дві тисячі шостого року",
+    ] {
+        assert_eq!(written_dates(&format!("Полтава, {t}.")).len(), 1, "{t}");
+        assert_eq!(written_dates(t), [0..t.len()].to_vec(), "{t}");
+    }
+}
+
+#[test]
+fn nine_digits_of_a_passport_are_not_a_phone() {
+    assert_eq!(hits("holder of passport No. 831904825, residing"), [(Kind::DocNumber, "831904825")]);
+    assert_eq!(hits("паспорт № 008417263 выдан"), [(Kind::DocNumber, "008417263")]);
+    assert_eq!(hits("номер 831904825"), [(Kind::Number, "831904825")]);
+    for phone in ["8 (017) 392-48-16", "8 029 614-73-05", "80296147305", "8 (02233) 5-12-34", "8 (0212) 36-12-34"] {
+        assert_eq!(hits(&format!("тел. {phone}")), [(Kind::Phone, phone)]);
+    }
+}
+
+#[test]
+fn a_title_points_at_a_person() {
+    use shirma_core::rules::titled;
+    let names = |t: &'static str| titled(t).into_iter().map(|(all, name)| (&t[all], &t[name])).collect::<Vec<_>>();
+    assert_eq!(names("and Mr Tobias Fennimore (the"), [("Mr Tobias Fennimore", "Tobias Fennimore")]);
+    assert_eq!(names("Tra il sig. Lorenzo Battistella, nato"), [("Lorenzo Battistella", "Lorenzo Battistella")]);
+    assert_eq!(names("la signora Giulia Marchetto e"), [("Giulia Marchetto", "Giulia Marchetto")]);
+    assert_eq!(names("dott.ssa Anna Dal Pozzo"), [("Anna Dal Pozzo", "Anna Dal Pozzo")]);
+    for t in ["la signora ha firmato", "Mr and Mrs", "insignora Rossa", "MRS IT"] {
+        assert!(titled(t).is_empty(), "{t}");
+    }
+}
+
+/// The new documents refer to laws and articles; what is left there must be exactly these references.
+#[test]
+fn only_laws_articles_and_clause_numbers_keep_digits_in_the_documents() {
+    let mut kept: Vec<String> = vec![];
+    for (text, _) in marked(DOCUMENTS) {
+        let rest = left(&text);
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit()).to_string();
+        kept.extend(rest.split_whitespace().filter(|w| w.chars().any(|c| c.is_ascii_digit())).map(str::to_string));
+    }
+    kept.sort();
+    let want = [
+        "09.07.1999",
+        "1",
+        "10",
+        "1402-VIII",
+        "14/11/2002",
+        "17",
+        "17",
+        "1971.",
+        "2",
+        "2000.",
+        "2003,",
+        "02.06.2016",
+        "24",
+        "278-З,",
+        "3",
+        "313",
+        "36,",
+        "4",
+        "5",
+        "6.",
+        "625",
+        "92",
+    ];
+    let mut want = want.map(str::to_string);
+    want.sort();
+    assert_eq!(kept, want);
+}
+
+#[test]
+fn letters_of_a_company_or_a_name_are_not_a_law() {
+    for t in [
+        "Zambetti S.r.l. n. 345 del 12/03/2024",
+        "Zambetti S.r.l. 1234/2024",
+        "Zambetti S. r. l. 1234/2024",
+        "Rossi L. n. 345 del 12/03/2024",
+    ] {
+        assert!(!left(t).contains(|c: char| c.is_ascii_digit()), "{}", left(t));
+    }
+    for t in
+        ["ai sensi della L. 241/1990", "l'art. 3 L. 7 agosto 1990, n. 241", "Vista la l. n. 241/1990", "(L. 241/1990)"]
+    {
+        assert_eq!(left(t), t);
+    }
+}
+
+#[test]
+fn a_list_of_articles_ends_before_an_amount() {
+    assert_eq!(left("Согласно ст. 5, 1870 рублей"), "Согласно ст. 5, # рублей");
+    assert_eq!(left("ст. 5, 7 и 1870 USD"), "ст. 5, 7 и # USD");
+    assert_eq!(left("by section 5 and 30 days"), "by section 5 and # days");
+    for t in [
+        "ст. 36, 92 Кодекса",
+        "ст. 1064, 1079 ГК РФ",
+        "статей 15, 393.",
+        "sections 5 and 7 of the Act",
+        "artt. 1321 e 1322 c.c.",
+    ] {
+        assert_eq!(left(t), t);
     }
 }

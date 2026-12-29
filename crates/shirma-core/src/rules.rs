@@ -40,9 +40,26 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
     vec![
         (Kind::Email, re(r"[\p{L}\d._%+-]+@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+")),
         (Kind::Url, re(r"(?i)\b(?:https?://|www\.)[^\s<>«»“”]+[^\s<>«»“”.,;:)]")),
+        // A site without «www»: only well-known endings, so that «д.Лида» or "e.g" is not a site.
+        (
+            Kind::Url,
+            re(
+                r"(?i)\b[\p{L}\d][\p{L}\d-]+(?:\.[\p{L}\d-]{2,})*\.(?:by|ru|ua|com|org|net|info|biz|eu|uk|it|бел|рф|укр)\b(?:/[^\s<>«»“”]*[^\s<>«»“”.,;:)])?",
+            ),
+        ),
+        // The label decides: nine digits of a passport look like a phone.
+        (
+            Kind::DocNumber,
+            re(
+                r"(?i)\b(?:passport|паспорт|пашпарт|passaporto)\p{L}{0,3}(?:\s+(?:number|серия|серыя|серія|номер|нумар|numero))?[\s:]*(?:№|no\.?|n\.)?[\s:]*(?P<v>(?:\p{L}{2}[ \u{a0}]?)?\d{6,9})\b",
+            ),
+        ),
         // Ukrainian numbers without the country code: «067 000 88 03», «(0352) 00-04-17» (before dates, which look alike).
-        (Kind::Phone, re(r"(?:\+?\b38[ \u{a0}-]?)?\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
-        (Kind::Phone, re(r"(?:\+?\b38[ \u{a0}-]?)?\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"(?:(?:\+?\b38|\b8)[ \u{a0}-]?)?\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (
+            Kind::Phone,
+            re(r"(?:(?:\+?\b38|\b8)[ \u{a0}-]?)?\(0\d{2,4}\)[ \u{a0}]?\d{1,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b"),
+        ),
         (Kind::Account, re(r"\b[A-Z]{2}\d{2}(?:[ \u{a0}]?[A-Z0-9]{4}){2,7}(?:[ \u{a0}]?[A-Z0-9]{1,3})?\b")),
         // BIC: eight or eleven characters next to a label; otherwise it is an ordinary word in capitals.
         (Kind::Account, re(r"(?i)\b(?:BIC|SWIFT|БИК|БІК)(?:/SWIFT|/BIC)?[ :№-]*(?P<v>[A-Z0-9]{8,11})\b")),
@@ -55,8 +72,14 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Date, re(&format!(r"(?i)\b{MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}\b"))),
         (Kind::Date, re(&format!(r"(?i)\b{MONTHS}\s+\d{{4}}(?:\s*(?:года|году|год|року|г\.|р\.))?"))),
         (Kind::Date, re(r"\b(?:\d{1,2}[./-]\d{1,2}[./-](?:\d{4}|\d{2})|\d{4}-\d{2}-\d{2})\b")),
-        (Kind::Phone, re(r"(?:\+|\b00)\d{1,3}(?:[ \u{a0}().-]*\d){6,13}\b")),
-        (Kind::Phone, re(r"\b8[ \u{a0}-]?\(?\d{2,4}\)?(?:[ \u{a0}-]?\d){5,8}\b")),
+        (Kind::Phone, re(r"(?:\+\d{1,3}(?:[ \u{a0}().-]*\d){6,13}|\b00\d{1,3}(?:[ \u{a0}().-]*\d){8,13})\b")),
+        // The leading 8 needs eleven digits or separators: nine digits in a row are not a phone.
+        (
+            Kind::Phone,
+            re(
+                r"\b8(?:\d{10}|(?:[ \u{a0}-]?\(\d{2,5}\)|[ \u{a0}-]\d{2,5})(?:[ \u{a0}-]?\d){5,8}|\d{2,4}[ \u{a0}-]\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2})\b",
+            ),
+        ),
         // Codice fiscale, Belarusian personal number, a passport of two letters and digits.
         (Kind::DocNumber, re(r"\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b")),
         (Kind::DocNumber, re(r"\b\d{7}[A-ZА-Я]\d{3}[A-ZА-Я]{2}\d\b")),
@@ -79,6 +102,7 @@ static ORGS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         re(
             r"\b\p{Lu}[\p{L}\d&.'’-]*(?:\s+(?:&|and|e|di|of|\p{Lu}[\p{L}\d&.'’-]*)){0,6},?\s+(?:Ltd|Limited|LLP|LLC|PLC|plc|Inc|Corp|GmbH|AG|S\.?\s?r\.?\s?l|S\.?\s?p\.?\s?A|S\.?n\.?c|S\.?a\.?s)\b\.?",
         ),
+        re(r"\bСуд\p{L}{0,2}\s+\p{Lu}\p{L}+(?:ого|ага)\s+(?:района|раёна|району)(?:\s+(?:г|м)\.\s*\p{Lu}[\p{L}-]+)?"),
         re(
             r"(?:\p{Lu}\p{L}+(?:ск|цк)(?:ий|им|ого|ому|ом|ая|ой|ую|і|ага|аму|ім|ої|ій|ою)\s+)?(?:Р[ОУ]ВД|РАУС|ГРОВД|УВД|УМВД|ГУВД|МРЭО|ЗАГС|РВ\s+УМВС)(?:\s+\p{Lu}\p{L}+(?:ого|ага|аго)\s+(?:района|раёна|району))?(?:\s+(?:г|м)\.\s*\p{Lu}[\p{L}-]+)?",
         ),
@@ -136,17 +160,45 @@ pub fn numerals(text: &str) -> Vec<Range<usize>> {
 pub fn written_dates(text: &str) -> Vec<Range<usize>> {
     static DATES: LazyLock<Regex> = LazyLock::new(|| {
         let [w, en, it] = NUMERAL;
-        let day = format!(r"(?:{w}|(?:перв|втор|трет|четв[её]рт|перш|друг|трэц|чацв[её]рт)\p{{L}}*)");
+        let day = format!(
+            r"(?:{w}|(?:перв|втор|трет|четв[её]рт|перш|друг|трэц|чацв[её]рт|седьм|сьом|шост|сём|пят|дзевят|дзесят|дзясят|\p{{L}}+наццат|дваццат|трыццат)\p{{L}}*)"
+        );
         let en_day = r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|\w+teenth|twentieth|thirtieth|twenty|thirty)";
         let it_day = r"(?:primo|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|\p{L}*dici|dicia\p{L}+|venti\p{L}*|trent\p{L}+)";
         let en_month = "(?:January|February|March|April|May|June|July|August|September|October|November|December)";
         let it_month =
             "(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)";
         re(&format!(
-            r"(?i)\b(?:{day}(?:\s+{day})?\s+{MONTHS}(?:\s+{day})*|{en_month}\s+(?:the\s+)?{en_day}(?:[\s-]+{en_day})?(?:,?\s+{en}(?:[\s-]+(?:and\s+)?{en})*)?|{en_day}(?:[\s-]+{en_day})?\s+(?:day\s+)?(?:of\s+)?{en_month}(?:,?\s+(?:in\s+the\s+year\s+)?{en}(?:[\s-]+(?:and\s+)?{en})*)?|{it_day}\s+{it_month}(?:\s+(?:{it}|duemila\p{{L}}*))?)\b"
+            r"(?i)\b(?:{day}(?:\s+{day})?\s+{MONTHS}(?:(?:\s+{day})+(?:\s+(?:года|году|год|року))?)?|{en_month}\s+(?:the\s+)?{en_day}(?:[\s-]+{en_day})?(?:,?\s+{en}(?:[\s-]+(?:and\s+)?{en})*)?|{en_day}(?:[\s-]+{en_day})?\s+(?:day\s+)?(?:of\s+)?{en_month}(?:,?\s+(?:in\s+the\s+year\s+)?{en}(?:[\s-]+(?:and\s+)?{en})*)?|{it_day}\s+{it_month}(?:\s+(?:{it}|duemila\p{{L}}*))?)\b"
         ))
     });
     DATES.find_iter(text).map(|m| m.range()).collect()
+}
+
+/// Posts that are hidden next to a name; elsewhere («назначается директор») they are ordinary words.
+pub fn posts(text: &str) -> Vec<Range<usize>> {
+    static POSTS: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i)\b(?:(?:генеральн|главн|исполнительн|галоўн|генеральн|головн|виконавч)\p{L}{2,3}\s+)?(?:директор|дырэктар|ректор|рэктар|декан|дэкан|бухгалтер|председател|начальник|начальнік|старшын|заведующ|загадчык|завідувач)\p{L}{0,3}\b|\b(?:(?:managing|finance|general|executive)\s+)?(?:director|manager|chairman|chairwoman)\b|\b(?:amministrat(?:ore|rice)(?:\s+(?:unic[oa]|delegat[oa]))?|direttor[ei](?:\s+generale)?|direttrice(?:\s+generale)?|presidente|rettore|rettrice)\b",
+        )
+    });
+    POSTS.find_iter(text).map(|m| m.range()).collect()
+}
+
+/// People after a title: «sig. Rossi», "Mr Smith". The whole place and the name in it.
+///
+/// An English title is hidden with the name: the replacement keeps it and takes the gender from it.
+pub fn titled(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    static TITLED: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"\b(?:(?P<en>(?:Mr|Mrs|Ms|Miss)\b\.?)|(?:[Ss]ig\.(?:\s?ra|na)?|[Ss]ignor[ae]?|[Dd]ott\.(?:\s?ssa)?|[Dd]ottor(?:e|essa)|[Aa]vv\.|[Ii]ng\.|[Gg]eom\.|[Rr]ag\.))[ \u{a0}]+(?P<name>\p{Lu}[\p{L}'’-]*\p{Ll}(?:[ \u{a0}]+\p{Lu}[\p{L}'’-]*\p{L}){0,3})",
+        )
+    });
+    let place = |c: regex::Captures| {
+        let name = c.name("name").expect("the group is in the rule").range();
+        (c.name("en").map_or(name.start, |t| t.start())..name.end, name)
+    };
+    TITLED.captures_iter(text).map(place).collect()
 }
 
 /// Candidates for organisations; the caller filters out roles in quotes («Продавец»).
@@ -224,7 +276,7 @@ static CLAUSE_START: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CLAUSE_REF: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)(?:^|[^\p{L}])(?:ст|стать\p{L}*|статт\p{L}*|артыкул\p{L}*|п|пп|пункт\p{L}*|подпункт\p{L}*|articles?|articol[oi]|artt?|sections?|clauses?|paragraphs?|commi?a?|§)\.?\s*(?P<n>\d{1,4}(?:\.\d{1,3}){0,3}(?:\s*(?:,|и|та|і|and|e|-|–)\s*\d{1,4}(?:\.\d{1,3}){0,3})*)",
+        r"(?i)(?:^|[^\p{L}])(?:ст|статей|стать\p{L}*|статт\p{L}*|арт|артыкул\p{L}*|п|пп|пункт\p{L}*|подпункт\p{L}*|articles?|articol[oi]|artt?|sections?|clauses?|paragraphs?|commi?a?|§)\.?\s*(?P<n>\d{1,4}(?:\.\d{1,3}){0,3}(?:\s*(?:,|и|та|і|and|e|-|–)\s*\d{1,4}(?:\.\d{1,3}){0,3})*)",
     )
 });
 
@@ -235,7 +287,26 @@ pub fn law_covers(kind: Kind) -> bool {
 
 /// Places that stay as they are: references to laws.
 pub fn laws(text: &str) -> Vec<Range<usize>> {
-    LAWS.iter().flat_map(|r| r.find_iter(text)).map(|m| m.range()).collect()
+    LAWS.iter()
+        .flat_map(|r| r.find_iter(text))
+        .filter(|m| !m.as_str().starts_with(['l', 'L']) || !is_not_legge(&text[..m.start()], m.as_str()))
+        .map(|m| m.range())
+        .collect()
+}
+
+/// «L. 241/1990» is a law, but the same letter ends «S.r.l. 1234/2024» and stands for a name in «Rossi L. 12/2024».
+fn is_not_legge(before: &str, found: &str) -> bool {
+    if !found[1..].starts_with('.') {
+        return false;
+    }
+    let word = before.trim_end().rsplit(char::is_whitespace).next().unwrap_or("");
+    let article = word.to_lowercase().starts_with("art");
+    before.ends_with(|c: char| !c.is_whitespace() && c != '(')
+        || word.trim_end_matches('.').eq_ignore_ascii_case("r")
+        || !article
+            && word.chars().next().is_some_and(char::is_uppercase)
+            && !word.ends_with([',', ';', ':'])
+            && !["Vista", "Della", "La", "Ex", "Dalla", "Alla", "Con"].contains(&word)
 }
 
 /// Only numbers and dates of laws: they do not count as a leak, but the words around them are checked as usual.
@@ -269,6 +340,8 @@ pub fn public(text: &str) -> Vec<Public> {
             |Беларус(?:ь|и|і|ью|сю)|Российск(?:ая|ой|ую)\s+Федераци(?:я|и|ю|ей)|Росси(?:я|и|ю|ей)
             |Украин(?:а|ы|е|у|ой)|Україн(?:а|и|і|у|ою)|Итали(?:я|и|ю|ей)|Італі(?:я|ї|ю|єю|і)
             |(?:the\s+)?Republic\s+of\s+Belarus|Belarus|(?:the\s+)?Russian\s+Federation|Ukraine|Italy|Italian\s+Republic
+            |РЕСПУБЛИК[АИЕУ]\s+БЕЛАРУСЬ|РЭСПУБЛІК[АІУ]\s+БЕЛАРУСЬ|БЕЛАРУСЬ|УКРАЇН[АИІУ]|УКРАИН[АЫЕУ]|РОССИЙСК(?:АЯ|ОЙ)\s+ФЕДЕРАЦИ[ЯИ]
+            |REPUBLIC\s+OF\s+BELARUS|UKRAINE|REPUBBLICA\s+ITALIANA
             |United\s+Kingdom|England\s+and\s+Wales|European\s+Union
             |Repubblica\s+(?:di\s+)?(?:Belarus|Bielorussia)|Bielorussia|Repubblica\s+Italiana|Italia|Ucraina|Federazione\s+Russa
         )\b")
@@ -294,8 +367,24 @@ fn structure(text: &str) -> Vec<Range<usize>> {
             out.push(n);
         }
     }
-    out.extend(CLAUSE_REF.captures_iter(text).filter_map(|c| c.name("n")).map(|m| m.range()));
+    out.extend(CLAUSE_REF.captures_iter(text).filter_map(|c| c.name("n")).map(|m| articles(text, m.range())));
     out
+}
+
+/// «ст. 36, 92 Кодекса» are two articles, but in «ст. 5, 1870 рублей» the last number is an amount.
+///
+/// After a list only words that may follow an article are allowed; before any other word the last number is hidden.
+fn articles(text: &str, list: Range<usize>) -> Range<usize> {
+    static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^\s*(?:$|[.,;:)\]»”/]|(?i:настоящ|данн|этого|указан|договор|соглашен|контракт|закон|кодекс|устав|положен|инструкц|правил|приложен|гражданск|трудов|налогов|семейн|уголовн|процессуальн|конституц|гэтага|дагавор|пагаднен|статут|грамадзянск|працоўн|цього|статут|цивільн|кримінальн|сімейн|господарськ|податков|трудов|конституці|of|to|in|above|hereof|del|dell|dello|della|c\.|cod|ст|ч|п|и|та|і|или|або|або|and|or|e|ed)(?:\p{L}|\b)|(?:ГК|ТК|НК|УК|ГПК|УПК|ХПК|КоБС|КоАП|СК|КК|ЦК|ЦПК|КПК|КЗпП|ГК|КАС|АПК|ЖК|ЗК|РБ|РФ|Закон|Кодекс|Конституц|Гражданск|Трудов|Налогов|Семейн|Уголовн|Цивільн|Грамадзянск|Працоўн|Act|Law)\p{L}*)",
+        )
+    });
+    static LAST: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\s*(?:,|и|та|і|and|e|-|–)\s*[\d.]+$"));
+    match LAST.find(&text[list.clone()]) {
+        Some(last) if !NEXT.is_match(&text[list.end..]) => list.start..list.start + last.start(),
+        _ => list,
+    }
 }
 
 pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
