@@ -219,3 +219,39 @@ fn whole_written_date_is_found_in_every_language() {
         assert!(found.iter().any(|f| f.starts_with(year)), "{t}: {found:?}");
     }
 }
+
+#[test]
+fn the_word_year_belongs_to_a_written_date() {
+    for t in [
+        "п'ятого лютого дві тисячі двадцять п'ятого року",
+        "п’ятого лютого дві тисячі двадцять п’ятого року",
+        "двадцать шестого апреля две тысячи двадцать четвёртого года",
+        "дванаццатага сакавіка дзве тысячы дваццаць трэцяга года",
+    ] {
+        assert_eq!(written_dates(&format!("Полтава, {t}.")).len(), 1, "{t}");
+        assert_eq!(written_dates(t), [0..t.len()].to_vec(), "{t}");
+    }
+}
+
+#[test]
+fn nine_digits_of_a_passport_are_not_a_phone() {
+    assert_eq!(hits("holder of passport No. 831904825, residing"), [(Kind::DocNumber, "831904825")]);
+    assert_eq!(hits("паспорт № 008417263 выдан"), [(Kind::DocNumber, "008417263")]);
+    assert_eq!(hits("номер 831904825"), [(Kind::Number, "831904825")]);
+    for phone in ["8 (017) 392-48-16", "8 029 614-73-05", "80296147305", "8 (02233) 5-12-34", "8 (0212) 36-12-34"] {
+        assert_eq!(hits(&format!("тел. {phone}")), [(Kind::Phone, phone)]);
+    }
+}
+
+#[test]
+fn a_title_points_at_a_person() {
+    use shirma_core::rules::titled;
+    let names = |t: &'static str| titled(t).into_iter().map(|(all, name)| (&t[all], &t[name])).collect::<Vec<_>>();
+    assert_eq!(names("and Mr Tobias Fennimore (the"), [("Mr Tobias Fennimore", "Tobias Fennimore")]);
+    assert_eq!(names("Tra il sig. Lorenzo Battistella, nato"), [("Lorenzo Battistella", "Lorenzo Battistella")]);
+    assert_eq!(names("la signora Giulia Marchetto e"), [("Giulia Marchetto", "Giulia Marchetto")]);
+    assert_eq!(names("dott.ssa Anna Dal Pozzo"), [("Anna Dal Pozzo", "Anna Dal Pozzo")]);
+    for t in ["la signora ha firmato", "Mr and Mrs", "insignora Rossa", "MRS IT"] {
+        assert!(titled(t).is_empty(), "{t}");
+    }
+}

@@ -40,9 +40,16 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
     vec![
         (Kind::Email, re(r"[\p{L}\d._%+-]+@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+")),
         (Kind::Url, re(r"(?i)\b(?:https?://|www\.)[^\s<>«»“”]+[^\s<>«»“”.,;:)]")),
+        // The label decides: nine digits of a passport look like a phone.
+        (
+            Kind::DocNumber,
+            re(
+                r"(?i)\b(?:passport|паспорт|пашпарт|passaporto)\p{L}{0,3}(?:\s+(?:number|серия|серыя|серія|номер|нумар|numero))?[\s:]*(?:№|no\.?|n\.)?[\s:]*(?P<v>(?:\p{L}{2}[ \u{a0}]?)?\d{6,9})\b",
+            ),
+        ),
         // Ukrainian numbers without the country code: «067 000 88 03», «(0352) 00-04-17» (before dates, which look alike).
-        (Kind::Phone, re(r"(?:\+?\b38[ \u{a0}-]?)?\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
-        (Kind::Phone, re(r"(?:\+?\b38[ \u{a0}-]?)?\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"(?:(?:\+?\b38|\b8)[ \u{a0}-]?)?\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"(?:(?:\+?\b38|\b8)[ \u{a0}-]?)?\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
         (Kind::Account, re(r"\b[A-Z]{2}\d{2}(?:[ \u{a0}]?[A-Z0-9]{4}){2,7}(?:[ \u{a0}]?[A-Z0-9]{1,3})?\b")),
         // BIC: eight or eleven characters next to a label; otherwise it is an ordinary word in capitals.
         (Kind::Account, re(r"(?i)\b(?:BIC|SWIFT|БИК|БІК)(?:/SWIFT|/BIC)?[ :№-]*(?P<v>[A-Z0-9]{8,11})\b")),
@@ -55,8 +62,14 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Date, re(&format!(r"(?i)\b{MONTHS}\s+\d{{1,2}}(?:st|nd|rd|th)?,?\s+\d{{4}}\b"))),
         (Kind::Date, re(&format!(r"(?i)\b{MONTHS}\s+\d{{4}}(?:\s*(?:года|году|год|року|г\.|р\.))?"))),
         (Kind::Date, re(r"\b(?:\d{1,2}[./-]\d{1,2}[./-](?:\d{4}|\d{2})|\d{4}-\d{2}-\d{2})\b")),
-        (Kind::Phone, re(r"(?:\+|\b00)\d{1,3}(?:[ \u{a0}().-]*\d){6,13}\b")),
-        (Kind::Phone, re(r"\b8[ \u{a0}-]?\(?\d{2,4}\)?(?:[ \u{a0}-]?\d){5,8}\b")),
+        (Kind::Phone, re(r"(?:\+\d{1,3}(?:[ \u{a0}().-]*\d){6,13}|\b00\d{1,3}(?:[ \u{a0}().-]*\d){8,13})\b")),
+        // The leading 8 needs eleven digits or separators: nine digits in a row are not a phone.
+        (
+            Kind::Phone,
+            re(
+                r"\b8(?:\d{10}|(?:[ \u{a0}-]?\(\d{2,5}\)|[ \u{a0}-]\d{2,5})(?:[ \u{a0}-]?\d){5,8}|\d{2,4}[ \u{a0}-]\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2})\b",
+            ),
+        ),
         // Codice fiscale, Belarusian personal number, a passport of two letters and digits.
         (Kind::DocNumber, re(r"\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b")),
         (Kind::DocNumber, re(r"\b\d{7}[A-ZА-Я]\d{3}[A-ZА-Я]{2}\d\b")),
@@ -143,10 +156,26 @@ pub fn written_dates(text: &str) -> Vec<Range<usize>> {
         let it_month =
             "(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)";
         re(&format!(
-            r"(?i)\b(?:{day}(?:\s+{day})?\s+{MONTHS}(?:\s+{day})*|{en_month}\s+(?:the\s+)?{en_day}(?:[\s-]+{en_day})?(?:,?\s+{en}(?:[\s-]+(?:and\s+)?{en})*)?|{en_day}(?:[\s-]+{en_day})?\s+(?:day\s+)?(?:of\s+)?{en_month}(?:,?\s+(?:in\s+the\s+year\s+)?{en}(?:[\s-]+(?:and\s+)?{en})*)?|{it_day}\s+{it_month}(?:\s+(?:{it}|duemila\p{{L}}*))?)\b"
+            r"(?i)\b(?:{day}(?:\s+{day})?\s+{MONTHS}(?:(?:\s+{day})+(?:\s+(?:года|году|год|року))?)?|{en_month}\s+(?:the\s+)?{en_day}(?:[\s-]+{en_day})?(?:,?\s+{en}(?:[\s-]+(?:and\s+)?{en})*)?|{en_day}(?:[\s-]+{en_day})?\s+(?:day\s+)?(?:of\s+)?{en_month}(?:,?\s+(?:in\s+the\s+year\s+)?{en}(?:[\s-]+(?:and\s+)?{en})*)?|{it_day}\s+{it_month}(?:\s+(?:{it}|duemila\p{{L}}*))?)\b"
         ))
     });
     DATES.find_iter(text).map(|m| m.range()).collect()
+}
+
+/// People after a title: «sig. Rossi», "Mr Smith". The whole place and the name in it.
+///
+/// An English title is hidden with the name: the replacement keeps it and takes the gender from it.
+pub fn titled(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    static TITLED: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"\b(?:(?P<en>(?:Mr|Mrs|Ms|Miss)\b\.?)|(?:[Ss]ig\.(?:\s?ra|na)?|[Ss]ignor[ae]?|[Dd]ott\.(?:\s?ssa)?|[Dd]ottor(?:e|essa)|[Aa]vv\.|[Ii]ng\.|[Gg]eom\.|[Rr]ag\.))[ \u{a0}]+(?P<name>\p{Lu}[\p{L}'’-]*\p{Ll}(?:[ \u{a0}]+\p{Lu}[\p{L}'’-]*\p{L}){0,3})",
+        )
+    });
+    let place = |c: regex::Captures| {
+        let name = c.name("name").expect("the group is in the rule").range();
+        (c.name("en").map_or(name.start, |t| t.start())..name.end, name)
+    };
+    TITLED.captures_iter(text).map(place).collect()
 }
 
 /// Candidates for organisations; the caller filters out roles in quotes («Продавец»).
