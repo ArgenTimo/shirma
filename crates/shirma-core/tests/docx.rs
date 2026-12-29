@@ -215,3 +215,21 @@ fn an_old_doc_is_not_called_password_protected() {
     file.extend("WordDocument".encode_utf16().flat_map(u16::to_le_bytes));
     assert!(matches!(Package::read(&file), Err(DocxError::NotDocx)));
 }
+
+#[test]
+fn a_reference_cleaned_for_the_translator_comes_back_as_it_was() {
+    let code = " REF Ivanov_place \\h ";
+    let body = PAGE_OF.replace(" PAGE ", code);
+    let p = package(&format!("<w:p><w:bookmarkStart w:id=\"1\" w:name=\"Ivanov_place\"/></w:p>{body}"));
+    let ps = p.paragraphs().unwrap();
+    let h = hide::hide(&p, &ps, &vec![vec![]; ps.len()], 1).unwrap();
+    let mut sent = Package::read(&h.file).unwrap();
+    assert!(!doc(&sent).contains("Ivanov"));
+    let text = doc(&sent).replace("Страница", "Page").replace("договора", "of the agreement");
+    sent.set("word/document.xml", text.into_bytes());
+    let source = Source { package: &p, paragraphs: &ps, replacements: &[], lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::En, &[]).unwrap();
+    let back = Package::read(&r.file).unwrap();
+    let expected = body.replace("Страница", "Page").replace("договора", "of the agreement");
+    assert!(doc(&back).contains(&expected), "{}", doc(&back));
+}

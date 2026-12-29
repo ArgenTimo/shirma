@@ -2,6 +2,7 @@
 
 use crate::lang::Lang;
 use crate::numbering;
+use crate::sanitize::{Names, is_kind};
 use crate::xml::{self, Scanner, TokenKind};
 use std::fmt;
 use std::io::{Cursor, Read, Write};
@@ -190,10 +191,8 @@ impl Package {
 
     /// Translates «Статья %1.» in automatic numbering.
     pub fn translate_numbering(&mut self, from: Lang, to: Lang) -> Result<(), DocxError> {
-        let part = "word/numbering.xml";
-        if self.get(part).is_none() {
-            return Ok(());
-        }
+        let part = self.entries.iter().map(|e| e.name.clone()).find(|n| is_kind(n, &["numbering"]));
+        let Some(part) = part.as_deref() else { return Ok(()) };
         let src = self.part_str(part)?;
         let mut edits = Vec::new();
         for t in Scanner::new(src) {
@@ -211,8 +210,7 @@ impl Package {
     /// Proofing language: otherwise Word underlines the whole translation in red.
     pub fn set_language(&mut self, tag: &str) -> Result<(), DocxError> {
         let mut parts = self.text_parts();
-        parts.push("word/styles.xml".to_string());
-        parts.retain(|p| self.get(p).is_some());
+        parts.extend(self.entries.iter().map(|e| e.name.clone()).filter(|n| is_kind(n, &["styles"])));
         for part in parts {
             let src = self.part_str(&part)?;
             let mut edits = Vec::new();
@@ -233,11 +231,33 @@ impl Package {
 
     /// Changes paragraph text. A paragraph's number is its position in the `paragraphs()` result.
     pub fn replace(&mut self, paragraphs: &[Paragraph], edits: &[ParagraphEdit]) -> Result<(), DocxError> {
+        let mut names = None;
+        let mut spread = Vec::with_capacity(edits.len());
+        for e in edits {
+            let p = &paragraphs[e.paragraph];
+            let whole = p.is_rewritten(&e.replacements);
+            if whole && names.is_none() && !p.codes().is_empty() {
+                names = Some(Names::collect(self)?);
+            }
+            let new = if whole { p.spread(&e.replacements, names.as_ref()) } else { None };
+            spread.push(ParagraphEdit {
+                paragraph: e.paragraph,
+                replacements: new.unwrap_or_else(|| e.replacements.clone()),
+            });
+        }
+        self.replace_exactly(paragraphs, &spread)
+    }
+
+    /// Changes exactly these places, field codes included.
+    pub(crate) fn replace_exactly(
+        &mut self,
+        paragraphs: &[Paragraph],
+        edits: &[ParagraphEdit],
+    ) -> Result<(), DocxError> {
         let mut by_part: std::collections::BTreeMap<&str, Vec<(Range<usize>, String)>> = Default::default();
         for e in edits {
             let p = &paragraphs[e.paragraph];
-            let spread = p.spread(&e.replacements);
-            by_part.entry(&p.part).or_default().extend(p.xml_edits(spread.as_ref().unwrap_or(&e.replacements)));
+            by_part.entry(&p.part).or_default().extend(p.xml_edits(&e.replacements));
         }
         for (part, edits) in by_part {
             let new = xml::splice(self.part_str(part)?, edits);
@@ -293,8 +313,11 @@ pub struct Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Plain,
-    /// A field code such as `PAGE`: not visible on the page.
-    Code,
+    /// A field code such as `PAGE`: not visible on the page. `first`: the code of this field starts here.
+    Code {
+        field: usize,
+        first: bool,
+    },
     /// Inserted or deleted with tracked changes.
     Tracked,
 }
@@ -303,6 +326,10 @@ impl Segment {
     /// A tab or a line break: there is no text in it.
     pub fn is_fixed(&self) -> bool {
         self.xml.is_none()
+    }
+
+    fn is_code(&self) -> bool {
+        matches!(self.role, Role::Code { .. })
     }
 }
 
@@ -325,48 +352,55 @@ pub struct ParagraphEdit {
 type Edits = Vec<(Range<usize>, String)>;
 
 impl Paragraph {
-    /// Where the field codes are in the text. Word may cut one code into several runs.
-    pub(crate) fn codes(&self) -> Vec<Range<usize>> {
-        let mut out: Vec<Range<usize>> = Vec::new();
-        for s in self.segments.iter().filter(|s| s.role == Role::Code) {
+    /// Where the field codes are in the text, and whether the code starts there: a field inside a field cuts the
+    /// outer code. Word may also cut one code into several runs.
+    pub(crate) fn codes(&self) -> Vec<(Range<usize>, bool)> {
+        let mut out: Vec<(Range<usize>, bool, usize)> = Vec::new();
+        for s in &self.segments {
+            let Role::Code { field, first } = s.role else { continue };
             match out.last_mut() {
-                Some(last) if last.end == s.text.start => last.end = s.text.end,
-                _ => out.push(s.text.clone()),
+                Some((last, _, f)) if last.end == s.text.start && *f == field => last.end = s.text.end,
+                _ => out.push((s.text.clone(), first, field)),
             }
         }
-        out
+        out.into_iter().map(|(r, first, _)| (r, first)).collect()
     }
 
-    /// When the whole paragraph is rewritten, the new text holds field codes and tracked changes in one line with
-    /// the visible text. Codes must stay codes and visible text must not get into them.
-    fn spread(&self, replacements: &[(Range<usize>, String)]) -> Option<Edits> {
-        let editable: Vec<&Segment> = self.segments.iter().filter(|s| !s.is_fixed() && !s.text.is_empty()).collect();
-        let covered = |s: &&Segment| replacements.iter().any(|(r, _)| r.start <= s.text.start && s.text.end <= r.end);
-        if editable.iter().all(|s| s.role == Role::Plain) || !editable.iter().all(covered) {
-            return None;
-        }
+    /// The whole text is new, run by run, as after the translation. A place to hide never ends so evenly: it holds
+    /// a code together with visible text.
+    fn is_rewritten(&self, replacements: &[(Range<usize>, String)]) -> bool {
+        let solid = |s: &&Segment| !s.is_fixed() && !s.text.is_empty();
+        let within = |s: &Segment, r: &Range<usize>| r.start <= s.text.start && s.text.end <= r.end;
+        let mixed = |r: &Range<usize>| {
+            let inside =
+                || self.segments.iter().filter(|s| within(s, r) && !self.text[s.text.clone()].trim().is_empty());
+            inside().any(|s| s.is_code()) && inside().any(|s| !s.is_code())
+        };
+        self.segments.iter().any(|s| s.role != Role::Plain)
+            && self.segments.iter().filter(solid).all(|s| replacements.iter().any(|(r, _)| within(s, r)))
+            && !replacements.iter().any(|(r, _)| mixed(r))
+    }
+
+    /// The new text holds field codes and tracked changes in one line with the visible text. Codes must stay codes
+    /// and visible text must not get into them.
+    fn spread(&self, replacements: &[(Range<usize>, String)], names: Option<&Names>) -> Option<Edits> {
         let text = xml::splice(&self.text, replacements.to_vec());
         // Stretches of visible text between the codes.
-        let mut visible: Vec<Vec<&Segment>> = vec![Vec::new()];
-        let mut codes: Vec<String> = Vec::new();
-        let mut in_code = false;
-        for s in self.segments.iter().filter(|s| !s.text.is_empty()) {
-            let piece = &self.text[s.text.clone()];
-            if s.role != Role::Code {
-                visible.last_mut()?.push(s);
-            } else if in_code {
-                codes.last_mut()?.push_str(piece);
-            } else {
-                codes.push(piece.to_string());
-                visible.push(Vec::new());
-            }
-            in_code = s.role == Role::Code;
+        let codes = self.codes();
+        let mut visible: Vec<Vec<&Segment>> = vec![Vec::new(); codes.len() + 1];
+        for s in self.segments.iter().filter(|s| !s.text.is_empty() && !s.is_code()) {
+            visible[codes.iter().filter(|(c, _)| c.end <= s.text.start).count()].push(s);
+        }
+        if visible.iter().flatten().all(|s| s.is_fixed()) {
+            return None;
         }
         let mut chunks: Vec<String> = Vec::new();
         let mut pos = 0;
         let mut lost = false;
-        for code in &codes {
-            match find_code(&text[pos..], code) {
+        for (r, first) in &codes {
+            let code = &self.text[r.clone()];
+            let clean = names.map_or_else(String::new, |n| n.clean_code(code, *first));
+            match find_code(&text[pos..], code, &clean) {
                 Some(r) => {
                     chunks.push(text[pos..pos + r.start].to_string());
                     pos += r.end;
@@ -435,12 +469,12 @@ impl Paragraph {
 }
 
 /// Where the code is in the new text: as it was, with the names `sanitize` gave, or at least the same command.
-fn find_code(text: &str, code: &str) -> Option<Range<usize>> {
+fn find_code(text: &str, code: &str, clean: &str) -> Option<Range<usize>> {
     let same = |c: &str| text.find(c).map(|at| at..at + c.len());
     if code.trim().is_empty() {
         return Some(0..0);
     }
-    same(code).or_else(|| same(&crate::sanitize::clean_code(code))).or_else(|| {
+    same(code).or_else(|| (!clean.trim().is_empty()).then(|| same(clean)).flatten()).or_else(|| {
         let quotes = code.matches('"').count();
         let start = text.find(code.split_whitespace().next()?)?;
         let last = text[start..].match_indices('"').nth(quotes.checked_sub(1)?)?.0;
@@ -517,7 +551,7 @@ struct Building {
 }
 
 /// Prefixes under which the file declares the namespaces we need.
-fn prefixes(src: &str, uris: &[&str]) -> Result<Vec<String>, xml::XmlError> {
+pub(crate) fn prefixes(src: &str, uris: &[&str]) -> Result<Vec<String>, xml::XmlError> {
     let mut out = Vec::new();
     for token in Scanner::new(src) {
         let token = token?;
@@ -613,6 +647,8 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
     // Fields, links and tracked changes: the text on the two sides of their borders must not be joined.
     let mut zone = 0usize;
     let mut tracked = 0usize;
+    // Open fields: the number, and whether their code has already begun.
+    let mut fields: Vec<(usize, bool)> = Vec::new();
     // The open text node: the end of its opening tag, where an attribute can be inserted.
     let mut text_node: Option<(usize, Option<usize>)> = None;
 
@@ -700,8 +736,16 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
             (TokenKind::Close, 'w', "ins" | "del" | "moveFrom" | "moveTo") => {
                 (zone, tracked) = (zone + 1, tracked.saturating_sub(1));
             }
-            (TokenKind::Open | TokenKind::Empty, 'w', "fldChar")
-            | (TokenKind::Open | TokenKind::Close, 'w', "fldSimple" | "hyperlink") => zone += 1,
+            (TokenKind::Open | TokenKind::Empty, 'w', "fldChar") => {
+                zone += 1;
+                let tag = &src[token.range.clone()];
+                if tag.contains("begin") {
+                    fields.push((zone, false));
+                } else if tag.contains("end") {
+                    fields.pop();
+                }
+            }
+            (TokenKind::Open | TokenKind::Close, 'w', "fldSimple" | "hyperlink") => zone += 1,
             (TokenKind::Open, 'w', "tbl") => table_depth += 1,
             (TokenKind::Close, 'w', "tbl") => table_depth = table_depth.saturating_sub(1),
             (TokenKind::Open, 'w', "t" | "delText" | "instrText" | "delInstrText")
@@ -714,7 +758,10 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
             | (TokenKind::Close, 'a' | 'm', "t")
             | (TokenKind::Close, 'c', "v") => {
                 let role = match local.as_str() {
-                    "instrText" | "delInstrText" => Role::Code,
+                    "instrText" | "delInstrText" => match fields.last_mut() {
+                        Some((field, begun)) => Role::Code { field: *field, first: !std::mem::replace(begun, true) },
+                        None => Role::Code { field: 0, first: true },
+                    },
                     _ if tracked > 0 => Role::Tracked,
                     _ => Role::Plain,
                 };
