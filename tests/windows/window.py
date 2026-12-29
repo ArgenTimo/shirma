@@ -1,0 +1,268 @@
+"""Shared by the Windows checks: the real window, its processes, documents, the screen."""
+import ctypes, os, pathlib, subprocess, sys, time, traceback
+
+ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # real pixels
+import psutil, pywintypes, win32con, win32gui, win32process
+from docx import Document
+from PIL import ImageGrab
+from win32com.shell import shell
+
+
+def folder(known):
+    """A folder of this user, wherever Windows keeps it, even if it does not exist yet."""
+    return pathlib.Path(shell.SHGetKnownFolderPath(pywintypes.IID(known), 0x4000, None))
+
+
+local = folder("{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}")
+desktop = folder("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}")
+documents = folder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")
+downloads = folder("{374DE290-123F-4565-9164-39C4925E476B}")
+app = local / "Programs/Shirma/shirma.exe"
+data = local / "app.shirma.desktop"
+shots = pathlib.Path("shots")
+shots.mkdir(exist_ok=True)
+SECRETS = ["Ковалевич", "Мельников", "2847561", "Барыкина", "BY86AKBB"]
+started = time.time()
+failures = []
+
+
+def say(*a):
+    print(f"[{time.time() - started:5.0f} s]", *a, flush=True)
+
+
+def screen(name):
+    try:
+        ImageGrab.grab().save(shots / f"{name}.png")
+    except OSError as e:
+        say("no picture of the screen:", e)
+
+
+def check(name, action):
+    """One scenario: a failure is recorded and the next one still runs."""
+    try:
+        result = action()
+        say("OK  ", name, "" if result is None else f"| {result}")
+    except BaseException as e:
+        failures.append(name)
+        say("FAIL", name, "|", type(e).__name__, str(e)[:700])
+        print("".join(traceback.format_tb(e.__traceback__)[-2:]), flush=True)
+        screen("fail-" + "".join(c if c.isalnum() else "-" for c in name)[:60])
+
+
+def finish():
+    say("failed:", failures or "nothing")
+    sys.exit(1 if failures else 0)
+
+
+def until(what, limit=30, step=0.3):
+    end = time.time() + limit
+    while time.time() < end:
+        value = what()
+        if value:
+            return value
+        time.sleep(step)
+    return None
+
+
+def running(*names):
+    names = names or ("shirma.exe", "llama-server.exe")
+    return [p for p in psutil.process_iter(["name", "pid"]) if (p.info["name"] or "").lower() in names]
+
+
+def windows(pid=None):
+    """Visible top-level windows: handle, process, title."""
+    found = []
+
+    def one(h, _):
+        if win32gui.IsWindowVisible(h) and win32gui.GetWindowText(h):
+            owner = win32process.GetWindowThreadProcessId(h)[1]
+            if pid is None or owner == pid:
+                found.append((h, owner, win32gui.GetWindowText(h)))
+    win32gui.EnumWindows(one, None)
+    return found
+
+
+def texts_of(handle):
+    """Everything written in a system window."""
+    lines = [win32gui.GetWindowText(handle)]
+    try:
+        win32gui.EnumChildWindows(handle, lambda h, _: lines.append(win32gui.GetWindowText(h)), None)
+    except win32gui.error:
+        pass
+    if len([x for x in lines if x.strip()]) < 3:
+        try:
+            from pywinauto import Desktop
+            lines += [c.window_text() for c in Desktop(backend="uia").window(handle=handle).descendants()]
+        except Exception as e:
+            lines.append(f"({type(e).__name__})")
+    return " / ".join(dict.fromkeys(x.strip() for x in lines if x.strip()))
+
+
+def main_window():
+    for p in running("shirma.exe"):
+        for h, _, title in windows(p.pid):
+            if win32gui.GetClassName(h) != "#32770":
+                return h
+    return None
+
+
+def connect(p, limit=90):
+    """Waits for the window and takes hold of its page."""
+    end = time.time() + limit
+    while time.time() < end:
+        try:
+            b = p.chromium.connect_over_cdp("http://127.0.0.1:9222", timeout=3000)
+            page = b.contexts[0].pages[0]
+            page.wait_for_selector(".card", timeout=5000)
+            return page
+        except Exception:
+            time.sleep(1)
+    screen("no-window")
+    raise AssertionError(f"the window did not open; windows: {[(t, texts_of(h)) for h, _, t in windows()]}")
+
+
+def launch(p, limit=90):
+    subprocess.Popen([str(app)], cwd=str(app.parent))
+    return connect(p, limit)
+
+
+def close():
+    """As a person does: the cross in the corner. Returns what is left of the program."""
+    h = main_window()
+    if h:
+        win32gui.PostMessage(h, win32con.WM_CLOSE, 0, 0)
+    until(lambda: not running(), 15)
+    return [x.info["name"] for x in running()]
+
+
+def stop():
+    """Ends everything that is left, to begin the next scenario from a clean place."""
+    for x in running():
+        try:
+            x.kill()
+        except psutil.Error:
+            pass
+    until(lambda: not running(), 15)
+    time.sleep(1)
+
+
+def button(g, key):
+    """A button by its key in the localisation dictionary."""
+    return g.get_by_role("button", name=g.evaluate(f"T.{key}"), exact=True)
+
+
+def text(path):
+    d = Document(path)
+    cells = [c.text for t in d.tables for r in t.rows for c in r.cells]
+    return "\n".join([x.text for x in d.paragraphs] + cells)
+
+
+def begin(g, path):
+    g.evaluate("p => { run(() => openDocument(p)) }", str(path))
+
+
+def read(g, path, shot=None, limit=1200):
+    begin(g, path)
+    g.wait_for_selector(".sheet, #notice:not([hidden])", timeout=limit * 1000)
+    if shot:
+        g.screenshot(path=shots / f"{shot}.png")
+    assert g.locator(".sheet").count(), "message: " + g.locator("#notice p").first.inner_text()
+    return (f"hidden {g.locator('mark:not(.Doubt)').count()}, doubts {g.locator('mark.Doubt').count()}, "
+            f"unchecked {g.locator('p.unchecked').count()}")
+
+
+def save(g):
+    """Saves the file with invented data, hiding everything the program asks about."""
+    if button(g, "checked").count():
+        button(g, "checked").click()
+        time.sleep(1)
+    button(g, "save").click()
+    for _ in range(6):
+        g.wait_for_selector(".path, #notice:not([hidden])", timeout=60000)
+        if g.locator(".path").count():
+            break
+        hide = g.locator("#notice").get_by_role("button", name=g.evaluate("T.hideAll"), exact=True)
+        assert hide.count(), "message: " + g.locator("#notice p").first.inner_text()
+        hide.click()
+        time.sleep(2)
+    return g.locator(".path").inner_text().strip()
+
+
+def back(g, translated):
+    """The file itself stands in for a translation: this checks restoring, not the translator."""
+    g.evaluate("p => { run(() => openTranslation(p)) }", str(translated))
+    g.wait_for_selector(".stick, #notice:not([hidden])", timeout=600000)
+    assert button(g, "finish").count(), "message: " + g.locator("#notice p").first.inner_text()
+    button(g, "finish").click()
+    g.wait_for_selector(".path", timeout=60000)
+    return g.locator(".path").inner_text().strip()
+
+
+def there_and_back(g, path, shot):
+    seen = read(g, path, shot)
+    masked = save(g)
+    left = [s for s in SECRETS if s in text(masked)]
+    assert not left, "real data is left in the file"
+    final = text(back(g, masked))
+    lost = [s for s in SECRETS if s not in final]
+    assert not lost, f"did not come back: {lost}"
+    g.screenshot(path=shots / f"{shot}-back.png")
+    g.evaluate("run(home)")
+    g.wait_for_selector(".card")
+    return seen
+
+
+def contract(path, clauses=6):
+    """An invented contract as a Word file. Many clauses make a document that takes long to read."""
+    d = Document()
+    d.add_heading("ДОГОВОР № 48-К", 0)
+    d.add_paragraph("г. Минск, 14 марта 2025 г.")
+    d.add_paragraph("Гражданин Ковалевич Артём Сергеевич, паспорт MP2847561, проживающий по адресу: г. Минск, "
+                    "ул. Садовая, д. 12, кв. 7, и гражданка Мельникова Ольга Петровна заключили настоящий договор.")
+    d.add_paragraph("Расчёты ведёт бухгалтер Барыкина Нина Львовна, счёт BY86AKBB30120000751930000000.")
+    for n in range(clauses):
+        d.add_paragraph(f"{n + 1}. Стороны выполняют обязательства в срок. Исполнитель передаёт работу по акту, а Заказчик "
+                        f"принимает её в течение {n % 20 + 3} рабочих дней. Споры решаются переговорами, а при "
+                        "недостижении согласия в суде по месту нахождения ответчика.")
+    t = d.add_table(rows=2, cols=2)
+    for c, v in zip([c for r in t.rows for c in r.cells], ["Заказчик", "Исполнитель", "Ковалевич А. С.", "Мельникова О. П."]):
+        c.text = v
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    d.save(path)
+    return path
+
+
+def click_through(titles, wanted, shot, limit=600):
+    """Presses the buttons of a system window or an installer the way a person would. Returns every text it saw."""
+    from pywinauto import Desktop
+    seen, end = [], time.time() + limit
+    quiet = time.time()
+    while time.time() < end:
+        mine = [(h, o, t) for h, o, t in windows() if any(x in t for x in titles) and o not in [r.pid for r in running("shirma.exe")]]
+        if not mine:
+            if seen and time.time() - quiet > 5:
+                return seen
+            time.sleep(0.5)
+            continue
+        quiet = time.time()
+        for h, _, _ in mine:
+            now = texts_of(h)
+            if now not in seen:
+                seen.append(now)
+                screen(f"{shot}-{len(seen)}")
+            for backend in ("win32", "uia"):
+                try:
+                    pressed = False
+                    for b in Desktop(backend=backend).window(handle=h).descendants():
+                        name = b.window_text().replace("&", "").strip(" <>")
+                        if name in wanted and b.is_visible() and b.is_enabled():
+                            b.click() if hasattr(b, "click") else b.invoke()
+                            pressed = True
+                            break
+                    if pressed:
+                        break
+                except Exception:
+                    pass
+        time.sleep(1)
+    raise AssertionError(f"the window is still there: {seen[-1:]}")
