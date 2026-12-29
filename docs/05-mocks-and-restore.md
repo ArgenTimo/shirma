@@ -10,7 +10,7 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - Names and cities come from a hand-made dictionary with ready case forms. Organisations and job titles in it also have expected spellings in the other languages.
 - Numbers keep their shape: digits change, Latin capital letters change, the country code of an IBAN and Cyrillic letters of a passport series stay. The mock is random: its checksum is not made wrong on purpose, and phones do not come from ranges reserved for examples.
 - Email at `example.org`, links to `https://example.org/`.
-- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. A date in words becomes an ordinary date.
+- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. A date in words becomes an ordinary date. A separate shift for dates far from the others is [decided](07-security.md), not in 0.2.0.
 - Amounts get a new value of the same shape. An amount in digits and the same amount in words get unrelated mocks, and totals do not add up; the request for the AI says not to correct them.
 - Short numbers (`3`, `30`) are not unique, so they are searched for only near their place.
 

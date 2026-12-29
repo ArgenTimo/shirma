@@ -36,6 +36,8 @@ A page is unchecked if the model gave no usable answer or an answer that does no
 
 Before saving there is one more search: hidden words and numbers that are still visible elsewhere stop the saving and are shown as exact words, see [Interface](02-ux.md).
 
+An empty answer is accepted in 0.2.0; that it should make a page with names unchecked is [decided](07-security.md).
+
 ## Where else we look in DOCX
 
 As text: headers and footers, footnotes, endnotes, comments, text boxes, tracked changes (deleted text too), hidden text, charts and diagrams.

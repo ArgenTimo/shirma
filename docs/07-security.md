@@ -9,7 +9,7 @@ The content of documents and the "mock → original" table.
 | Missed data goes to the cloud | Three search layers, human review with every doubt answered, a check before saving that shows the exact words left visible |
 | Data in invisible parts of the file | Search in all text parts, cleaning of properties and attributes, removal of unknown parts, picture replacement |
 | A person can be recognised from the meaning of the text | The program does not solve this and does not warn about it yet |
-| Someone else's access to cases on disk | XChaCha20-Poly1305 encryption, key protected by DPAPI (Windows) or kept in a file readable only by its owner (Linux) |
+| Someone else's access to cases on disk | XChaCha20-Poly1305 encryption, key protected by DPAPI on Windows; on Linux a plain file with mode 0600: any program of the same user can read it. A system key store is an [open question](13-open-questions.md) |
 | Old cases pile up | A "Delete" button for each document. There is no automatic deletion: an [open question](13-open-questions.md) |
 | Update substitution | ed25519 signature, public key built into the program; the button installs nothing without a valid signature and checksum |
 | Model substitution | Not checked when the program starts, only that the file exists: an [open question](13-open-questions.md). Checksums for the build are in `models.lock.json` |
@@ -19,6 +19,15 @@ The content of documents and the "mock → original" table.
 | Content in logs | The program writes no logs; the model's log is discarded; error types carry no document text |
 
 The document with mocks that the program produces is not encrypted: it is meant for sending. The finished translation contains real data and lies where the person saved it. The program does not remind about this yet.
+
+## Decided, not in 0.2.0
+
+These changes are being made for the next version:
+
+- **OneDrive.** If "Documents" lies in OneDrive, its files go to the cloud. Then the program saves to the folder `Ширма` in the user's home folder instead.
+- **Deleting a document** also deletes the files the program made for it: the one with mocks and the finished translation. The original is not touched. In 0.2.0 only the encrypted case is deleted.
+- **Dates far from the others**, such as a date of birth, get their own shift: with one shift for the whole document, one guessed date gives away all of them.
+- **An empty model answer** on a page with names makes the page unchecked. In 0.2.0 an empty answer is accepted, and only names inside sentences are shown, as doubts.
 
 ## Network
 
