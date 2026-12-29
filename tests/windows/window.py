@@ -192,7 +192,8 @@ def save(g):
 def back(g, translated):
     """The file itself stands in for a translation: this checks restoring, not the translator."""
     g.evaluate("p => { run(() => openTranslation(p)) }", str(translated))
-    g.wait_for_selector(".stick, #notice:not([hidden])", timeout=600000)
+    # The screen before this one has a row of buttons too, so wait for this very button.
+    until(lambda: button(g, "finish").count() or g.locator("#notice:not([hidden])").count(), limit=600)
     assert button(g, "finish").count(), "message: " + g.locator("#notice p").first.inner_text()
     button(g, "finish").click()
     g.wait_for_selector(".path", timeout=60000)
