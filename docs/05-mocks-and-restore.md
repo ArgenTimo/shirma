@@ -4,15 +4,15 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 
 ## Properties of a mock
 
-- The same type, language, gender, number and **grammatical case**: with correct endings around it, the translation comes out better.
-- Unique within the document; does not match any word of the original or any other mock, including after transliteration.
+- The same type, language, gender and **grammatical case**: with correct endings around it, the translation comes out better.
+- Does not match words of the original document or another mock.
 - One original, one mock across the whole document.
-- Names and cities come from a hand-made dictionary with ready case forms and expected spellings in other languages.
-- Numbers keep their shape (letters, digits, spaces). The checksum is deliberately wrong so that the number does not turn out to be someone's.
-- Email at `example.org`. Phones from ranges reserved for examples, where they exist.
-- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. The year stays plausible.
-- Amounts get a new value of the same length. The link between "in digits" and "in words" is preserved. Table totals do not add up after replacement; the request for the AI says so.
-- Short numbers (`3`, `30`) are never unique, so their place is remembered together with the neighbouring text.
+- Names and cities come from a hand-made dictionary with ready case forms. Organisations and job titles in it also have expected spellings in the other languages.
+- Numbers keep their shape: digits change, Latin capital letters change, the country code of an IBAN and Cyrillic letters of a passport series stay. The mock is random: its checksum is not made wrong on purpose, and phones do not come from ranges reserved for examples.
+- Email at `example.org`, links to `https://example.org/`.
+- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. A date in words becomes an ordinary date.
+- Amounts get a new value of the same shape. An amount in digits and the same amount in words get unrelated mocks, and totals do not add up; the request for the AI says not to correct them.
+- Short numbers (`3`, `30`) are not unique, so they are searched for only near their place.
 
 ## The record
 
@@ -20,38 +20,40 @@ Every hidden place has a record: the original, the mock, the paragraph and the e
 
 ## Request for the AI
 
-Copied with a button: translate into the chosen language, return a Word file with the same order of paragraphs and tables, do not change names, numbers and amounts, do not correct totals, do not skip anything and do not add explanations.
+Copied with a button: translate the attached Word document into the chosen language and return a finished `.docx`; do not create the document anew but replace the text paragraph by paragraph; keep all paragraphs and tables in the same order; add no headings, notes or explanations; carry names, numbers, dates and amounts over exactly, even if they look strange or a total does not add up; write names the same way throughout.
+
+The translation is accepted as a Word file or as pasted text.
 
 ## Finding mocks in the translation
 
-1. We match paragraphs and cells of the original and the translation by order, structure and mocks found.
-2. In a pair of paragraphs we search in turn: exact match → the same ignoring spaces and letter case → a known form or transliteration → parsing a date or number by value → similar spelling.
-3. For what we did not find, we ask the local model, with the same quote check.
-4. The remainder is shown to the person. Two candidates for one place are also decided by the person.
+1. The program finds the document: the one whose mocks occur most in the translation. If fewer than about a third of them do, it says that the translation does not belong to any document.
+2. Paragraphs of the original and the translation are matched by order, digits, mocks and length.
+3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Exact kinds go first, names and short numbers last.
+4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
+5. The remainder is listed for the person. The model is not used in this search.
 
-All the places found are replaced in one pass, so that an inserted original is not taken for another mock.
+All the places found are replaced in one pass, so that an inserted original is not taken for another mock. Words that still resemble mocks are listed too.
 
 ## How to write real data in another language
 
-Returning the source string is not enough: `Мельниковой О.П.` cannot be left in Cyrillic in an Italian text.
+Returning the source string is not enough: `Мельниковой О.П.` cannot be left in Cyrillic in an Italian text. The program suggests, the person checks everything in a table.
 
 | Type | What we do |
 |---|---|
-| Names | Transliteration by the chosen rules. The spelling in the passport may differ, so the field is always shown |
-| A name in a Slavic translation | Nominative case, then the form matching the mock's case in that place |
-| Dates, amounts | The real value in the format chosen by the translator |
-| In words | Code turns the number into words, the person confirms |
-| Cities | Dictionary of known names, otherwise transliteration |
-| Organisations | Quotation marks and legal form from the translation, the name is transliterated |
-| Job titles | The local model suggests, the person confirms |
-| Numbers, accounts, email | Unchanged |
+| Names | Nominative case and transliteration. The spelling in the passport may differ, so the field is always shown |
+| A name in a Slavic translation | The form matching the mock's case in that place |
+| Dates in digits | The real value in the format chosen by the translator; not in the table |
+| Amounts and numbers in digits | The real value with the separators chosen by the translator; not in the table |
+| Dates and numbers in words, job titles | The local model translates, the person confirms. If the model is not available, the original text is offered |
+| Cities and addresses | Dictionary of known cities, otherwise transliteration |
+| Organisations | The name is transliterated; quotation marks and legal form stay as in the translation |
+| Document numbers, accounts, phones, email | Unchanged; not in the table |
 
 Confirmed spellings are stored only in the case. Shared memory between documents is in the backlog: it would be a separate store of personal data.
 
 ## Assembly
 
-- **The structure matched:** we take the frame of the original and insert the translated text into its paragraphs. Formatting inside a paragraph (a bold word) is carried over by mocks and position; if that fails, the paragraph gets its main formatting.
-- **The structure differs in places:** what was matched goes into the frame, disputed paragraphs are shown.
-- **The structure is entirely different:** we warn the person and restore the data directly in the file we were given, with its own formatting.
+- **Every paragraph has its pair:** we take the original and insert the translated text into its paragraphs. Formatting inside a paragraph (a bold word) is carried over by position. Words of automatic numbering are translated.
+- **Otherwise:** the data is restored directly in the file received, with its own formatting, and the program says so.
 
-Pages will not match one to one, because the translation has a different length. Order, styles, tables, margins and explicit breaks are preserved.
+Pages will not match one to one, because the translation has a different length.

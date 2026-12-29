@@ -1,32 +1,35 @@
 # Roadmap
 
-The order is chosen by risk: first, whatever could break the idea. After M3 the program can already be used for Word from the command line; after M4, through a window.
+The order is chosen by risk: first, whatever could break the idea. The acceptance criteria below are the plan; the table says how far each task is.
 
-## State as of 29.12.2026
+## State of 0.2.0, 29.12.2026
 
 | Task | Status |
 |---|---|
-| M0-T1 | the program and installer build on Linux; not yet run on real Windows |
+| M0-T1 | done: the program and installer build on Linux; the program runs on Linux and on Windows Server 2025 |
 | M0-T2 | started: 10 documents out of 50, no tricky set |
 | M0-T3 | first measurement done, ADR-003 proposed |
 | M1-T1 | done |
-| M1-T2 | replacement works; no separate tests for headers, footers and footnotes |
-| M1-T3 | cleaning and leak check done |
+| M1-T2 | replacement works; every hidden place has a record checked before saving; no separate tests for headers, footers and footnotes |
+| M1-T3 | cleaning and leak check done; the warning shows the exact words left visible |
 | M2-T1 | done on the available sets |
-| M2-T2 | works on Linux and on Windows Server 2025 (on the CPU); graphics card on Windows not checked |
+| M2-T2 | works without time limits, restarts after a crash; on Linux and on Windows Server 2025 (on the CPU); graphics card on Windows not checked |
 | M2-T3 | works; control set 54 of 54, working set 67 of 72: in two cases only "Mr" and "року" are exposed, 3 real misses, all in Italian |
-| M2-T4 | progress and cancellation exist; no resuming after closing |
-| M2-T5 | model downloaded, not connected |
-| M3 | done; checked on Claude translations, not on ChatGPT |
+| M2-T4 | progress with elapsed and expected time, cancellation; no resuming; 300 pages not checked |
+| M2-T5 | not connected; the program uses one language model |
+| M3 | done, except the report on 10 documents (M3-T5); checked on Claude translations, not on ChatGPT |
 | M4-T1 | the mock-up was not shown to the user, the window was built straight away |
-| M4-T2, T3, T4 | work in a browser; not checked on 100 pages |
-| M5-T1 | measured on synthetic scans in five languages: PP-OCR chosen, Tesseract gave nothing on poor scans |
-| M5-T4 | scans are read: 0–0.4% letter errors on clean ones, up to 6% on poor ones; rotated sheets, tables, columns; doubtful words are not shown next to the scan; not checked on real scans |
+| M4-T2, T3, T4 | work, including "Hide all" and "Keep all"; undo lasts until the program is closed; no automatic deletion; not checked on 100 pages |
+| M5-T1 | measured on synthetic scans in five languages: PP-OCR chosen, [ADR-006](adr/README.md) |
+| M5-T4 | scans are read: 0–0.4% letter errors on clean ones, up to 6% on poor ones; rotated sheets, tables, columns; a poorly read page must be confirmed; doubtful words are not shown next to the scan; not checked on real scans |
 | M5-T2 | works on 5 of our own samples, all letters in place; not checked on other people's PDFs |
 | M5-T3 | tables with lines and merged cells work, without lines only simple ones; no separate set of forms |
-| M6-T1 | installs on Windows Server 2025 with a Russian folder name (`.github/workflows/windows-check.yml`); ordinary Windows 11 not checked |
+| M6-T1 | the update installer installs silently on Windows Server 2025 with a Russian folder name, and the program works there with outgoing connections blocked (`.github/workflows/windows-check.yml`); the full installer and ordinary Windows 11 not checked |
 | M6-T2 | "Update" button, signature and checksum verification done; no rollback to the previous version |
 | M6-T3 | a release is made with a command on the owner's machine, not by tag |
+| M7 | not started |
+
+**Next: a queue of files.** Several documents are chosen at once and read one after another. Not in 0.2.0: it processes one document at a time.
 
 ## M0. Foundation
 
@@ -43,7 +46,7 @@ The order is chosen by risk: first, whatever could break the idea. After M3 the 
 ## M2. Search
 
 - **M2-T1.** Rules and the safety net for digits. *AC:* 100% of numbers, accounts, phones and email on the set.
-- **M2-T2.** `shirma-llm`: launch, GPU/CPU selection, schema, restart. *AC:* works on Linux and Windows; no processes remain after the program crashes.
+- **M2-T2.** The module `llm` of `shirma-core`: launch, GPU/CPU selection, schema, restart. *AC:* works on Linux and Windows; no processes remain after the program crashes.
 - **M2-T3.** Consolidation across the document, grammatical cases, initials, doubtful places. *AC:* the Q1 threshold.
 - **M2-T4.** Large documents: progress, cancellation, resuming. *AC:* 300 pages, the process is killed halfway, the work is completed without re-marking what was finished.
 - **M2-T5.** GLiNER2 through ONNX Runtime in Rust. *AC:* the same findings as the original version; seconds per 10 pages.

@@ -1,0 +1,108 @@
+{
+  "note": "Everything the program ships that is not built from this repository. Sizes in bytes. Nothing reads this file automatically yet: compare by hand with sha256sum. Files live in models/ (not in git).",
+  "models": [
+    {
+      "name": "Qwen3.5-4B Q4_K_M",
+      "version": "revision e87f176479d0855a907a41277aca2f8ee7a09523",
+      "source": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+      "licence": "Apache-2.0",
+      "used_as": "models/Qwen3.5-4B-Q4_K_M.gguf",
+      "size": 2740937888,
+      "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+    },
+    {
+      "name": "PP-OCRv6_small_det",
+      "version": "revision 28fe5895c24fd108c19eb3e8479f4ab385fbfc62",
+      "source": "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/28fe5895c24fd108c19eb3e8479f4ab385fbfc62/inference.onnx",
+      "licence": "Apache-2.0",
+      "used_as": "models/ocr/lines.onnx",
+      "size": 9880512,
+      "sha256": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e"
+    },
+    {
+      "name": "cyrillic_PP-OCRv5_mobile_rec",
+      "version": "revision 2cef88145434beb8afa9dd82d77d799eb1ad7b29",
+      "source": "https://huggingface.co/PaddlePaddle/cyrillic_PP-OCRv5_mobile_rec_onnx/resolve/2cef88145434beb8afa9dd82d77d799eb1ad7b29/inference.onnx",
+      "licence": "Apache-2.0",
+      "used_as": "models/ocr/letters.onnx",
+      "size": 8048799,
+      "sha256": "5371ee1ddaa7983cc62d0818d99e982b6804638c85e4f960d59a574094e172e5",
+      "characters": {
+        "used_as": "models/ocr/letters.txt",
+        "made_from": "character_dict in inference.yml of the same repository, one per line",
+        "sha256": "db40aa52ceb112055be80c694afdf655d5d2c4f7873704524cc16a447ca913ba"
+      }
+    },
+    {
+      "name": "latin_PP-OCRv5_mobile_rec",
+      "version": "revision 89d3a50e2c27e2e7cceeab0e944c25c807d5db4f",
+      "source": "https://huggingface.co/PaddlePaddle/latin_PP-OCRv5_mobile_rec_onnx/resolve/89d3a50e2c27e2e7cceeab0e944c25c807d5db4f/inference.onnx",
+      "licence": "Apache-2.0",
+      "used_as": "models/ocr/latin.onnx",
+      "size": 8042023,
+      "sha256": "7888113072263cb471b93f66dd5e2ad70548dc526fa1ace760d0d973dd121498",
+      "characters": {
+        "used_as": "models/ocr/latin.txt",
+        "made_from": "character_dict in inference.yml of the same repository, one per line",
+        "sha256": "ccbcc45730b3fbbd9050c5bc74db6a99067141ef1035e3d14889a84a6b9b1aff"
+      }
+    }
+  ],
+  "binaries": [
+    {
+      "name": "llama.cpp",
+      "version": "b13801",
+      "platform": "windows-x64, Vulkan",
+      "source": "https://github.com/ggml-org/llama.cpp/releases/download/b13801/llama-b13801-bin-win-vulkan-x64.zip",
+      "licence": "MIT; libomp.dll: see LICENSE-LLVM-OpenMP in the archive",
+      "size": 31226274,
+      "sha256": "302b14a070213d5d51ffa39feb1ca55e1036f3a86ca02278d364af42b5b481a1"
+    },
+    {
+      "name": "llama.cpp",
+      "version": "0.6.0-dev, build 11524, commit 86a283532 (as printed by llama-server --version)",
+      "platform": "linux-x64, Vulkan",
+      "source": null,
+      "licence": "MIT",
+      "sha256": null,
+      "llama_server_sha256": "83353d9b25efce8d41fa63b5e97c4a2718e7da97511ce96eb3a53c7d18d3b8cd",
+      "note": "Not pinned: the origin of this build is not recorded and it is not the version used on Windows. See docs/13-open-questions.md."
+    },
+    {
+      "name": "PDFium",
+      "version": "chromium/8244 (162.0.8244.0)",
+      "platform": "windows-x64",
+      "source": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8244/pdfium-win-x64.tgz",
+      "licence": "MIT for the packaging; PDFium and its parts: licenses/ in the archive",
+      "size": 4169121,
+      "sha256": "10b05c6add7e0cdc5d675321b794215356c3ec48bff410c673d62a83538b798b"
+    },
+    {
+      "name": "PDFium",
+      "version": "chromium/8244 (162.0.8244.0)",
+      "platform": "linux-x64",
+      "source": "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8244/pdfium-linux-x64.tgz",
+      "licence": "MIT for the packaging; PDFium and its parts: licenses/ in the archive",
+      "size": 4045199,
+      "sha256": "ad5d71bf468039425f6022ddcb1e4e30059dba4f5b72c65a22cd1f9b4d9aff44"
+    },
+    {
+      "name": "ONNX Runtime",
+      "version": "1.32.0",
+      "platform": "windows-x64",
+      "source": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip",
+      "licence": "MIT; third parties: ThirdPartyNotices.txt in the archive",
+      "size": 96945131,
+      "sha256": "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127"
+    },
+    {
+      "name": "ONNX Runtime",
+      "version": "1.32.0",
+      "platform": "linux-x64",
+      "source": "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-linux-x64-1.32.0.tgz",
+      "licence": "MIT; third parties: ThirdPartyNotices.txt in the archive",
+      "size": 13425244,
+      "sha256": "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
+    }
+  ]
+}

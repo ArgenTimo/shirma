@@ -4,15 +4,16 @@
 |---|---|---|
 | 001 | Rust + Tauri 2 | Accepted (Rust is the owner's wish) |
 | 002 | One file with mocks instead of two | Accepted by the owner |
-| 003 | Two models: the fast GLiNER2 and the thorough Qwen3.5-4B | Proposed based on the [measurement](../12-models.md); waiting for GLiNER2 in Rust (M2-T5) |
-| 004 | Two installers, the model separate from updates | Proposed, waiting for a check on Windows |
-| 005 | The original as the assembly frame | Proposed, waiting for M3-T5 |
+| 003 | Two search models: the fast GLiNER2 and the thorough Qwen3.5-4B | Proposed based on the [measurement](../12-models.md); waiting for GLiNER2 in Rust (M2-T5). 0.2.0 uses only Qwen3.5-4B |
+| 004 | Two installers, the model separate from updates | Proposed; in use. Checked on Windows Server 2025, waiting for Windows 11 |
+| 005 | The original as the assembly frame | Proposed; in use, waiting for M3-T5 |
+| 006 | Scans are read by PP-OCRv6 small (lines) and PP-OCRv5 mobile Cyrillic and Latin (letters) through ONNX Runtime | Proposed; in use since 0.2.0, waiting for the owner |
 
-**001.** The core is in Rust: one executable file, fast work with large documents, shared code for Windows and Linux. The interface is through Tauri: the system WebView2, good accessibility, a ready-made updater with signatures. Rejected: Electron (larger, a second language in the core), egui (weaker text handling and screen reader support).
+**001.** The core is in Rust: one executable file, fast work with large documents, shared code for Windows and Linux. The interface is through Tauri: the system WebView2, good accessibility, updating with our own small module (`shirma-update`) instead of the built-in one. Rejected: Electron (larger, a second language in the core), egui (weaker text handling and screen reader support).
 
 **002.** The protection is the same, the context for translation is better, there is nothing to stitch together. The price: the whole document goes for translation, not a part of it.
 
-**003.** The rules and GLiNER2 mark the document immediately, then Qwen3.5-4B rereads the pages and adds what was missed. The findings add up. A short document is checked by both; on hundreds of pages the person sees the marking immediately, while the thorough check follows, and saving waits for it to finish. If GLiNER2 with the rules matches Qwen on a large set, the large model will remain only for the spelling of job titles or go away entirely, and the installer will become half the size.
+**003.** Not built yet; this is the proposal. The rules and GLiNER2 mark the document immediately, then Qwen3.5-4B rereads the pages and adds what was missed. The findings add up. A short document is checked by both; on hundreds of pages the person sees the marking immediately, while the thorough check follows, and saving waits for it to finish. If GLiNER2 with the rules matches Qwen on a large set, the large model will remain only for the spelling of job titles or go away entirely, and the installer will become half the size.
 
 **004.** The reason: the 2 GiB per file limit in GitHub Releases, and the fact that the model changes much less often than the program.
 

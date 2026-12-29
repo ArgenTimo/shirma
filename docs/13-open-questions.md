@@ -3,7 +3,13 @@
 | Question | Who decides | By |
 |---|---|---|
 | Default transliteration rules: each country's passport rules? | the user | M3-T3 |
-| Repository licence | owner | publication |
+| Repository licence | owner | overdue: the repository is public |
+| Old `.doc` files: convert them with an installed Word or LibreOffice, as first planned, or keep asking to save as `.docx`? Today the program asks | owner | 1.0 |
+| Finished cases: delete them automatically after 30 days, as first planned, or only with the "Delete" button? Today only with the button | owner | 1.0 |
+| Accept [ADR-006](adr/README.md), the recognition models already in use? | owner | 1.0 |
+| Should the program check the sha256 of the language model at the first start? Today it only checks that the file exists | owner | 1.0 |
+| Which llama.cpp build goes into the Linux program? The present one is not pinned and differs from Windows, see `models.lock.json` | owner | next Linux build |
+| Warn that a person can be recognised from the meaning of the text, and that the finished translation holds real data? First planned, not in the program | owner | 1.0 |
 
 ## Resolved
 

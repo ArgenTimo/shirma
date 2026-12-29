@@ -1,6 +1,6 @@
 # Backlog after 1.0
 
-1. **Photos of documents.** Finding the sheet in the picture, correcting perspective, shadows and curvature, stitching several pictures together, then the scan path from M5. Candidates: PP-OCRv6, the sheet-straightening model from PaddleOCR.
+1. **Photos of documents.** Finding the sheet in the picture, correcting perspective, shadows and curvature, stitching several pictures together, then the scan path from M5. Candidate: the sheet-straightening model from PaddleOCR.
 2. **Handwriting recognition** (owner's request): forms filled in by hand, notes, signatures with the name written out. The same five languages. Start with a measurement: the model card of `PP-OCRv6_medium_rec_cyrillic` claims handwritten Cyrillic; for Latin script a model has to be found. Text recognised from handwriting is always treated as a doubtful place: we show it next to the scan fragment, the person confirms. Handwritten digits are verified by checksum where there is one.
 3. Seals and stamps.
 4. Spelling memory: "this client is always written this way". Encrypted, optional.

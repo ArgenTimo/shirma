@@ -16,7 +16,7 @@
 
 ## Conventions
 
-- Everything in the repository is in English: code, comments, docs, commit messages, release titles. Other languages appear only in localisation files, language data (name lists, word patterns, model prompts and examples) and test documents. User-facing text lives in localisation files.
+- Everything in the repository is in English: code, comments, docs, commit messages, release titles. Other languages appear only in localisation files (the user guide `docs/guide.ru.md` is one of them), language data (name lists, word patterns, model prompts and examples) and test documents. User-facing text lives in localisation files.
 - Rust stable, version pinned in `rust-toolchain.toml`; `clippy -D warnings`, `rustfmt`; `unsafe` only in wrappers around external libraries.
 - The core does not depend on the interface and can be checked from the command line.
 - Models and external binaries are pinned by version and sha256 in `models.lock.json`.
