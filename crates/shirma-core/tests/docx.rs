@@ -1,4 +1,8 @@
 use shirma_core::docx::{DocxError, Entry, Package, ParagraphEdit};
+use shirma_core::hide;
+use shirma_core::lang::Lang;
+use shirma_core::restore::{self, Source};
+use shirma_core::rules::{Finding, Kind};
 
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
@@ -109,4 +113,123 @@ fn unknown_markup_is_an_error_not_an_empty_document() {
     let mut p = package("");
     p.set("word/document.xml", b"<w:document xmlns:w=\"urn:other\"/>".to_vec());
     assert!(p.paragraphs().is_err());
+}
+
+const PAGE_OF: &str = "<w:p><w:r><w:t xml:space=\"preserve\">Страница </w:t></w:r><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r><w:r><w:t xml:space=\"preserve\"> договора</w:t></w:r></w:p>";
+
+/// The way back with a translation made by changing the text of the runs of the original.
+fn back(body: &str, translate: impl Fn(String) -> String) -> Package {
+    let p = package(body);
+    let ps = p.paragraphs().unwrap();
+    let mut sent = p.clone();
+    let text = translate(doc(&p).to_string());
+    sent.set("word/document.xml", text.into_bytes());
+    let source = Source { package: &p, paragraphs: &ps, replacements: &[], lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::En, &[]).unwrap();
+    assert_eq!(r.mode, restore::Mode::Frame);
+    Package::read(&r.file).unwrap()
+}
+
+#[test]
+fn a_page_number_stays_a_field_in_the_translation() {
+    let p = back(PAGE_OF, |t| t.replace("Страница", "Page").replace("договора", "of the agreement"));
+    let expected = PAGE_OF.replace("Страница", "Page").replace("договора", "of the agreement");
+    assert!(doc(&p).contains(&expected), "{}", doc(&p));
+}
+
+#[test]
+fn a_field_lost_by_the_translator_is_still_there_and_its_code_is_not_visible() {
+    let plain = "<w:p><w:r><w:t>Page 1 of the agreement</w:t></w:r></w:p>";
+    let p = back(PAGE_OF, |t| t.replace(PAGE_OF, plain));
+    let expected = PAGE_OF.replace("Страница", "Page").replace("договора", "of the agreement");
+    assert!(doc(&p).contains(&expected), "{}", doc(&p));
+}
+
+#[test]
+fn inserted_text_does_not_get_into_deleted_text() {
+    let body = "<w:p><w:del w:id=\"1\"><w:r><w:delText>год</w:delText></w:r></w:del><w:ins w:id=\"2\"><w:r><w:t>месяц</w:t></w:r></w:ins></w:p>";
+    let p = back(body, |t| t.replace("год", "year ").replace("месяц", "month"));
+    let (deleted, inserted) = doc(&p).split_once("</w:del>").unwrap();
+    assert!(deleted.contains("year") && !deleted.contains("month"), "{deleted}");
+    assert!(inserted.contains("month") && !inserted.contains("year"), "{inserted}");
+}
+
+#[test]
+fn a_number_with_non_breaking_hyphens_is_hidden_and_comes_back() {
+    let body =
+        "<w:p><w:r><w:t>тел. 700</w:t><w:noBreakHyphen/><w:t>11</w:t><w:noBreakHyphen/><w:t>22 днём</w:t></w:r></w:p>";
+    let p = package(body);
+    let ps = p.paragraphs().unwrap();
+    let at = ps[0].text.find("700-11-22").unwrap();
+    let findings = vec![vec![Finding { range: at..at + 9, kind: Kind::Phone }]];
+    let h = hide::hide(&p, &ps, &findings, 1).unwrap();
+    assert!(h.leaks.is_empty());
+    let out = Package::read(&h.file).unwrap();
+    assert_eq!(out.paragraphs().unwrap()[0].text, format!("тел. {} днём", h.replacements[0].mock));
+    // A hyphen that is not replaced stays as it was.
+    let mut p = package(body);
+    edit(&mut p, 0, "днём", "утром");
+    assert_eq!(doc(&p).matches("<w:noBreakHyphen/>").count(), 2);
+}
+
+#[test]
+fn a_formula_between_paragraphs_and_text_cut_by_a_comment_are_seen() {
+    let mut p = package("");
+    let xml = format!(
+        "<w:document xmlns:w='{W}' xmlns:m='http://schemas.openxmlformats.org/officeDocument/2006/math'><w:body><m:oMathPara><m:oMath><m:r><m:t>Зуев</m:t></m:r></m:oMath></m:oMathPara><w:p><w:r><w:t>Зу<!-- x -->ев <![CDATA[А&Б]]></w:t></w:r></w:p></w:body></w:document>"
+    );
+    p.set("word/document.xml", xml.into_bytes());
+    let texts: Vec<String> = p.paragraphs().unwrap().into_iter().map(|p| p.text).collect();
+    assert_eq!(texts, ["Зуев", "Зуев А&Б"]);
+}
+
+#[test]
+fn a_main_part_with_a_number_and_a_byte_order_mark_are_read() {
+    let mut p = package("<w:p><w:r><w:t>да</w:t></w:r></w:p>");
+    p.entries[1].name = "word/document2.xml".into();
+    p.entries[1].data.splice(0..0, "\u{feff}".bytes());
+    let back = Package::read(&p.write().unwrap()).unwrap();
+    let texts: Vec<String> = back.paragraphs().unwrap().into_iter().map(|p| p.text).collect();
+    assert_eq!(texts, ["да"]);
+}
+
+#[test]
+fn macros_and_templates_become_an_ordinary_document() {
+    let mut p = package("<w:p/>");
+    let main = "application/vnd.ms-word.document.macroEnabled.main+xml";
+    p.set("[Content_Types].xml", format!("<Types><Override PartName=\"/word/document.xml\" ContentType=\"{main}\"/><Default Extension=\"bin\" ContentType=\"x\"/></Types>").into_bytes());
+    p.add("word/vbaProject.bin", b"x".to_vec());
+    p.add(
+        "word/_rels/document.xml.rels",
+        b"<Relationships><Relationship Id=\"r1\" Target=\"vbaProject.bin\"/></Relationships>".to_vec(),
+    );
+    let p = Package::read(&p.write().unwrap()).unwrap();
+    assert!(p.part_str("[Content_Types].xml").unwrap().contains("wordprocessingml.document.main+xml"));
+    assert!(p.get("word/vbaProject.bin").is_none());
+    assert!(!p.part_str("word/_rels/document.xml.rels").unwrap().contains("vba"));
+}
+
+#[test]
+fn an_old_doc_is_not_called_password_protected() {
+    let mut file = vec![0xD0, 0xCF, 0x11, 0xE0];
+    file.extend("WordDocument".encode_utf16().flat_map(u16::to_le_bytes));
+    assert!(matches!(Package::read(&file), Err(DocxError::NotDocx)));
+}
+
+#[test]
+fn a_reference_cleaned_for_the_translator_comes_back_as_it_was() {
+    let code = " REF Ivanov_place \\h ";
+    let body = PAGE_OF.replace(" PAGE ", code);
+    let p = package(&format!("<w:p><w:bookmarkStart w:id=\"1\" w:name=\"Ivanov_place\"/></w:p>{body}"));
+    let ps = p.paragraphs().unwrap();
+    let h = hide::hide(&p, &ps, &vec![vec![]; ps.len()], 1).unwrap();
+    let mut sent = Package::read(&h.file).unwrap();
+    assert!(!doc(&sent).contains("Ivanov"));
+    let text = doc(&sent).replace("Страница", "Page").replace("договора", "of the agreement");
+    sent.set("word/document.xml", text.into_bytes());
+    let source = Source { package: &p, paragraphs: &ps, replacements: &[], lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::En, &[]).unwrap();
+    let back = Package::read(&r.file).unwrap();
+    let expected = body.replace("Страница", "Page").replace("договора", "of the agreement");
+    assert!(doc(&back).contains(&expected), "{}", doc(&back));
 }

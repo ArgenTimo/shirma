@@ -2,9 +2,11 @@
 //!
 //! Nothing needs to be put back: the finished translation is built on the original's frame.
 
-use crate::docx::{DocxError, Package};
+use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, prefixes};
 use crate::numbering;
 use crate::xml::{self, Scanner, TokenKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 const GRAY_PNG: &[u8] = include_bytes!("../assets/gray.png");
 
@@ -17,26 +19,350 @@ pub struct Report {
 
 pub fn sanitize(pkg: &mut Package) -> Result<Report, DocxError> {
     let mut report = Report::default();
-    drop_parts(pkg)?;
+    drop_parts(pkg, |n| !allowed(n))?;
     replace_media(pkg, &mut report)?;
+    let mut names_given = Names::collect(pkg)?;
+    clean_codes(pkg, &names_given)?;
     let names: Vec<String> = pkg.entries.iter().map(|e| e.name.clone()).collect();
     for name in names {
         if name.ends_with(".rels") {
             clean_links(pkg, &name, &mut report)?;
         } else if name.starts_with("word/embeddings/") || name.starts_with("word/activeX/") {
-            pkg.set(&name, Vec::new());
+            // An empty file is not XML, and Word would call the whole document damaged.
+            let xml = name.starts_with("word/activeX/") && name.ends_with(".xml");
+            pkg.set(&name, if xml { EMPTY_CONTROL.into() } else { Vec::new() });
             report.embedded += 1;
         } else if name.starts_with("word/ink/") && name.ends_with(".xml") {
             // A handwritten ink signature.
             pkg.set(&name, b"<inkml:ink xmlns:inkml=\"http://www.w3.org/2003/InkML\"/>".to_vec());
             report.embedded += 1;
         } else if name.starts_with("word/") && name.ends_with(".xml") {
-            clean_attributes(pkg, &name)?;
+            clean_attributes(pkg, &name, &mut names_given)?;
         }
     }
     properties(pkg);
     strip_comments(pkg)?;
     Ok(report)
+}
+
+const EMPTY_CONTROL: &str = "<ax:ocx xmlns:ax=\"http://schemas.microsoft.com/office/2006/activeX\" ax:classid=\"{8BD21D10-EC42-11CE-9E0D-00AA006002F3}\" ax:persistence=\"persistPropertyBag\"/>";
+
+/// A document with macros or a template becomes an ordinary document: the result is always saved as .docx, and Word
+/// does not open a .docx with another type inside.
+pub(crate) fn ordinary_document(pkg: &mut Package) -> Result<(), DocxError> {
+    const OTHER: [&str; 3] = [
+        "application/vnd.ms-word.document.macroEnabled.main+xml",
+        "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    ];
+    let types = "[Content_Types].xml";
+    let src = pkg.part_str(types)?;
+    let Some(other) = OTHER.iter().find(|t| src.contains(**t)) else { return Ok(()) };
+    let new = src.replace(other, "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+    pkg.set(types, new.into_bytes());
+    drop_parts(pkg, |n| n.starts_with("word/vba") || n.starts_with("word/_rels/vba"))
+}
+
+/// New names for bookmarks, styles, lists and shapes: a number says nothing about the old name, and one name always
+/// gets the same number, so references stay valid.
+#[derive(Default)]
+pub(crate) struct Names {
+    given: BTreeMap<(Named, String), String>,
+    /// Identifiers of the styles made by a person: their names can hold anything.
+    custom: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Named {
+    /// Word does not tell upper and lower case apart in bookmarks and style names.
+    Bookmark,
+    Sequence,
+    StyleName,
+    StyleId,
+    Other,
+}
+
+impl Names {
+    /// Uses only the markup and the field codes, so the original gives the same numbers as the file with mocks.
+    pub(crate) fn collect(pkg: &Package) -> Result<Self, DocxError> {
+        let mut out = Self::default();
+        let parts: Vec<&str> =
+            pkg.entries.iter().map(|e| e.name.as_str()).filter(|n| allowed(n) && n.ends_with(".xml")).collect();
+        let mut codes = Vec::new();
+        for part in parts.into_iter().filter(|p| p.starts_with("word/") && !pkg.get(p).is_some_and(<[u8]>::is_empty)) {
+            let src = pkg.part_str(part)?;
+            let styles = is_kind(part, &["styles", "stylesWithEffects"]);
+            let mut custom = false;
+            for t in tokens(src, part)?.into_iter().filter(|t| matches!(t.kind, TokenKind::Open | TokenKind::Empty)) {
+                let tag = local(t.name);
+                if !matches!(tag, "bookmarkStart" | "fldSimple") && !(styles && matches!(tag, "style" | "name")) {
+                    continue;
+                }
+                let attrs = xml::attributes(src, t.range);
+                let value = |key: &str| {
+                    attrs.iter().find(|(k, _)| local(k) == key).map(|(_, r)| xml::unescape(&src[r.clone()]))
+                };
+                match tag {
+                    "bookmarkStart" => {
+                        out.bookmark(&value("name").unwrap_or_default());
+                    }
+                    "fldSimple" => codes.extend(value("instr")),
+                    "style" => {
+                        custom = matches!(value("customStyle").as_deref(), Some("1" | "true" | "on"));
+                        let id = value("styleId").unwrap_or_default();
+                        if custom || !id.is_ascii() {
+                            out.give(Named::StyleId, &id);
+                            out.custom.insert(id);
+                        }
+                    }
+                    _ => {
+                        let name = value("val").unwrap_or_default();
+                        if custom || !name.is_ascii() {
+                            out.give(Named::StyleName, &name);
+                        }
+                    }
+                }
+            }
+        }
+        for p in pkg.paragraphs()? {
+            codes.extend(p.codes().into_iter().filter(|(_, first)| *first).map(|(r, _)| p.text[r].to_string()));
+        }
+        // A reference can point to a bookmark that is no longer there.
+        for code in codes {
+            let words = words(&code);
+            let word = |i: usize| words.get(i).map(|r| bare(&code[r.clone()]));
+            match word(0).unwrap_or_default().to_uppercase().as_str() {
+                "REF" | "PAGEREF" | "NOTEREF" => {
+                    word(1).filter(|w| !w.starts_with('\\')).map(|w| out.bookmark(w));
+                }
+                "SEQ" => {
+                    word(1).filter(|w| !w.starts_with('\\')).map(|w| out.give(Named::Sequence, w));
+                }
+                "HYPERLINK" => {
+                    let at = (0..words.len()).find(|i| code[words[*i].clone()].eq_ignore_ascii_case("\\l"));
+                    at.and_then(|i| word(i + 1)).map(|w| out.bookmark(w));
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    fn key(named: Named, name: &str) -> (Named, String) {
+        let exact = matches!(named, Named::StyleId | Named::Other);
+        (named, if exact { name.to_string() } else { name.to_lowercase() })
+    }
+
+    fn give(&mut self, named: Named, name: &str) -> String {
+        let next = format!("n{}", self.given.len() + 1);
+        self.given.entry(Self::key(named, name)).or_insert(next).clone()
+    }
+
+    fn bookmark(&mut self, name: &str) -> String {
+        // Word's own names: `_Toc123`, `_Ref123`, `_GoBack`.
+        let own = ["_Toc", "_Ref", "_Hlk", "_Hlt", "_GoBack"].iter().filter_map(|p| name.strip_prefix(p));
+        if name.is_empty() || own.into_iter().any(|n| n.chars().all(|c| c.is_ascii_digit())) {
+            return name.to_string();
+        }
+        self.give(Named::Bookmark, name)
+    }
+
+    fn known(&self, named: &[Named], name: &str) -> Option<&String> {
+        named.iter().find_map(|n| self.given.get(&Self::key(*n, name)))
+    }
+
+    /// A field code for outside eyes. `first` is false for the rest of a code after a field inside it.
+    pub(crate) fn clean_code(&self, code: &str, first: bool) -> String {
+        const ANY: [Named; 3] = [Named::Bookmark, Named::Sequence, Named::StyleName];
+        let words = words(code);
+        let Some(head) = words.first() else { return code.to_string() };
+        let command = code[head.clone()].to_uppercase();
+        let formula = command.starts_with('=');
+        let mut edits = Vec::new();
+        if first && !formula && !KEPT_FIELDS.contains(&command.as_str()) {
+            let whole = head.start..words[words.len() - 1].end;
+            let new = match self.known(&[Named::Bookmark], bare(&code[head.clone()])) {
+                // The name of a bookmark alone is a reference to it.
+                Some(new) => new.clone(),
+                None if CUT_FIELDS.contains(&command.as_str()) => command,
+                None => "PAGE".to_string(),
+            };
+            return xml::splice(code, vec![(whole, new)]);
+        }
+        for r in words.iter().skip(usize::from(first && !formula)) {
+            let word = &code[r.clone()];
+            let text = bare(word);
+            let start = r.start + usize::from(word.starts_with('"'));
+            let inner = start..start + text.len();
+            if word.starts_with('\\') {
+                continue;
+            }
+            if let Some(new) = self.known(&ANY, text) {
+                edits.push((inner, new.clone()));
+            } else if word.starts_with('"') {
+                // The list of styles for a table of contents: "Name,1,Other name,2".
+                let mut at = inner.start;
+                let mut list = Vec::new();
+                for item in text.split([',', ';']) {
+                    let name = item.trim();
+                    let from = at + (item.len() - item.trim_start().len());
+                    list.extend(self.known(&ANY, name).map(|new| (from..from + name.len(), new.clone())));
+                    at += item.len() + 1;
+                }
+                if list.is_empty() && !first && !text.is_empty() {
+                    list.push((inner, String::new()));
+                }
+                edits.extend(list);
+            } else if formula || !first {
+                // A formula: names stand between signs.
+                let name = |c: char| c.is_alphanumeric() || c == '_';
+                let mut at = r.start;
+                for piece in word.split_inclusive(|c| !name(c)) {
+                    let token = piece.trim_end_matches(|c| !name(c));
+                    let new = self.known(&[Named::Bookmark], token);
+                    edits.extend(new.map(|new| (at..at + token.len(), new.clone())));
+                    at += piece.len();
+                }
+            }
+        }
+        xml::splice(code, edits)
+    }
+
+    /// A field inside a single tag is not shown to the person, so only what cannot hold a text stays.
+    fn clean_simple(&self, code: &str) -> String {
+        let new = self.clean_code(code, true);
+        let words = words(&new);
+        let command = words.first().map(|r| new[r.clone()].to_uppercase()).unwrap_or_default();
+        let number = ["PAGE", "NUMPAGES", "SECTIONPAGES"].contains(&command.as_str());
+        let reference = ["REF", "PAGEREF", "NOTEREF", "SEQ"].contains(&command.as_str());
+        match words.get(1).filter(|_| reference) {
+            Some(r) => {
+                let switches = words.iter().skip(2).map(|r| &new[r.clone()]);
+                let safe =
+                    |w: &&str| ["\\h", "\\p", "\\n", "\\r", "\\w", "\\f", "\\*", "ARABIC", "MERGEFORMAT"].contains(w);
+                let rest: String = switches.filter(safe).map(|w| format!("{w} ")).collect();
+                format!(" {command} {} {rest}", &new[r.clone()])
+            }
+            None if number => format!(" {command} "),
+            None => " PAGE ".to_string(),
+        }
+    }
+}
+
+/// Codes that stay: they hold no text, or the person sees their text and can hide it.
+const KEPT_FIELDS: [&str; 27] = [
+    "PAGE",
+    "NUMPAGES",
+    "SECTIONPAGES",
+    "SECTION",
+    "DATE",
+    "TIME",
+    "CREATEDATE",
+    "SAVEDATE",
+    "PRINTDATE",
+    "EDITTIME",
+    "NUMWORDS",
+    "NUMCHARS",
+    "REF",
+    "PAGEREF",
+    "NOTEREF",
+    "TOC",
+    "SEQ",
+    "HYPERLINK",
+    "STYLEREF",
+    "INDEX",
+    "FORMTEXT",
+    "FORMCHECKBOX",
+    "FORMDROPDOWN",
+    "SYMBOL",
+    "LISTNUM",
+    "AUTONUM",
+    "EQ",
+];
+
+/// Codes that name people, files and form data: only the command stays.
+const CUT_FIELDS: [&str; 31] = [
+    "AUTHOR",
+    "LASTSAVEDBY",
+    "USERNAME",
+    "USERINITIALS",
+    "USERADDRESS",
+    "TITLE",
+    "SUBJECT",
+    "KEYWORDS",
+    "COMMENTS",
+    "TEMPLATE",
+    "FILENAME",
+    "INFO",
+    "DOCPROPERTY",
+    "DOCVARIABLE",
+    "INCLUDEPICTURE",
+    "INCLUDETEXT",
+    "LINK",
+    "EMBED",
+    "MERGEFIELD",
+    "ADDRESSBLOCK",
+    "GREETINGLINE",
+    "ASK",
+    "FILLIN",
+    "SET",
+    "IF",
+    "QUOTE",
+    "ADDIN",
+    "MACROBUTTON",
+    "TC",
+    "XE",
+    "TA",
+];
+
+/// Words of a field code as Word reads them: a quote starts a new word even without a space before it.
+fn words(code: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quoted = false;
+    for (i, c) in code.char_indices() {
+        if quoted {
+            if c == '"' {
+                out.extend(start.take().map(|s| s..i + 1));
+                quoted = false;
+            }
+        } else if c == '"' || c.is_whitespace() || c == '\\' {
+            out.extend(start.take().map(|s| s..i));
+            if !c.is_whitespace() {
+                start = Some(i);
+                quoted = c == '"';
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    out.extend(start.map(|s| s..code.len()));
+    out
+}
+
+fn bare(word: &str) -> &str {
+    let word = word.strip_prefix('"').unwrap_or(word);
+    word.strip_suffix('"').unwrap_or(word)
+}
+
+fn clean_codes(pkg: &mut Package, names: &Names) -> Result<(), DocxError> {
+    let ps = pkg.paragraphs()?;
+    let edit = |(paragraph, p): (usize, &Paragraph)| {
+        let new = |(r, first): (Range<usize>, bool)| {
+            let code = &p.text[r.clone()];
+            let clean = names.clean_code(code, first);
+            (clean != code).then_some((r, clean))
+        };
+        ParagraphEdit { paragraph, replacements: p.codes().into_iter().filter_map(new).collect() }
+    };
+    let edits: Vec<_> = ps.iter().enumerate().map(edit).filter(|e| !e.replacements.is_empty()).collect();
+    pkg.replace_exactly(&ps, &edits)
+}
+
+/// `word/styles.xml` and also `word/styles2.xml`.
+pub(crate) fn is_kind(part: &str, kinds: &[&str]) -> bool {
+    let name = part.strip_prefix("word/").and_then(|n| n.strip_suffix(".xml"));
+    name.is_some_and(|n| kinds.contains(&n.trim_end_matches(|c: char| c.is_ascii_digit())))
 }
 
 /// What may stay in the file. An unknown part is removed: we cannot check it.
@@ -61,6 +387,10 @@ fn allowed(name: &str) -> bool {
     if EXACT.contains(&name) {
         return true;
     }
+    // Some programs keep pictures outside the `word` folder.
+    if name.strip_prefix("media/").is_some_and(|f| !f.contains('/')) {
+        return true;
+    }
     let Some(rest) = name.strip_prefix("word/") else { return false };
     match rest.split_once('/') {
         Some((folder, file)) => {
@@ -75,15 +405,12 @@ fn allowed(name: &str) -> bool {
                     _ => false,
                 }
         }
-        None => {
-            rest.strip_suffix(".xml").is_some_and(|f| FILES.contains(&f.trim_end_matches(|c: char| c.is_ascii_digit())))
-        }
+        None => is_kind(name, &FILES),
     }
 }
 
 /// Macros, form data, the list of people, the thumbnail, embedded documents.
-fn drop_parts(pkg: &mut Package) -> Result<(), DocxError> {
-    let dropped = |n: &str| !allowed(n);
+fn drop_parts(pkg: &mut Package, dropped: impl Fn(&str) -> bool) -> Result<(), DocxError> {
     let gone: Vec<String> = pkg.entries.iter().map(|e| e.name.clone()).filter(|n| dropped(n)).collect();
     if gone.is_empty() {
         return Ok(());
@@ -132,11 +459,18 @@ fn remove_tags(
 ) -> Result<(), DocxError> {
     let src = pkg.part_str(part)?;
     let mut edits = Vec::new();
+    let mut open = None;
     for t in tokens(src, part)? {
-        if t.kind == TokenKind::Empty && local(t.name) == tag {
+        if t.kind == TokenKind::Close
+            && let Some(start) = open.take()
+        {
+            edits.push((start..t.range.end, String::new()));
+        } else if matches!(t.kind, TokenKind::Empty | TokenKind::Open) && local(t.name) == tag {
             let attrs: Vec<_> =
                 xml::attributes(src, t.range.clone()).into_iter().map(|(k, r)| (k, xml::unescape(&src[r]))).collect();
-            if when(&attrs) {
+            if when(&attrs) && t.kind == TokenKind::Open {
+                open = Some(t.range.start);
+            } else if when(&attrs) {
                 edits.push((t.range, String::new()));
             }
         }
@@ -156,10 +490,14 @@ fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+fn is_media(name: &str) -> bool {
+    name.starts_with("word/media/") || name.starts_with("media/")
+}
+
 /// Any picture → a grey dot. Its size on the page is set in the document and does not change.
 fn replace_media(pkg: &mut Package, report: &mut Report) -> Result<(), DocxError> {
     let mut renamed = Vec::new();
-    for e in pkg.entries.iter_mut().filter(|e| e.name.starts_with("word/media/")) {
+    for e in pkg.entries.iter_mut().filter(|e| is_media(&e.name)) {
         report.images += 1;
         e.data = GRAY_PNG.to_vec();
         // A number instead of the name: file names can contain surnames too.
@@ -188,7 +526,9 @@ fn replace_media(pkg: &mut Package, report: &mut Report) -> Result<(), DocxError
         pkg.set(&rel, new.into_bytes());
     }
     let part = "[Content_Types].xml";
-    remove_tags(pkg, part, "Override", |a| a.iter().any(|(k, v)| *k == "PartName" && v.starts_with("/word/media/")))?;
+    remove_tags(pkg, part, "Override", |a| {
+        a.iter().any(|(k, v)| *k == "PartName" && is_media(v.trim_start_matches('/')))
+    })?;
     let src = pkg.part_str(part)?;
     if !src.to_lowercase().contains("extension=\"png\"") {
         let toks = tokens(src, part)?;
@@ -220,15 +560,67 @@ fn clean_links(pkg: &mut Package, rel: &str, report: &mut Report) -> Result<(), 
     Ok(())
 }
 
-/// Blocks removed completely: form data bindings, mail merge, variables, embedded document, template.
-const BLOCKS: [&str; 6] = ["dataBinding", "mailMerge", "docVars", "altChunk", "printerSettings", "attachedTemplate"];
+/// Blocks removed completely: form data bindings, mail merge, variables, embedded document, template, drawings over
+/// a chart (their part is removed too).
+const BLOCKS: [&str; 13] = [
+    "dataBinding",
+    "mailMerge",
+    "docVars",
+    "altChunk",
+    "printerSettings",
+    "attachedTemplate",
+    "attachedSchema",
+    "schemaLibrary",
+    "captions",
+    "userShapes",
+    // Marks by which two files of one person can be matched.
+    "rsids",
+    "rsid",
+    "docId",
+];
 
-fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
+const R_NS: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+];
+
+const SHAPES: [&str; 12] = [
+    "shape",
+    "shapetype",
+    "rect",
+    "roundrect",
+    "oval",
+    "line",
+    "polyline",
+    "group",
+    "arc",
+    "curve",
+    "image",
+    "diagram",
+];
+
+/// Tags that refer to a style by its identifier.
+const STYLE_LINKS: [&str; 10] = [
+    "pStyle",
+    "rStyle",
+    "tblStyle",
+    "basedOn",
+    "next",
+    "link",
+    "styleLink",
+    "numStyleLink",
+    "defaultTableStyle",
+    "clickAndTypeStyle",
+];
+
+fn clean_attributes(pkg: &mut Package, part: &str, names: &mut Names) -> Result<(), DocxError> {
     let is_text = pkg.text_parts().iter().any(|p| p == part);
     let src = pkg.part_str(part)?;
     let mut edits = Vec::new();
     let mut block: Option<(usize, String)> = None;
+    let relations = prefixes(src, &R_NS).map_err(|e| DocxError::BadXml { part: part.to_string(), offset: e.offset })?;
     let mut items = 0;
+    let mut custom_style = false;
     let mut chart_text: Option<&str> = None;
     for t in tokens(src, part)? {
         let name = local(t.name);
@@ -252,7 +644,9 @@ fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
                 _ if src[t.range.clone()].trim().is_empty() => {}
                 Some("f") => edits.push((t.range, "Sheet1!$A$1".to_string())),
                 Some("formatCode") => edits.push((t.range, "General".to_string())),
-                _ => {}
+                // Citations and form data in base64: a search for names would not see them.
+                Some(_) => edits.push((t.range, "AAAA".to_string())),
+                None => {}
             }
             continue;
         }
@@ -261,42 +655,100 @@ fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
             (TokenKind::Other, _) => chart_text,
             (TokenKind::Open, "f") => Some("f"),
             (TokenKind::Open, "formatCode") => Some("formatCode"),
+            (TokenKind::Open, "fldData" | "binData") => Some("data"),
             _ => None,
         };
         if !matches!(t.kind, TokenKind::Open | TokenKind::Empty) {
             continue;
         }
-        for (key, r) in xml::attributes(src, t.range.clone()) {
+        let attributes = xml::attributes(src, t.range.clone());
+        if name == "style" {
+            let id = attributes.iter().find(|(k, _)| local(k) == "styleId");
+            custom_style = id.is_some_and(|(_, r)| names.custom.contains(&xml::unescape(&src[r.clone()])));
+        }
+        for (key, r) in attributes {
             let new = match (name, local(key)) {
+                (_, "href" | "src" | "althref") => {
+                    let reference =
+                        key.split_once(':').is_some_and(|(p, _)| p == "r" || relations.iter().any(|r| r == p));
+                    if reference {
+                        continue;
+                    }
+                    // Word goes to the address of a linked picture by itself.
+                    let picture = local(key) != "href" || matches!(name, "imagedata" | "image" | "fill" | "stroke");
+                    if picture { String::new() } else { "https://example.org/".to_string() }
+                }
+                ("style", "styleId") => match names.custom.contains(&xml::unescape(&src[r.clone()])) {
+                    true => names.give(Named::StyleId, &xml::unescape(&src[r.clone()])),
+                    false => continue,
+                },
+                (tag, "val") if STYLE_LINKS.contains(&tag) => {
+                    let id = xml::unescape(&src[r.clone()]);
+                    if !names.custom.contains(&id) && id.is_ascii() {
+                        continue;
+                    }
+                    names.give(Named::StyleId, &id)
+                }
+                // The identifier of a shape, and references to it.
+                (tag, "id" | "ID")
+                    if matches!(key, "id" | "ID")
+                        && SHAPES.contains(&tag)
+                        && !src[r.clone()].starts_with("_x0000_") =>
+                {
+                    names.give(Named::Other, &src[r.clone()])
+                }
+                ("OLEObject" | "control", "ShapeID" | "shapeid") if !src[r.clone()].starts_with("_x0000_") => {
+                    names.give(Named::Other, &src[r.clone()])
+                }
+                (tag, "type") if SHAPES.contains(&tag) && src[r.clone()].starts_with('#') => {
+                    match src[r.clone()].trim_start_matches('#') {
+                        id if id.starts_with("_x0000_") => continue,
+                        id => format!("#{}", names.give(Named::Other, id)),
+                    }
+                }
+                // One character is a bracket, a sum sign or a list marker.
+                (_, "val" | "char") if xml::unescape(&src[r.clone()]).chars().count() == 1 => continue,
                 (_, "author") => "Author".to_string(),
                 (_, "initials") => "A".to_string(),
-                ("lvlText", "val") => numbering::clean(&src[r.clone()]),
+                ("lvlText", "val") => xml::escape(&numbering::clean(&xml::unescape(&src[r.clone()]))),
                 (_, "date" | "fullDate" | "dateUtc") if src[r.clone()].contains('T') => {
                     "2000-01-01T00:00:00Z".to_string()
                 }
                 ("name" | "aliases", "val")
-                    if part.ends_with("styles.xml") && !xml::unescape(&src[r.clone()]).is_ascii() =>
+                    if is_kind(part, &["styles", "stylesWithEffects"])
+                        && (custom_style || !xml::unescape(&src[r.clone()]).is_ascii()) =>
                 {
-                    ascii_name(&src[r.clone()])
+                    names.give(Named::StyleName, &xml::unescape(&src[r.clone()]))
                 }
-                ("docPr" | "cNvPr", "descr" | "title") => String::new(),
-                ("docPr" | "cNvPr", "name") => "Object".to_string(),
-                ("imagedata" | "shape" | "OLEObject", "title" | "alt") => String::new(),
+                // The name of a list, a form field.
+                ("name", "val") if is_text || is_kind(part, &["numbering"]) => {
+                    names.give(Named::Other, &xml::unescape(&src[r.clone()]))
+                }
+                ("theme" | "clrScheme" | "fontScheme" | "fmtScheme" | "themeFamily", "name") => "Office".to_string(),
+                (_, "descr" | "title" | "alt" | "tooltip" | "docLocation" | "phldrT") => String::new(),
+                ("docPr" | "cNvPr" | "control", "name") => "Object".to_string(),
+                (_, k) if k.starts_with("rsid") => "00000000".to_string(),
+                // The person who should sign and the person who may edit.
+                (
+                    "signatureline",
+                    "suggestedsigner" | "suggestedsigner2" | "suggestedsigneremail" | "signinginstructions",
+                ) => String::new(),
+                ("permStart", "ed") => "user".to_string(),
+                ("attr", "val") | ("tblCaption" | "tblDescription", "val") | (_, "lastValue") => String::new(),
                 ("textpath", "string") => "Text".to_string(),
                 ("alias" | "tag" | "helpText" | "statusText" | "default", "val") if is_text => String::new(),
                 // A field inside a single tag: the field code may contain an address or a file name.
-                ("fldSimple", "instr") => safe_field(&xml::unescape(&src[r.clone()])),
-                ("listItem", "displayText" | "value") => {
+                ("fldSimple", "instr") => xml::escape(&names.clean_simple(&xml::unescape(&src[r.clone()]))),
+                ("listItem", "displayText" | "value") | ("listEntry", "val") => {
                     items += 1;
                     items.to_string()
                 }
-                ("hyperlink", "tooltip") => String::new(),
                 // Bookmark names and everything else: markup never has Cyrillic, except in style names.
-                ("bookmarkStart", "name") | ("hyperlink", "anchor") if !src[r.clone()].starts_with('_') => {
-                    ascii_name(&src[r.clone()])
+                ("bookmarkStart" | "moveFromRangeStart" | "moveToRangeStart", "name") | ("hyperlink", "anchor") => {
+                    names.bookmark(&xml::unescape(&src[r.clone()]))
                 }
                 (_, k) if is_text && !xml::unescape(&src[r.clone()]).is_ascii() && !is_style(name, k) => {
-                    ascii_name(&src[r.clone()])
+                    names.give(Named::Other, &xml::unescape(&src[r.clone()]))
                 }
                 _ => continue,
             };
@@ -330,23 +782,8 @@ fn strip_comments(pkg: &mut Package) -> Result<(), DocxError> {
 }
 
 fn is_style(tag: &str, key: &str) -> bool {
-    matches!(tag, "pStyle" | "rStyle" | "tblStyle") && key == "val"
+    STYLE_LINKS.contains(&tag) && key == "val"
         || matches!(key, "ascii" | "hAnsi" | "cs" | "eastAsia" | "typeface" | "font")
-}
-
-/// The same name for the same source name, so links to a bookmark keep working.
-fn ascii_name(raw: &str) -> String {
-    let hash = raw.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-    format!("n{:08x}", hash as u32)
-}
-
-fn safe_field(code: &str) -> String {
-    let word = code.split_whitespace().next().unwrap_or("").to_uppercase();
-    if ["PAGE", "NUMPAGES", "SECTIONPAGES"].contains(&word.as_str()) {
-        format!(" {word} ")
-    } else {
-        " PAGE ".to_string()
-    }
 }
 
 fn properties(pkg: &mut Package) {
