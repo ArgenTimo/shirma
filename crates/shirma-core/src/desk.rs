@@ -723,9 +723,11 @@ impl Worker {
         let paragraphs = package.paragraphs().map_err(|_| texts::NOT_SAVED.to_string())?;
         let lengths: Vec<usize> =
             paragraphs.iter().map(|p| p.text.chars().filter(|c| !c.is_whitespace()).count()).collect();
-        let filled = |t: &str| t.matches('_').count() + t.matches(layout::PICTURE).count() * layout::PICTURE.len();
+        // Counted from the pages, not from the result: there a picture mark may be split between lines.
         let turned: usize = pages.iter().flat_map(|p| &p.turned).map(|t| t.chars().count()).sum();
-        let added = turned + paragraphs.iter().map(|p| filled(&p.text)).sum::<usize>();
+        let pictures: usize = pages.iter().map(|p| p.images.len()).sum();
+        let blanks: usize = paragraphs.iter().map(|p| p.text.matches('_').count()).sum();
+        let added = turned + pictures * layout::PICTURE.chars().count() + blanks;
         Ok(Converted {
             file: package.write().map_err(|_| texts::NOT_SAVED.to_string())?,
             seen: seen.iter().map(|i| i + 1).collect(),
