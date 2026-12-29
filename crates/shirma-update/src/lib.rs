@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use ureq::tls::{RootCerts, TlsConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateError {
@@ -119,6 +120,9 @@ fn length(path: &Path) -> u64 {
 fn agent(secure: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(secure)
+        // The certificates the computer itself trusts: antivirus programs and offices look into https with their
+        // own. What is installed depends on our signature, not on them.
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_per_read(Some(STALL))
