@@ -72,7 +72,7 @@ function notice(text, ...buttons) {
 
 // ---------------------------------------------------------------- start
 
-let atStart = true;
+let atStart = false;
 async function home() {
   const mine = screen;
   const { cases } = await core("home");
