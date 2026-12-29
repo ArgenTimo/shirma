@@ -1,4 +1,4 @@
-//! Проверка на настоящем переводчике: выдуманный документ → текст с моками → перевод → возврат.
+//! A check with a real translator: invented document → text with mocks → translation → restoring.
 
 use crate::Result;
 use shirma_core::docx::{Entry, Package};
@@ -28,7 +28,7 @@ pub fn package(lines: &[&str]) -> Package {
 pub fn mask(corpus: &str, lang: &str, dir: &str) -> Result<()> {
     let docs: BTreeMap<String, String> = serde_json::from_str(&std::fs::read_to_string(corpus)?)?;
     let (mut lines, mut findings) = (vec![], vec![]);
-    for line in docs.get(lang).ok_or("нет такого языка")?.lines() {
+    for line in docs.get(lang).ok_or("no such language")?.lines() {
         let (p, gold) = crate::bench::parse(line);
         let found = gold.into_iter().map(|(k, range)| Finding { range, kind: kind(&k) }).collect();
         lines.push(p.text);
@@ -57,13 +57,13 @@ pub fn back(dir: &str, file: Option<&str>) -> Result<()> {
         Some(f) => Package::read(&std::fs::read(dir.join(f))?)?,
         None => package(&read("translated.txt")?.trim().lines().collect::<Vec<_>>()),
     };
-    let from = Lang::from_code(&lang).ok_or("язык")?;
+    let from = Lang::from_code(&lang).ok_or("language")?;
     let to = shirma_core::restore::translation_language(&sent)?;
     let list = spellings(&replacements, from, to, &mut NoPhrases);
     let source = Source { package: &pkg, paragraphs: &ps, replacements: &replacements, lang: from };
     let r = restore(&source, &sent, to, &list)?;
     println!(
-        "== {} → {} | {:?} | найдено {} из {}",
+        "== {} → {} | {:?} | found {} of {}",
         lang,
         to.code(),
         r.mode,
@@ -72,12 +72,12 @@ pub fn back(dir: &str, file: Option<&str>) -> Result<()> {
     );
     for i in &r.missing {
         println!(
-            "   не найдено: {:?} {} (мок {})",
+            "   not found: {:?} {} (mock {})",
             replacements[*i].kind, replacements[*i].original, replacements[*i].mock
         );
     }
     if !r.leftovers.is_empty() {
-        println!("   похоже на моки: {:?}", r.leftovers);
+        println!("   look like mocks: {:?}", r.leftovers);
     }
     let text: Vec<String> = Package::read(&r.file)?.paragraphs()?.into_iter().map(|p| p.text).collect();
     std::fs::write(dir.join("restored.txt"), text.join("\n"))?;

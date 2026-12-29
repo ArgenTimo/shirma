@@ -1,19 +1,19 @@
-# Решения
+# Decisions
 
-| № | Решение | Статус |
+| No. | Decision | Status |
 |---|---|---|
-| 001 | Rust + Tauri 2 | Принято (Rust — пожелание владельца) |
-| 002 | Один файл с моками вместо двух | Принято владельцем |
-| 003 | Две модели: быстрая GLiNER2 и вдумчивая Qwen3.5-4B | Предложено по [замеру](../12-models.md); ждёт GLiNER2 на Rust (M2-T5) |
-| 004 | Два установщика, модель отдельно от обновлений | Предложено, ждёт проверки на Windows |
-| 005 | Оригинал как каркас сборки | Предложено, ждёт M3-T5 |
+| 001 | Rust + Tauri 2 | Accepted (Rust is the owner's wish) |
+| 002 | One file with mocks instead of two | Accepted by the owner |
+| 003 | Two models: the fast GLiNER2 and the thorough Qwen3.5-4B | Proposed based on the [measurement](../12-models.md); waiting for GLiNER2 in Rust (M2-T5) |
+| 004 | Two installers, the model separate from updates | Proposed, waiting for a check on Windows |
+| 005 | The original as the assembly frame | Proposed, waiting for M3-T5 |
 
-**001.** Ядро на Rust: один исполняемый файл, быстрая работа с большими документами, общий код для Windows и Linux. Интерфейс через Tauri: системный WebView2, хорошая доступность, готовое обновление с подписью. Отклонено: Electron (крупнее, второй язык в ядре), egui (слабее работа с текстом и экранным диктором).
+**001.** The core is in Rust: one executable file, fast work with large documents, shared code for Windows and Linux. The interface is through Tauri: the system WebView2, good accessibility, a ready-made updater with signatures. Rejected: Electron (larger, a second language in the core), egui (weaker text handling and screen reader support).
 
-**002.** Защита одинакова, контекст для перевода лучше, склеивать нечего. Цена: на перевод уходит весь документ, а не часть.
+**002.** The protection is the same, the context for translation is better, there is nothing to stitch together. The price: the whole document goes for translation, not a part of it.
 
-**003.** Правила и GLiNER2 размечают документ сразу, Qwen3.5-4B затем перечитывает страницы и добавляет пропущенное. Находки складываются. Короткий документ проверяется обеими; на сотнях страниц человек видит разметку сразу, а вдумчивая проверка идёт следом, и сохранение ждёт её конца. Если GLiNER2 с правилами на большом наборе сравняется с Qwen, большая модель останется только для написания должностей или уйдёт совсем, и установщик станет вдвое меньше.
+**003.** The rules and GLiNER2 mark the document immediately, then Qwen3.5-4B rereads the pages and adds what was missed. The findings add up. A short document is checked by both; on hundreds of pages the person sees the marking immediately, while the thorough check follows, and saving waits for it to finish. If GLiNER2 with the rules matches Qwen on a large set, the large model will remain only for the spelling of job titles or go away entirely, and the installer will become half the size.
 
-**004.** Причина: предел 2 ГиБ на файл в GitHub Releases и то, что модель меняется гораздо реже программы.
+**004.** The reason: the 2 GiB per file limit in GitHub Releases, and the fact that the model changes much less often than the program.
 
-**005.** Внешний сервис может вернуть Word с потерянным оформлением. Беря от него только текст, мы от этого не зависим. Риск: сервис изменит порядок или число абзацев; для этого описаны запасные случаи.
+**005.** The external service may return a Word file with lost formatting. By taking only the text from it, we do not depend on that. The risk: the service changes the order or number of paragraphs; fallback cases are described for this.

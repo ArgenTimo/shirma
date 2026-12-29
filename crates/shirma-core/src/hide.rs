@@ -1,4 +1,4 @@
-//! Первая половина пути: документ с находками → документ с моками.
+//! First half of the way: a document with findings → a document with mocks.
 
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
 use crate::lang::Lang;
@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-/// Одна замена. Этого достаточно, чтобы вернуть всё обратно.
+/// One replacement. This is enough to put everything back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Replacement {
     pub paragraph: usize,
-    /// Место в оригинальном абзаце.
+    /// Position in the original paragraph.
     pub range: Range<usize>,
     pub kind: Kind,
     pub original: String,
@@ -27,11 +27,11 @@ pub struct Hidden {
     pub lang: Lang,
     pub replacements: Vec<Replacement>,
     pub cleaned: Report,
-    /// Абзацы, где после замены остались скрытые данные. Пока список не пуст, файл отдавать нельзя.
+    /// Paragraphs that still hold hidden data after replacement. Until this is empty, do not hand out the file.
     pub leaks: Vec<usize>,
 }
 
-/// Мок может случайно совпасть с настоящим данным из другого места. Тогда пробуем другие моки.
+/// A mock may happen to match real data from another place. Then we try other mocks.
 const ATTEMPTS: u64 = 5;
 
 pub fn hide(pkg: &Package, ps: &[Paragraph], findings: &[Vec<Finding>], seed: u64) -> Result<Hidden, DocxError> {
@@ -63,7 +63,7 @@ fn hide_once(pkg: &Package, ps: &[Paragraph], findings: &[Vec<Finding>], seed: u
         let mut list = Vec::new();
         for f in fs {
             let original = surface(paragraph, f);
-            // «0,00» никого не выдаёт, а в отчётах таких ячеек сотни.
+            // "0,00" gives nobody away, and reports have hundreds of such cells.
             let has_letters = original.chars().any(char::is_alphabetic);
             if !has_letters && !original.chars().any(|c| ('1'..='9').contains(&c)) {
                 continue;
@@ -83,21 +83,21 @@ fn hide_once(pkg: &Package, ps: &[Paragraph], findings: &[Vec<Finding>], seed: u
     Ok(Hidden { file: out.write()?, lang, replacements, cleaned, leaks })
 }
 
-/// Текст абзаца с моками: то, что увидит переводчик.
+/// Paragraph text with mocks: what the translator will see.
 pub fn masked_text(p: &Paragraph, index: usize, replacements: &[Replacement]) -> String {
     let edits =
         replacements.iter().filter(|r| r.paragraph == index).map(|r| (r.range.clone(), r.mock.clone())).collect();
     splice(&p.text, edits)
 }
 
-/// Настоящие данные в виде, удобном для поиска.
+/// The real data in a form convenient for searching.
 #[derive(Default)]
 struct Secrets {
-    /// Слова имён и названий строчными буквами.
+    /// Words of names and titles in lower case.
     words: BTreeSet<String>,
-    /// Основы имён и городов: ловят другие падежи.
+    /// Stems of names and cities: they catch other grammatical cases.
     stems: BTreeSet<String>,
-    /// Номера, телефоны, даты и суммы без пробелов и знаков.
+    /// Numbers, phones, dates and amounts without spaces and punctuation.
     values: BTreeSet<Vec<char>>,
 }
 
@@ -139,7 +139,7 @@ impl Secrets {
             || self.stems.iter().any(|s| low.starts_with(s.as_str()) && length <= s.chars().count() + 3)
     }
 
-    /// Значение целиком, от границы до границы: «10000» внутри чужого счёта не считается.
+    /// The whole value, from boundary to boundary: "10000" inside someone else's account number does not count.
     fn value(&self, text: &str, shortest: usize) -> bool {
         let chars = squash(text);
         self.values.iter().filter(|v| v.len() >= shortest).any(|v| {
@@ -152,13 +152,13 @@ impl Secrets {
         tokens(text).iter().filter(|t| capital(t)).any(|t| self.word(t)) || self.value(text, 5)
     }
 
-    /// В атрибутах много размеров вроде `w:w="10000"`, поэтому короткие числа там не ищем.
+    /// Attributes hold many sizes like `w:w="10000"`, so short numbers are not searched for there.
     fn in_attribute(&self, value: &str) -> bool {
         tokens(value).iter().any(|t| self.words.contains(&t.to_lowercase())) || self.value(value, 7)
     }
 }
 
-/// Буквы и цифры без разделителей: знак, начинает ли он слово, заканчивает ли.
+/// Letters and digits without separators: the character, whether it starts a word, whether it ends one.
 fn squash(text: &str) -> Vec<(char, bool, bool)> {
     let chars: Vec<char> = text.chars().collect();
     let solid = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|c| c.is_alphanumeric());
@@ -170,12 +170,12 @@ fn squash(text: &str) -> Vec<(char, bool, bool)> {
     out
 }
 
-/// Ищет оригиналы в готовом файле: в тексте, в свойствах, в любых атрибутах.
+/// Looks for the originals in the finished file: in the text, the properties and any attributes.
 fn leaks(pkg: &Package, replacements: &[Replacement]) -> Result<Vec<usize>, DocxError> {
     let secrets = Secrets::new(replacements);
     let mut out: BTreeSet<usize> = replacements.iter().filter(|r| r.mock == r.original).map(|r| r.paragraph).collect();
     for (i, p) in pkg.paragraphs()?.iter().enumerate() {
-        // Номера и даты законов остаются открытыми по решению владельца.
+        // Numbers and dates of laws stay visible by the owner's decision.
         let laws = rules::law_numbers(&p.text).into_iter().map(|l| (l, " | ".to_string())).collect();
         if secrets.in_text(&splice(&p.text, laws)) {
             out.insert(i);

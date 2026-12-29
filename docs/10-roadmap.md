@@ -1,88 +1,88 @@
-# Дорожная карта
+# Roadmap
 
-Порядок выбран по риску: сначала то, что может сломать идею. После M3 программой уже можно пользоваться для Word из командной строки, после M4 — через окно.
+The order is chosen by risk: first, whatever could break the idea. After M3 the program can already be used for Word from the command line; after M4, through a window.
 
-## Состояние на 29.12.2026
+## State as of 29.12.2026
 
-| Задача | Статус |
+| Task | Status |
 |---|---|
-| M0-T1 | программа и установщик собираются на Linux; на настоящей Windows ещё не запускались |
-| M0-T2 | начато: 10 документов из 50, коварного набора нет |
-| M0-T3 | первый замер сделан, ADR-003 предложен |
-| M1-T1 | готово |
-| M1-T2 | замена работает; на колонтитулы и сноски отдельных тестов нет |
-| M1-T3 | очистка и проверка утечек готовы |
-| M2-T1 | готово на имеющихся наборах |
-| M2-T2 | работает на Linux и на Windows Server 2025 (на процессоре); видеокарта на Windows не проверена |
-| M2-T3 | работает; контрольный набор 54 из 54, рабочий 67 из 72: в двух случаях открыто только «Mr» и «року», настоящих пропусков 3, все в итальянском |
-| M2-T4 | ход и отмена есть; продолжения после закрытия нет |
-| M2-T5 | модель скачана, не подключена |
-| M3 | готово; проверено на переводах Claude, на ChatGPT нет |
-| M4-T1 | макет пользовательнице не показан, сразу сделано окно |
-| M4-T2, T3, T4 | работают в браузере; на 100 страницах не проверялись |
-| M5-T1 | замер на синтетических сканах пяти языков: PP-OCR выбран, Tesseract на плохих сканах не дал ничего |
-| M5-T4 | сканы читаются: 0–0,4 % ошибок в буквах на чистых, до 6 % на плохих; повёрнутые листы, таблицы, колонки; сомнительные слова рядом со сканом не показываются; на настоящих сканах не проверено |
-| M5-T2 | работает на 5 своих образцах, все буквы на месте; на чужих PDF не проверено |
-| M5-T3 | таблицы с линиями и объединением работают, без линий — простые; отдельного набора бланков нет |
-| M6-T1 | ставится на Windows Server 2025 с русским именем папки (`.github/workflows/windows-check.yml`); обычная Windows 11 не проверена |
-| M6-T2 | кнопка «Обновить», подпись и проверка суммы готовы; возврата к прошлой версии нет |
-| M6-T3 | выпуск делается командой на машине владельца, не по тегу |
+| M0-T1 | the program and installer build on Linux; not yet run on real Windows |
+| M0-T2 | started: 10 documents out of 50, no tricky set |
+| M0-T3 | first measurement done, ADR-003 proposed |
+| M1-T1 | done |
+| M1-T2 | replacement works; no separate tests for headers, footers and footnotes |
+| M1-T3 | cleaning and leak check done |
+| M2-T1 | done on the available sets |
+| M2-T2 | works on Linux and on Windows Server 2025 (on the CPU); graphics card on Windows not checked |
+| M2-T3 | works; control set 54 of 54, working set 67 of 72: in two cases only "Mr" and "року" are exposed, 3 real misses, all in Italian |
+| M2-T4 | progress and cancellation exist; no resuming after closing |
+| M2-T5 | model downloaded, not connected |
+| M3 | done; checked on Claude translations, not on ChatGPT |
+| M4-T1 | the mock-up was not shown to the user, the window was built straight away |
+| M4-T2, T3, T4 | work in a browser; not checked on 100 pages |
+| M5-T1 | measured on synthetic scans in five languages: PP-OCR chosen, Tesseract gave nothing on poor scans |
+| M5-T4 | scans are read: 0–0.4% letter errors on clean ones, up to 6% on poor ones; rotated sheets, tables, columns; doubtful words are not shown next to the scan; not checked on real scans |
+| M5-T2 | works on 5 of our own samples, all letters in place; not checked on other people's PDFs |
+| M5-T3 | tables with lines and merged cells work, without lines only simple ones; no separate set of forms |
+| M6-T1 | installs on Windows Server 2025 with a Russian folder name (`.github/workflows/windows-check.yml`); ordinary Windows 11 not checked |
+| M6-T2 | "Update" button, signature and checksum verification done; no rollback to the previous version |
+| M6-T3 | a release is made with a command on the owner's machine, not by tag |
 
-## M0. Основа
+## M0. Foundation
 
-- **M0-T1.** Workspace, CI (Linux + Windows), закреплённые версии. *AC:* пустая программа собирается и запускается на обеих системах.
-- **M0-T2.** Синтетический набор с ответами: 5 языков, по 10 документов, и коварный набор. *AC:* измеритель печатает полноту по типам и языкам.
-- **M0-T3.** Выбор модели по этому набору: 4B против малых NER, с правилами. *AC:* таблица в `12-models.md`, ADR-003 принят.
+- **M0-T1.** Workspace, CI (Linux + Windows), pinned versions. *AC:* an empty program builds and runs on both systems.
+- **M0-T2.** Synthetic set with answers: 5 languages, 10 documents each, and a tricky set. *AC:* the measuring tool prints recall by type and language.
+- **M0-T3.** Choosing a model on this set: 4B against small NER models, with rules. *AC:* a table in `12-models.md`, ADR-003 accepted.
 
-## M1. Word туда и обратно
+## M1. Word there and back
 
-- **M1-T1.** Чтение и запись DOCX. *AC:* запись без изменений не меняет ни одной части документа; отрисовка совпадает.
-- **M1-T2.** Замена внутри разрезанных кусков, таблиц, колонтитулов, сносок, надписей, исправлений. *AC:* замена и обратная замена дают исходный текст и вид.
-- **M1-T3.** Очистка свойств, картинки → заглушки → обратно. *AC:* тест на утечку проходит.
+- **M1-T1.** Reading and writing DOCX. *AC:* writing without changes does not alter any part of the document; the rendering matches.
+- **M1-T2.** Replacement inside cut pieces, tables, headers and footers, footnotes, text boxes, tracked changes. *AC:* replacement and reverse replacement give the original text and appearance.
+- **M1-T3.** Property cleaning, pictures → placeholders → back. *AC:* the leak test passes.
 
-## M2. Поиск
+## M2. Search
 
-- **M2-T1.** Правила и сеть безопасности для цифр. *AC:* 100 % номеров, счетов, телефонов, почты на наборе.
-- **M2-T2.** `shirma-llm`: запуск, выбор GPU/CPU, схема, перезапуск. *AC:* работает на Linux и Windows; после аварии программы процессов не остаётся.
-- **M2-T3.** Сведение по документу, падежи, инициалы, сомнительные места. *AC:* порог Q1.
-- **M2-T4.** Большие документы: ход, отмена, продолжение. *AC:* 300 страниц, процесс убит на середине, работа завершена без повторной разметки готового.
-- **M2-T5.** GLiNER2 через ONNX Runtime в Rust. *AC:* те же находки, что у исходной версии; секунды на 10 страниц.
+- **M2-T1.** Rules and the safety net for digits. *AC:* 100% of numbers, accounts, phones and email on the set.
+- **M2-T2.** `shirma-llm`: launch, GPU/CPU selection, schema, restart. *AC:* works on Linux and Windows; no processes remain after the program crashes.
+- **M2-T3.** Consolidation across the document, grammatical cases, initials, doubtful places. *AC:* the Q1 threshold.
+- **M2-T4.** Large documents: progress, cancellation, resuming. *AC:* 300 pages, the process is killed halfway, the work is completed without re-marking what was finished.
+- **M2-T5.** GLiNER2 through ONNX Runtime in Rust. *AC:* the same findings as the original version; seconds per 10 pages.
 
-## M3. Моки и возврат
+## M3. Mocks and restoring
 
-- **M3-T1.** Словари и подбор моков. *AC:* нет совпадений с оригиналом и между собой, падеж и род сохранены на наборе.
-- **M3-T2.** Поиск моков в переводе. *AC:* 100 % на предсказуемых искажениях, остальное в списке.
-- **M3-T3.** Написание на другом языке. *AC:* все типы и пары языков покрыты тестами, спорное требует подтверждения.
-- **M3-T4.** Сборка в каркас оригинала. *AC:* стили и таблицы на месте; три случая структуры покрыты.
-- **M3-T5.** Проверка на настоящем ИИ с выдуманными документами. *AC:* 10 документов, 4 направления, отчёт о потерях. **Точка решения:** если возврат ненадёжен, меняем вид моков до начала интерфейса.
+- **M3-T1.** Dictionaries and mock selection. *AC:* no matches with the original or with each other, grammatical case and gender preserved on the set.
+- **M3-T2.** Finding mocks in the translation. *AC:* 100% on predictable distortions, the rest in the list.
+- **M3-T3.** Spelling in another language. *AC:* all types and language pairs covered by tests, disputed ones require confirmation.
+- **M3-T4.** Assembly into the frame of the original. *AC:* styles and tables in place; the three structure cases covered.
+- **M3-T5.** Check on a real AI with made-up documents. *AC:* 10 documents, 4 directions, a report on losses. **Decision point:** if restoring is unreliable, we change the form of mocks before starting the interface.
 
-## M4. Окно
+## M4. Window
 
-- **M4-T1.** Макет всех экранов и показ пользовательнице до кода. *AC:* объясняет своими словами, что нажать на каждом.
-- **M4-T2.** Начало, обработка, проверка с подсветкой. *AC:* 100 страниц прокручиваются плавно; добавить и убрать находку можно мышкой и клавиатурой.
-- **M4-T3.** Сохранение, просьба для ИИ, возврат, таблица написаний. *AC:* полный путь без командной строки.
-- **M4-T4.** Дела: шифрование, список, продолжение, удаление. *AC:* на диске нет открытого текста.
+- **M4-T1.** Mock-up of all screens, shown to the user before coding. *AC:* they explain in their own words what to press on each.
+- **M4-T2.** Start, processing, review with highlighting. *AC:* 100 pages scroll smoothly; a finding can be added and removed with the mouse and the keyboard.
+- **M4-T3.** Saving, the request for the AI, restoring, the spelling table. *AC:* the full path without the command line.
+- **M4-T4.** Cases: encryption, list, resuming, deletion. *AC:* no plain text on disk.
 
-## M5. PDF и сканы
+## M5. PDF and scans
 
-- **M5-T1.** Замер OCR на пяти языках, отдельно `і ў ґ є ї` и смешанные кириллица с латиницей. *AC:* модель выбрана по цифрам, ADR.
-- **M5-T2.** PDF с текстом → DOCX: абзацы, колонки, шрифты, списки. *AC:* порядок чтения верен на наборе.
-- **M5-T3.** Таблицы с линиями и без, объединённые ячейки. *AC:* ячейки совпадают на наборе бланков.
-- **M5-T4.** Сканы: выравнивание, OCR, показ сомнительных слов рядом со сканом. *AC:* порог из M5-T1.
+- **M5-T1.** OCR measurement in five languages, with `і ў ґ є ї` and mixed Cyrillic and Latin measured separately. *AC:* the model is chosen by the numbers, ADR.
+- **M5-T2.** PDF with text → DOCX: paragraphs, columns, fonts, lists. *AC:* the reading order is correct on the set.
+- **M5-T3.** Tables with and without lines, merged cells. *AC:* the cells match on the set of forms.
+- **M5-T4.** Scans: deskewing, OCR, showing doubtful words next to the scan. *AC:* the threshold from M5-T1.
 
-## M6. Установка и обновление
+## M6. Installation and updating
 
-- **M6-T1.** Полный установщик. *AC:* чистая Windows 11 без интернета, от щелчка до готовой программы без единого технического вопроса.
-- **M6-T2.** Обновление с подписью и возвратом. *AC:* 0.9 → 1.0 сохраняет дела; неверная подпись отклонена; обрыв загрузки не ломает программу.
-- **M6-T3.** Выпуск по тегу. *AC:* повторяемая сборка, ключ только в секретах GitHub и у владельца.
+- **M6-T1.** Full installer. *AC:* a clean Windows 11 without the internet, from the click to a ready program without a single technical question.
+- **M6-T2.** Update with a signature and rollback. *AC:* 0.9 → 1.0 preserves cases; an invalid signature is rejected; an interrupted download does not break the program.
+- **M6-T3.** Release by tag. *AC:* a reproducible build, the key only in GitHub secrets and with the owner.
 
-## M7. Релиз 1.0
+## M7. Release 1.0
 
-- **M7-T1.** Замер на целевом ноутбуке, подбор настроек. *AC:* Q5.
-- **M7-T2.** Проверка на человеке ([правила](02-ux.md)). *AC:* полный путь без подсказок.
-- **M7-T3.** Проверка безопасности по [списку угроз](07-security.md). *AC:* каждая мера подтверждена тестом или вручную.
-- **M7-T4.** Пробная работа на обезличенных документах, исправления, выпуск 1.0.
+- **M7-T1.** Measurement on the target laptop, tuning the settings. *AC:* Q5.
+- **M7-T2.** Testing with a person ([rules](02-ux.md)). *AC:* the full path without hints.
+- **M7-T3.** Security check against the [threat list](07-security.md). *AC:* every measure is confirmed by a test or manually.
+- **M7-T4.** Trial work on anonymised documents, fixes, release 1.0.
 
-## Что можно вести параллельно
+## What can run in parallel
 
-После M0: M1 и M2-T1/T2 независимы. После M1: M5 не зависит от M3 и M4. Проверка установщика на чистой Windows (M6-T1) начинается с пустой программы сразу после M0, чтобы неприятности с Windows не всплыли в конце.
+After M0: M1 and M2-T1/T2 are independent. After M1: M5 does not depend on M3 and M4. Checking the installer on a clean Windows (M6-T1) starts with an empty program right after M0, so that trouble with Windows does not surface at the end.

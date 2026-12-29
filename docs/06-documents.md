@@ -1,36 +1,36 @@
-# Форматы документов
+# Document formats
 
 ## DOCX
 
-Собственная работа с XML поверх `zip` и `quick-xml`. Библиотеки, которые читают файл в свою модель и пишут заново, теряют незнакомую разметку, поэтому для правки не подходят.
+Our own XML handling on top of `zip` and `quick-xml`. Libraries that read a file into their own model and write it anew lose unfamiliar markup, so they are not suitable for editing.
 
-Обязательные случаи: слово, разрезанное на куски; объединённые ячейки; вложенные таблицы; надписи; исправления; поля; автоматическая нумерация; бланки с подчёркиванием и подписями под строкой.
+Mandatory cases: a word cut into pieces; merged cells; nested tables; text boxes; tracked changes; fields; automatic numbering; forms with underscores and captions under the line.
 
-Старый `.doc` преобразует установленный Word (автоматизация COM) или LibreOffice. Если нет ни того, ни другого, программа просит сохранить как `.docx`.
+Old `.doc` files are converted by an installed Word (COM automation) or LibreOffice. If neither is present, the program asks the user to save as `.docx`.
 
-## PDF с текстовым слоем
+## PDF with a text layer
 
-1. PDFium отдаёт символы с координатами, шрифтом, размером, а также линии и картинки.
-2. Символы складываются в строки, строки в абзацы и колонки — по расстояниям, без модели разметки.
-3. Таблицы: по линиям, если они есть; без линий — по выравниванию.
-4. Создаётся DOCX с размером листа, полями, шрифтами, выравниванием, таблицами, колонтитулами.
+1. PDFium provides characters with coordinates, font and size, as well as lines and pictures.
+2. Characters are assembled into lines, lines into paragraphs and columns, by distances, without a layout model.
+3. Tables: by ruling lines if there are any; without lines, by alignment.
+4. A DOCX is created with the page size, margins, fonts, alignment, tables, headers and footers.
 
-Картинка в тексте становится пометкой «[изображение]». Таблица, разрезанная концом страницы, склеивается.
+A picture in the text becomes the note "[image]". A table cut by the end of a page is joined back together.
 
-Скан, картинка или битый текстовый слой: страница читается распознаванием, см. ниже. Если распознать не удалось, программа не берёт файл и называет номера страниц.
+A scan, a picture or a broken text layer: the page is read by recognition, see below. If recognition fails, the program does not accept the file and names the page numbers.
 
-Известный предел: если колонка продолжается на следующей странице, её хвост станет обычным абзацем.
+Known limit: if a column continues on the next page, its tail becomes an ordinary paragraph.
 
-Цель — редактируемый Word, похожий на оригинал, а не точная копия из плавающих рамок: рамки невозможно править, и перевод в них не помещается.
+The goal is an editable Word file that resembles the original, not an exact copy made of floating frames: frames are impossible to edit, and a translation does not fit in them.
 
-## PDF-скан
+## Scanned PDF
 
-Страница → картинка 200 dpi → поворот на четверть и выравнивание наклона → линии таблиц → поиск строк (PP-OCRv6_small_det) → чтение (cyrillic_PP-OCRv5_mobile_rec; латиницу и длинные номера читает latin_PP-OCRv5_mobile_rec) → те же шаги, что для PDF с текстом. Код в `ocr.rs`.
+Page → 200 dpi picture → quarter-turn rotation and deskewing → table lines → line detection (PP-OCRv6_small_det) → reading (cyrillic_PP-OCRv5_mobile_rec; Latin script and long numbers are read by latin_PP-OCRv5_mobile_rec) → the same steps as for PDF with text. The code is in `ocr.rs`.
 
-IBAN проверяется контрольной суммой. На странице кириллицей неуверенная строка перечитывается без латинских букв. Человеку программа напоминает сверить цифры и имена с оригиналом; отдельных сомнительных слов рядом со сканом пока не показывает.
+IBAN is verified by its checksum. On a Cyrillic page, an uncertain line is reread without Latin letters. The program reminds the person to check digits and names against the original; it does not yet show individual doubtful words next to the scan.
 
-Печати, подписи и рукописный текст не распознаются.
+Stamps, signatures and handwritten text are not recognised.
 
-## Мерка качества
+## Quality measure
 
-Документ → DOCX → картинка сравнивается с исходной страницей; отдельно считаются потерянные символы, порядок чтения и ячейки таблиц.
+Document → DOCX → picture is compared with the source page; lost characters, reading order and table cells are counted separately.

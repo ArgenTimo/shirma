@@ -1,28 +1,28 @@
-# Безопасность
+# Security
 
-## Что защищаем
+## What we protect
 
-Содержимое документов и таблицу «мок → оригинал».
+The content of documents and the "mock → original" table.
 
-| Угроза | Мера |
+| Threat | Measure |
 |---|---|
-| Пропущенные данные уходят в облако | Три слоя поиска, обязательная проверка человеком, контроль файла перед сохранением |
-| Данные в невидимых частях файла | Полный обход частей DOCX, очистка свойств, замена картинок |
-| По смыслу текста можно узнать человека | Программа этого не решает; предупреждение на экране проверки |
-| Чужой доступ к делам на диске | Шифрование XChaCha20-Poly1305, ключ в DPAPI (Windows) или Secret Service (Linux) |
-| Старые дела копятся | Удаление через 30 дней после завершения, кнопка «Удалить сейчас» |
-| Подмена обновления | Подпись, открытый ключ вшит в программу; без верной подписи установка невозможна |
-| Подмена модели | sha256 при установке и обновлении |
-| Другая программа обращается к модели | `127.0.0.1`, случайный порт и ключ |
-| Вредоносный DOCX или PDF | Пределы размера и вложенности, внешние ссылки не открываются, макросы не выполняются и не переносятся |
-| Содержимое в логах | Типы ошибок без текста документа; тест с меткой, которую ищут в логах |
+| Missed data goes to the cloud | Three search layers, mandatory human review, a file check before saving |
+| Data in invisible parts of the file | Full traversal of DOCX parts, property cleaning, picture replacement |
+| A person can be recognised from the meaning of the text | The program does not solve this; a warning on the review screen |
+| Someone else's access to cases on disk | XChaCha20-Poly1305 encryption, key in DPAPI (Windows) or Secret Service (Linux) |
+| Old cases pile up | Deletion 30 days after completion, a "Delete now" button |
+| Update substitution | Signature, public key built into the program; installation is impossible without a valid signature |
+| Model substitution | sha256 on installation and update |
+| Another program accesses the model | `127.0.0.1`, random port and key |
+| Malicious DOCX or PDF | Size and nesting limits, external links are not opened, macros are not executed or carried over |
+| Content in logs | Error types without document text; a test with a marker that is searched for in the logs |
 
-Документ с моками, который отдала программа, не шифруется: он для отправки. Готовый перевод содержит настоящие данные и лежит там, куда его сохранил человек. Программа об этом говорит.
+The document with mocks that the program produces is not encrypted: it is meant for sending. The finished translation contains real data and lies where the person saved it. The program says so.
 
-## Сеть
+## Network
 
-Единственный адрес — страница выпусков проекта на GitHub. Запрос уходит по кнопке «Обновить» и не содержит ничего, кроме номера версии. Тест: полный путь документа проходит при выключенной сети.
+The only address is the project's releases page on GitHub. The request is sent by the "Update" button and contains nothing but the version number. Test: the full path of a document works with the network turned off.
 
-## До начала работы с настоящими документами
+## Before starting work with real documents
 
-Пользователь должен уточнить, разрешает ли работодатель отправлять обезличенные тексты во внешний сервис и считает ли такую замену данных достаточной. Программа за это разрешение не отвечает.
+The user must find out whether the employer allows anonymised texts to be sent to an external service and considers this kind of data replacement sufficient. The program is not responsible for that permission.

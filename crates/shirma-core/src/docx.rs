@@ -1,4 +1,4 @@
-//! Чтение и запись DOCX. Меняется только текст, остальная разметка остаётся байт в байт.
+//! Reads and writes DOCX. Only the text changes; the rest of the markup stays byte for byte.
 
 use crate::lang::Lang;
 use crate::numbering;
@@ -10,7 +10,7 @@ use std::ops::Range;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
 
-/// Ошибки без содержимого документа: их можно писать в лог.
+/// Errors carry no document content, so they are safe to log.
 #[derive(Debug)]
 pub enum DocxError {
     NotDocx,
@@ -23,11 +23,11 @@ pub enum DocxError {
 impl fmt::Display for DocxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotDocx => write!(f, "это не документ Word (.docx)"),
-            Self::Encrypted => write!(f, "документ защищён паролем"),
-            Self::TooLarge => write!(f, "документ слишком большой"),
-            Self::BadXml { part, offset } => write!(f, "повреждена часть {part} (место {offset})"),
-            Self::Io(k) => write!(f, "ошибка чтения или записи: {k}"),
+            Self::NotDocx => write!(f, "not a Word document (.docx)"),
+            Self::Encrypted => write!(f, "the document is password protected"),
+            Self::TooLarge => write!(f, "the document is too large"),
+            Self::BadXml { part, offset } => write!(f, "part {part} is damaged (at {offset})"),
+            Self::Io(k) => write!(f, "read or write error: {k}"),
         }
     }
 }
@@ -45,7 +45,7 @@ pub struct Package {
 }
 
 impl Package {
-    /// Простой документ из строк: когда перевод вставили текстом, а не файлом.
+    /// A plain document made of lines, for a translation pasted as text rather than a file.
     pub fn plain(lines: &[&str]) -> Self {
         let text = |l: &&str| {
             let parts: Vec<String> =
@@ -82,7 +82,7 @@ impl Package {
     }
 
     pub fn read(bytes: &[u8]) -> Result<Self, DocxError> {
-        // Документ с паролем — это контейнер OLE, а не zip.
+        // A password-protected document is an OLE container, not a zip.
         if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
             return Err(DocxError::Encrypted);
         }
@@ -99,7 +99,7 @@ impl Package {
             }
             let name = file.name().map_err(|_| DocxError::NotDocx)?.into_owned();
             let mut data = Vec::new();
-            // Размеру из заголовка не верим: считаем распакованные байты сами.
+            // The size in the header is not trusted: we count the unpacked bytes ourselves.
             file.take(left + 1).read_to_end(&mut data).map_err(|e| DocxError::Io(e.kind()))?;
             left = left.checked_sub(data.len() as u64).ok_or(DocxError::TooLarge)?;
             entries.push(Entry { name, data });
@@ -113,7 +113,7 @@ impl Package {
 
     pub fn write(&self) -> Result<Vec<u8>, DocxError> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        // Одинаковое время у всех частей: дата правки тоже сведения о документе.
+        // Same time for every part: the edit date is also information about the document.
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default());
@@ -133,7 +133,7 @@ impl Package {
         self.entries.iter().map(|e| e.name.as_str()).find(|n| *n == "word/document.xml")
     }
 
-    /// Все части, где бывает видимый или скрытый текст. Основной текст идёт первым.
+    /// All parts that may hold visible or hidden text. The main text comes first.
     pub fn text_parts(&self) -> Vec<String> {
         let mut parts: Vec<String> = self.entries.iter().map(|e| e.name.clone()).filter(|n| is_text_part(n)).collect();
         parts.sort_by_key(|n| (n != "word/document.xml", n.clone()));
@@ -164,7 +164,7 @@ impl Package {
         self.entries.push(Entry { name: name.to_string(), data });
     }
 
-    /// Колонтитул: сама часть, её тип и ссылка на неё.
+    /// A header or footer: the part itself, its type and the reference to it.
     pub(crate) fn attach(&mut self, kind: &str, text: &str, rels: &mut String, id: usize) {
         let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         rels.push_str(&format!("<Relationship Id=\"rId{id}\" Type=\"{office}/{kind}\" Target=\"{kind}1.xml\"/>"));
@@ -177,7 +177,7 @@ impl Package {
         self.add(&format!("word/{kind}1.xml"), text.as_bytes().to_vec());
     }
 
-    /// Переводит «Статья %1.» в автоматической нумерации.
+    /// Translates «Статья %1.» in automatic numbering.
     pub fn translate_numbering(&mut self, from: Lang, to: Lang) -> Result<(), DocxError> {
         let part = "word/numbering.xml";
         if self.get(part).is_none() {
@@ -197,7 +197,7 @@ impl Package {
         Ok(())
     }
 
-    /// Язык проверки правописания: иначе Word подчеркнёт весь перевод красным.
+    /// Proofing language: otherwise Word underlines the whole translation in red.
     pub fn set_language(&mut self, tag: &str) -> Result<(), DocxError> {
         let mut parts = self.text_parts();
         parts.push("word/styles.xml".to_string());
@@ -220,7 +220,7 @@ impl Package {
         Ok(())
     }
 
-    /// Меняет текст абзацев. Номер абзаца — место в результате `paragraphs()`.
+    /// Changes paragraph text. A paragraph's number is its position in the `paragraphs()` result.
     pub fn replace(&mut self, paragraphs: &[Paragraph], edits: &[ParagraphEdit]) -> Result<(), DocxError> {
         let mut by_part: std::collections::BTreeMap<&str, Vec<(Range<usize>, String)>> = Default::default();
         for e in edits {
@@ -259,18 +259,18 @@ fn is_text_part(name: &str) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct Segment {
-    /// Место в тексте абзаца.
+    /// Position in the paragraph text.
     pub text: Range<usize>,
-    /// Место в XML; `None` для табуляций и разрывов строк, их менять нельзя.
+    /// Position in the XML; `None` for tabs and line breaks, which must not be changed.
     xml: Option<Range<usize>>,
-    /// Куда вставить `xml:space="preserve"`, если его нет.
+    /// Where to insert `xml:space="preserve"` if it is missing.
     space_at: Option<usize>,
-    /// Свойства оформления куска одной строкой, без языка: одинаковые строки — одинаковый вид.
+    /// The run's formatting properties as one string, without the language: equal strings look the same.
     pub format: String,
 }
 
 impl Segment {
-    /// Табуляция или разрыв строки: текста в них нет.
+    /// A tab or a line break: there is no text in it.
     pub fn is_fixed(&self) -> bool {
         self.xml.is_none()
     }
@@ -281,14 +281,14 @@ pub struct Paragraph {
     pub part: String,
     pub text: String,
     pub in_table: bool,
-    /// Перед абзацем начинается новая страница (по разметке Word).
+    /// A new page starts before this paragraph (according to Word's markup).
     pub page_break_before: bool,
     pub segments: Vec<Segment>,
 }
 
 pub struct ParagraphEdit {
     pub paragraph: usize,
-    /// Места в тексте абзаца и новый текст; не пересекаются.
+    /// Positions in the paragraph text and the new text; they do not overlap.
     pub replacements: Vec<(Range<usize>, String)>,
 }
 
@@ -309,7 +309,7 @@ impl Paragraph {
                 }
                 touched = true;
                 new.push_str(&self.text[pos..start]);
-                // Весь новый текст достаётся первому куску: он и задаёт оформление.
+                // All the new text goes to the first run, which also sets the formatting.
                 if !placed[i] {
                     new.push_str(text);
                     placed[i] = true;
@@ -337,7 +337,7 @@ struct Building {
     in_table: bool,
 }
 
-/// Префиксы, под которыми в файле объявлены нужные пространства имён.
+/// Prefixes under which the file declares the namespaces we need.
 fn prefixes(src: &str, uris: &[&str]) -> Result<Vec<String>, xml::XmlError> {
     let mut out = Vec::new();
     for token in Scanner::new(src) {
@@ -370,11 +370,11 @@ fn without_language(properties: &str) -> String {
     out
 }
 
-/// Числа и слова разметки, которые лежат текстом, но не видны на странице.
+/// Markup numbers and words that are stored as text but are not visible on the page.
 const STRUCTURAL: [&str; 7] =
     ["posOffset", "align", "pctWidth", "pctHeight", "pctPosHOffset", "pctPosVOffset", "relyOnVML"];
 
-/// Числа размещения рисунков и служебные поля диаграмм (их содержимое стирает `sanitize`).
+/// Drawing positions and service fields of charts (`sanitize` erases their content).
 fn structural(tag: &(char, String)) -> bool {
     match tag.0 {
         '-' => STRUCTURAL.contains(&tag.1.as_str()),
@@ -398,7 +398,7 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
     let bad = |offset| DocxError::BadXml { part: part.to_string(), offset };
     let ns = |uris: &[&str]| prefixes(src, uris).map_err(|e| bad(e.offset));
     let (w, a, c, m) = (ns(&W_NS)?, ns(&A_NS)?, ns(&C_NS)?, ns(&M_NS)?);
-    // Не узнали разметку — не делаем вид, что документ пуст.
+    // Unknown markup: do not pretend the document is empty.
     if part == "word/document.xml" && w.is_empty() {
         return Err(bad(0));
     }
@@ -420,7 +420,7 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
     };
 
     let mut done: Vec<(usize, Paragraph)> = Vec::new();
-    // Абзацы бывают вложенными: надпись лежит внутри абзаца.
+    // Paragraphs can be nested: a text box sits inside a paragraph.
     let mut stack: Vec<(usize, Building)> = Vec::new();
     let mut order = 0;
     let mut table_depth = 0usize;
@@ -428,7 +428,7 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
     let mut current = (' ', String::new());
     let mut format = String::new();
     let mut format_from: Option<usize> = None;
-    // Открытый текстовый узел: конец открывающего тега, где вставить атрибут.
+    // The open text node: the end of its opening tag, where an attribute can be inserted.
     let mut text_node: Option<(usize, Option<usize>)> = None;
 
     let finish = |idx: usize, b: Building, done: &mut Vec<(usize, Paragraph)>| {
@@ -450,7 +450,7 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
             continue;
         }
         if token.kind == TokenKind::Text {
-            // Текст в незнакомом месте разбираем как отдельный абзац: пропустить его нельзя.
+            // Text in an unfamiliar place becomes its own paragraph: it must not be missed.
             let raw = &src[token.range.clone()];
             if text_node.is_none() && !raw.trim().is_empty() && !structural(&current) {
                 let text = xml::unescape(raw);
@@ -528,7 +528,7 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                     finish(idx, b, &mut done);
                 }
             }
-            // Место табуляции в настройках абзаца — не знак в тексте.
+            // A tab stop in paragraph settings is not a character in the text.
             (TokenKind::Empty, 'w', "tab") if src[token.range.clone()].contains(":pos=") => {}
             (TokenKind::Empty, 'w', "tab" | "br" | "cr" | "noBreakHyphen") | (TokenKind::Empty, 'a', "br") => {
                 if local == "br" && src[token.range.clone()].contains("\"page\"") {

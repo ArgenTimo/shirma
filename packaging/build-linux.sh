@@ -1,5 +1,5 @@
 #!/bin/sh
-# Собирает окно под Linux в контейнере shirma-linux-build. Нужен готовый target/vendor.
+# Builds the window for Linux in the shirma-linux-build container.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$root/target/linux" "$root/crates/shirma-app/gen"

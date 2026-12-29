@@ -1,7 +1,7 @@
-//! Маленький разборщик XML, который помнит точное место каждого тега.
+//! A small XML parser that remembers the exact position of every tag.
 //!
-//! Нам нужно менять текст внутри файла, не трогая ни одного другого байта, поэтому обычные
-//! библиотеки «прочитать в дерево и записать заново» не подходят.
+//! We need to change text inside a file without touching any other byte, so the usual
+//! "read into a tree and write again" libraries do not fit.
 
 use std::ops::Range;
 
@@ -11,7 +11,7 @@ pub enum TokenKind {
     Close,
     Empty,
     Text,
-    /// Комментарии, инструкции, DOCTYPE.
+    /// Comments, instructions, DOCTYPE.
     Other,
 }
 
@@ -19,7 +19,7 @@ pub enum TokenKind {
 pub struct Token<'a> {
     pub kind: TokenKind,
     pub range: Range<usize>,
-    /// Имя тега с префиксом; для текста пустая строка.
+    /// Tag name with its prefix; an empty string for text.
     pub name: &'a str,
 }
 
@@ -104,7 +104,7 @@ impl<'a> Iterator for Scanner<'a> {
     }
 }
 
-/// Места значений атрибутов внутри тега: (имя, место значения без кавычек).
+/// Positions of attribute values inside a tag: (name, position of the value without quotes).
 pub fn attributes(src: &str, tag: Range<usize>) -> Vec<(&str, Range<usize>)> {
     let bytes = src.as_bytes();
     let mut out = Vec::new();
@@ -180,7 +180,7 @@ pub fn escape(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            // Недопустимые в XML управляющие символы.
+            // Control characters not allowed in XML.
             c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
             c => out.push(c),
         }
@@ -188,13 +188,13 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// Применяет замены к строке. Места не должны пересекаться.
+/// Applies replacements to a string. The positions must not overlap.
 pub fn splice(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(r, _)| (r.start, r.end));
     let mut out = String::with_capacity(src.len());
     let mut pos = 0;
     for (r, text) in edits {
-        assert!(r.start >= pos, "пересекающиеся замены");
+        assert!(r.start >= pos, "overlapping replacements");
         out.push_str(&src[pos..r.start]);
         out.push_str(&text);
         pos = r.end;

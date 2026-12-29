@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "Окно слушает перетаскивание файлов; всё остальное делают свои команды",
+  "description": "The window listens for dropped files; our own commands do the rest",
   "windows": ["main"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

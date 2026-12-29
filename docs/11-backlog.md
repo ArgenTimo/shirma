@@ -1,12 +1,12 @@
-# Бэклог после 1.0
+# Backlog after 1.0
 
-1. **Фото документов.** Поиск листа на снимке, исправление перспективы, теней и изгиба, склейка нескольких снимков, затем путь скана из M5. Кандидаты: PP-OCRv6, модель выравнивания листа из PaddleOCR.
-2. **Распознавание рукописного текста** (просьба владельца): заполненные от руки бланки, пометки, подписи с расшифровкой. Языки те же пять. Начать с замера: у `PP-OCRv6_medium_rec_cyrillic` в карточке заявлена рукописная кириллица, для латиницы модель надо подобрать. Распознанное от руки всегда считается сомнительным местом: показываем рядом с фрагментом скана, человек подтверждает. Цифры от руки проверяем контрольной суммой, где она есть.
-3. Печати и штампы.
-4. Память написаний: «этот клиент всегда пишется так». Зашифрована, по желанию.
+1. **Photos of documents.** Finding the sheet in the picture, correcting perspective, shadows and curvature, stitching several pictures together, then the scan path from M5. Candidates: PP-OCRv6, the sheet-straightening model from PaddleOCR.
+2. **Handwriting recognition** (owner's request): forms filled in by hand, notes, signatures with the name written out. The same five languages. Start with a measurement: the model card of `PP-OCRv6_medium_rec_cyrillic` claims handwritten Cyrillic; for Latin script a model has to be found. Text recognised from handwriting is always treated as a doubtful place: we show it next to the scan fragment, the person confirms. Handwritten digits are verified by checksum where there is one.
+3. Seals and stamps.
+4. Spelling memory: "this client is always written this way". Encrypted, optional.
 5. Excel, PowerPoint, RTF, ODT.
-6. Двуязычная выдача: оригинал и перевод рядом.
-7. Дообучение малой модели поиска на синтетических данных, чтобы заменить большую.
-8. Интерфейс на других языках.
-9. Черновой перевод локальной моделью, без внешнего сервиса.
+6. Bilingual output: original and translation side by side.
+7. Fine-tuning the small search model on synthetic data to replace the large one.
+8. Interface in other languages.
+9. Draft translation by a local model, without an external service.
 10. macOS.

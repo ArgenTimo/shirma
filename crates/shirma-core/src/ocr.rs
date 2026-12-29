@@ -1,6 +1,6 @@
-//! Чтение сканов: картинка страницы превращается в те же буквы с местом на листе, что и обычный PDF.
+//! Reading scans: a page image becomes the same positioned letters as in an ordinary PDF.
 //!
-//! Строки ищет и читает PP-OCR через ONNX Runtime. Всё происходит на этом компьютере.
+//! PP-OCR finds and reads the lines through ONNX Runtime. Everything happens on this computer.
 
 use crate::pdf::{Glyph, Page, Quality, Rect};
 use ort::environment::Environment;
@@ -9,12 +9,12 @@ use ort::value::Tensor;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Точек на пункт: 200 на дюйм.
+/// Pixels per point: 200 per inch.
 pub const SCALE: f32 = 200.0 / 72.0;
-/// Ниже этой уверенности страницу стоит перечитать человеку.
+/// Below this confidence a person should reread the page.
 pub const CLEAR: f32 = 0.9;
 
-/// Картинка страницы, по три байта на точку: синий, зелёный, красный.
+/// The page image, three bytes per pixel: blue, green, red.
 #[derive(Clone)]
 pub struct Picture {
     pub width: usize,
@@ -33,7 +33,7 @@ impl Picture {
         ((b * 29 + g * 150 + r * 77) >> 8) as u8
     }
 
-    /// Цвет между точками; за краем — белый.
+    /// The colour between pixels; white beyond the edge.
     fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
@@ -54,7 +54,7 @@ impl Picture {
         out
     }
 
-    /// Часть картинки в новом размере. При уменьшении усредняет, иначе тонкие буквы рвутся.
+    /// Part of the image at a new size. Averages when shrinking, otherwise thin letters break up.
     fn part(&self, r: &Rect, width: usize, height: usize) -> Vec<[f32; 3]> {
         let (sx, sy) = ((r.right - r.left) / width as f32, (r.bottom - r.top) / height as f32);
         let (nx, ny) = (sx.ceil().clamp(1.0, 4.0) as usize, sy.ceil().clamp(1.0, 4.0) as usize);
@@ -76,7 +76,7 @@ impl Picture {
         out
     }
 
-    /// Поворот на четверть по часовой стрелке.
+    /// A quarter turn clockwise.
     fn quarter(&self) -> Self {
         let mut out = Self::blank(self.height, self.width);
         for y in 0..self.height {
@@ -88,7 +88,7 @@ impl Picture {
         out
     }
 
-    /// Выравнивает строки, наклонённые на `slope` (рост вниз на точку вправо).
+    /// Straightens lines slanted by `slope` (pixels down per pixel to the right).
     fn level(&self, slope: f32) -> Self {
         let (sin, cos) = slope.atan().sin_cos();
         let (cx, cy) = (self.width as f32 / 2.0, self.height as f32 / 2.0);
@@ -105,7 +105,7 @@ impl Picture {
     }
 }
 
-/// Наклон листа. Когда он угадан, строки и линии таблиц собираются в самые чёткие полосы.
+/// The slant of the sheet. When it is guessed right, text and table lines gather into the sharpest bands.
 fn tilt(picture: &Picture) -> f32 {
     let mut points = Vec::new();
     for y in 0..picture.height {
@@ -140,7 +140,7 @@ fn tilt(picture: &Picture) -> f32 {
     best.1
 }
 
-/// Прочитанная строка. Одинокую фамилию модель иногда пишет латиницей, поэтому есть и чтение без неё.
+/// A line that was read. The model sometimes writes a lone surname in Latin, so there is also a reading without it.
 struct Line {
     letters: Vec<Letter>,
     trust: f32,
@@ -153,11 +153,11 @@ fn cyrillic(c: char) -> bool {
 
 struct Letter {
     ch: char,
-    /// Середина буквы, доля ширины рамки.
+    /// The middle of the letter, as a share of the box width.
     at: f32,
 }
 
-/// Модель чтения строк и её знаки.
+/// A line reading model and its characters.
 struct Reader {
     model: Session,
     signs: Vec<char>,
@@ -165,20 +165,20 @@ struct Reader {
 
 pub struct Eyes {
     lines: Session,
-    /// Кириллица и простая латиница.
+    /// Cyrillic and basic Latin.
     letters: Reader,
-    /// Вся латиница; точнее читает итальянский, счета и коды.
+    /// All of Latin; reads Italian, account numbers and codes more accurately.
     latin: Reader,
 }
 
 impl Eyes {
-    /// Файлы распознавания лежат в одной папке: `onnxruntime`, `lines.onnx`,
-    /// `letters` и `latin` (`.onnx` и `.txt`).
+    /// The recognition files are in one folder: `onnxruntime`, `lines.onnx`,
+    /// `letters` and `latin` (`.onnx` and `.txt`).
     pub fn open(folder: &Path) -> Option<Self> {
         static STARTED: OnceLock<Option<Environment>> = OnceLock::new();
         let library = folder.join(if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" });
-        // Полный путь: в Windows бывает своя старая библиотека с тем же именем.
-        // На чистой Windows библиотек Microsoft нет, а искать их рядом с `onnxruntime.dll` она не станет.
+        // Full path: Windows may have its own old library with the same name.
+        // A clean Windows has no Microsoft libraries, and it will not look for them next to `onnxruntime.dll`.
         if cfg!(windows) {
             for name in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"] {
                 let _ = ort::util::preload_dylib(folder.join(name));
@@ -198,7 +198,7 @@ impl Eyes {
                 .ok()
         };
         let reader = |name: &str| {
-            // Нулевой знак — «ничего», последний — пробел.
+            // The zeroth character is "nothing", the last one is a space.
             let list = std::fs::read_to_string(folder.join(format!("{name}.txt"))).ok()?;
             let signs = std::iter::once('\0').chain(list.lines().map(|l| l.chars().next().unwrap_or(' '))).chain([' ']);
             Some(Reader { model: session(&format!("{name}.onnx"))?, signs: signs.collect() })
@@ -206,7 +206,7 @@ impl Eyes {
         Some(Self { lines: session("lines.onnx")?, letters: reader("letters")?, latin: reader("latin")? })
     }
 
-    /// Читает картинку и кладёт буквы и линии в `page`. Возвращает уверенность от 0 до 1.
+    /// Reads the image and puts letters and lines into `page`. Returns confidence from 0 to 1.
     pub fn read(&mut self, picture: &Picture, page: &mut Page) -> Option<f32> {
         let mut picture = self.upright(picture)?;
         let slope = tilt(&picture);
@@ -218,7 +218,7 @@ impl Eyes {
         for area in self.find(&picture)? {
             read.push((area, self.row(&picture, &area)?));
         }
-        // На каком алфавите страница, решают уверенно прочитанные строки.
+        // Confidently read lines decide which alphabet the page is in.
         let firm = |f: fn(char) -> bool| {
             read.iter().filter(|r| r.1.trust > CLEAR).flat_map(|r| &r.1.letters).filter(|l| f(l.ch)).count()
         };
@@ -247,7 +247,7 @@ impl Eyes {
         Some(if count == 0 { 0.0 } else { sure / count as f32 })
     }
 
-    /// Лист могли положить боком или вверх ногами.
+    /// The sheet may have been placed sideways or upside down.
     fn upright(&mut self, picture: &Picture) -> Option<Picture> {
         let first = self.legible(picture)?;
         if first > 0.85 {
@@ -258,7 +258,7 @@ impl Eyes {
         for _ in 0..3 {
             turned = turned.quarter();
             let score = self.legible(&turned)?;
-            // Лист без разборчивого текста оставляем как есть.
+            // A sheet without legible text is left as is.
             if score > best.0 + 0.1 {
                 best = (score, turned.clone());
             }
@@ -266,11 +266,11 @@ impl Eyes {
         Some(best.1)
     }
 
-    /// Насколько уверенно читаются самые длинные строки.
+    /// How confidently the longest lines are read.
     fn legible(&mut self, picture: &Picture) -> Option<f32> {
         let mut found = self.find(picture)?;
         found.sort_by(|a, b| (b.right - b.left).total_cmp(&(a.right - a.left)));
-        // Лежачий текст даёт высокие узкие рамки.
+        // Text lying on its side gives tall narrow boxes.
         let tall = found.iter().filter(|f| f.bottom - f.top > 1.5 * (f.right - f.left)).count();
         if tall * 2 > found.len() {
             return Some(0.0);
@@ -304,7 +304,7 @@ impl Eyes {
         Some(blobs(map, w, h).into_iter().map(|b| b.scaled(kx, ky, &whole)).collect())
     }
 
-    /// Строка целиком: латиницу и длинные номера читает вторая модель.
+    /// A whole line: the second model reads Latin and long numbers.
     fn row(&mut self, picture: &Picture, area: &Rect) -> Option<Line> {
         let odds = self.letters.odds(picture, area, 1.0)?;
         let (mut letters, trust) = self.letters.decode(&odds, |_| true)?;
@@ -323,13 +323,13 @@ impl Eyes {
             let from = letters[..to].iter().rposition(|l| !l.ch.is_alphanumeric()).map_or(0, |i| i + 1);
             let word = &letters[from..to];
             let digits = word.iter().filter(|l| l.ch.is_ascii_digit()).count();
-            // У паспорта две буквы, и они кириллицей. Три и больше бывает у счетов и личных номеров.
+            // A passport has two letters, and they are Cyrillic. Three or more occur in accounts and personal numbers.
             if digits >= 6 && word.len() >= digits + 3 {
                 let edge = |i: usize| letters.get(i).map(|l| l.at);
                 let start = from.checked_sub(1).and_then(edge).map_or(0.0, |p| p.midpoint(word[0].at));
                 let end = edge(to).map_or(1.0, |n| n.midpoint(word[word.len() - 1].at));
                 let part = Rect { left: area.left + start * width, right: area.left + end * width, ..*area };
-                // Нули подряд слипаются, поэтому читаем ещё и растянутыми. Счёт проверяет себя сам.
+                // Zeros in a row stick together, so we also read them stretched. An account number checks itself.
                 let mut best: Option<Vec<Letter>> = None;
                 for stretch in [1.25, 1.0, 1.5] {
                     let (other, sure) = self.latin.stretched(picture, &part, stretch)?;
@@ -362,7 +362,7 @@ impl Reader {
         self.decode(&odds, |_| true)
     }
 
-    /// Вероятности всех знаков вдоль строки.
+    /// Probabilities of all characters along the line.
     fn odds(&mut self, picture: &Picture, area: &Rect, stretch: f32) -> Option<Vec<f32>> {
         let ratio = (area.right - area.left) / (area.bottom - area.top).max(1.0);
         let w = (48.0 * ratio * stretch).round().clamp(16.0, 4000.0) as usize;
@@ -393,7 +393,7 @@ impl Reader {
     }
 }
 
-/// Контрольная сумма номера счёта (IBAN).
+/// Checksum of an account number (IBAN).
 fn is_account(letters: &[Letter]) -> bool {
     let text: Vec<char> = letters.iter().map(|l| l.ch).collect();
     if !(15..=34).contains(&text.len()) || !text[..2].iter().all(char::is_ascii_uppercase) {
@@ -414,7 +414,7 @@ struct Blob {
 }
 
 impl Blob {
-    /// Модель отмечает середину строки, поэтому рамку расширяем до целых букв.
+    /// The model marks the middle of the line, so the box is widened to whole letters.
     fn scaled(&self, kx: f32, ky: f32, whole: &Rect) -> Rect {
         let (w, h) = ((self.right - self.left + 1) as f32, (self.bottom - self.top + 1) as f32);
         let grow = w * h * 1.4 / (2.0 * (w + h));
@@ -427,7 +427,7 @@ impl Blob {
     }
 }
 
-/// Связные пятна на карте строк.
+/// Connected blobs on the line map.
 fn blobs(map: &[f32], w: usize, h: usize) -> Vec<Blob> {
     let mut seen = vec![false; map.len()];
     let mut out = Vec::new();
@@ -464,7 +464,7 @@ fn blobs(map: &[f32], w: usize, h: usize) -> Vec<Blob> {
     out
 }
 
-/// Находит линии таблиц и бланков и стирает их с картинки, чтобы они не читались как буквы.
+/// Finds the lines of tables and forms and erases them from the image so they are not read as letters.
 fn rulings(picture: &mut Picture) -> Vec<Rect> {
     let (w, h) = (picture.width, picture.height);
     let dark: Vec<bool> = (0..w * h).map(|i| picture.grey(i % w, i / w) < 150).collect();
@@ -472,7 +472,7 @@ fn rulings(picture: &mut Picture) -> Vec<Rect> {
     let down: Vec<[usize; 4]> = runs(h, w, 45, |y, x| dark[y * w + x])
         .into_iter()
         .map(|[top, bottom, left, right]| [left, right, top, bottom])
-        // Вертикальная линия без горизонтальной — это буква или край листа.
+        // A vertical line without a horizontal one is a letter or the edge of the sheet.
         .filter(|v| across.iter().any(|a| v[0] + 8 >= a[0] && v[1] <= a[1] + 8 && v[2] <= a[3] + 8 && v[3] + 8 >= a[2]))
         .collect();
     let mut out = Vec::new();
@@ -495,13 +495,13 @@ fn rulings(picture: &mut Picture) -> Vec<Rect> {
     out
 }
 
-/// Длинные тёмные отрезки вдоль первой оси: `[начало, конец, верх, низ]`.
+/// Long dark segments along the first axis: `[start, end, top, bottom]`.
 fn runs(long: usize, short: usize, least: usize, dark: impl Fn(usize, usize) -> bool) -> Vec<[usize; 4]> {
     let mut out: Vec<[usize; 4]> = Vec::new();
     for s in 0..short {
         let (mut start, mut last) = (None, 0);
         for l in 0..=long {
-            // Чуть наклонная линия переходит на соседний ряд.
+            // A slightly slanted line moves to the neighbouring row.
             let on = l < long && (s.saturating_sub(1)..=(s + 1).min(short - 1)).any(|s| dark(l, s));
             if on {
                 start.get_or_insert(l);
@@ -519,7 +519,7 @@ fn runs(long: usize, short: usize, least: usize, dark: impl Fn(usize, usize) -> 
             }
         }
     }
-    // Толстое пятно и строка букв — не линии: вокруг линии почти пусто.
+    // A thick blob or a line of letters is not a rule: around a rule it is almost empty.
     out.retain(|r| {
         let light = |s: usize| (r[0]..=r[1]).filter(|&l| dark(l, s)).count() * 4 < r[1] - r[0];
         r[3] - r[2] <= 12 && (r[2] < 4 || light(r[2] - 4)) && (r[3] + 4 >= short || light(r[3] + 4))
@@ -532,7 +532,7 @@ struct Row {
     size: f32,
 }
 
-/// Ставит буквы строки на лист: где низ букв, какого они размера, где между словами пробелы.
+/// Places a line's letters on the sheet: where their bottom is, their size, where the spaces between words are.
 fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
     let (x0, x1) = (area.left as usize, (area.right.ceil() as usize).min(picture.width));
     let (y0, y1) = (area.top as usize, (area.bottom.ceil() as usize).min(picture.height));
@@ -540,11 +540,11 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
         let mut greys: Vec<u8> =
             (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| picture.grey(x, y)).collect();
         greys.sort_unstable();
-        // Буквы занимают малую часть рамки: между самым тёмным и обычным фоном.
+        // Letters take up a small part of the box: between the darkest and the usual background.
         let (black, paper) = (greys.get(greys.len() / 50), greys.get(greys.len() * 7 / 10));
         let paper = paper.copied().unwrap_or(255);
         let ink = black.copied().unwrap_or(0).midpoint(paper);
-        // Тонкие перекладины «П» и «Н» на скане бледные: они не пустота.
+        // The thin crossbars of «П» and «Н» are pale in a scan: they are not empty space.
         (ink, ink.midpoint(paper))
     };
     let rows: Vec<f32> = (y0..y1).map(|y| (x0..x1).filter(|&x| picture.grey(x, y) < ink).count() as f32).collect();
@@ -553,7 +553,7 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
     let n = rows.len();
     let low = (n / 2..n).max_by(|&a, &b| (row(a) - row(a + 2)).total_cmp(&(row(b) - row(b + 2)))).unwrap_or(n);
     let top = (0..low).find(|&i| row(i) >= 2.0).unwrap_or(0);
-    // Почти в каждой строке есть заглавная, цифра или буква с хвостом вверх.
+    // Almost every line has a capital, a digit or a letter with an ascender.
     let short =
         letters.iter().all(|l| l.ch == ' ' || "авгдежзиклмнопрстухцчшщъыьэюяacegmnopqrsuvwxyz.,-:;".contains(l.ch));
     let size = ((low + 1 - top) as f32 / if short { 0.47 } else { 0.68 }).clamp(n as f32 * 0.4, n as f32);
@@ -571,7 +571,7 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
         let i = glyphs.len();
         let before = if i == 0 { 0.0 } else { shown[i - 1].midpoint(letter.at) };
         let after = shown.get(i + 1).map_or(1.0, |n| n.midpoint(letter.at));
-        // Модель иногда теряет пробел, а на листе он виден как широкая пустая полоса.
+        // The model sometimes loses a space, but on the sheet it shows as a wide empty strip.
         if i > 0 && !gap {
             let cols = (shown[i - 1] * width) as usize..((letter.at * width) as usize).min(empty.len());
             let mut run = 0;
@@ -579,16 +579,16 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
                 run = if e { run + 1 } else { 0 };
                 best.max(run)
             });
-            // Вокруг цифр пусто и без пробела, особенно у единицы.
+            // Digits have empty space around them even without a space character, especially the one.
             let digit = glyphs[i - 1].ch.is_ascii_digit() || letter.ch.is_ascii_digit();
             gap = widest as f32 > size * if digit { 0.35 } else { 0.17 };
         }
-        // Пустые полосы по краям буквы — это место между буквами.
+        // Empty strips at a letter's edges are the gap between letters.
         let (from, to) = ((before * width) as usize, ((after * width) as usize).min(empty.len()));
         let full = |c: &usize| !empty[*c];
         let (from, to) = ((from..to).find(full).unwrap_or(from), (from..to).rfind(full).map_or(to, |c| c + 1));
         let (mut left, right) = ((x0 + from) as f32 / SCALE, (x0 + to) as f32 / SCALE);
-        // `layout` судит о пробелах по месту на листе, поэтому место приводим к уже принятому решению.
+        // `layout` judges spaces by position on the sheet, so positions are adjusted to the decision already made.
         if let Some(last) = glyphs.last_mut() {
             let (middle, half) = (last.right.midpoint(left), if gap { 0.12 * size / SCALE } else { 0.0 });
             last.right = if gap { last.right.min(middle - half) } else { middle };
@@ -610,7 +610,7 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
     Row { glyphs, size: size / SCALE }
 }
 
-/// Размер букв на скане меряется с ошибкой: близкие размеры считаем одним.
+/// Letter size in a scan is measured with an error: close sizes count as one.
 fn even(rows: Vec<Row>) -> Vec<Glyph> {
     let mut sizes: Vec<f32> = rows.iter().flat_map(|r| r.glyphs.iter().map(|_| r.size)).collect();
     sizes.sort_by(f32::total_cmp);
@@ -619,7 +619,7 @@ fn even(rows: Vec<Row>) -> Vec<Glyph> {
     for row in rows {
         let k = row.size / usual;
         let size = if (0.75..1.3).contains(&k) { usual } else { row.size };
-        // Половина пункта — обычный шаг в Word.
+        // Half a point is the usual step in Word.
         let size = (size * 2.0).round() / 2.0;
         out.extend(row.glyphs.into_iter().map(|g| Glyph { size, ..g }));
     }
@@ -635,10 +635,10 @@ fn twin(ch: char, to_latin: bool) -> Option<char> {
     })
 }
 
-/// «MИНCК»: в одном слове не бывает двух алфавитов, а выглядят их буквы одинаково.
+/// «MИНCК»: one word never mixes two alphabets, yet their letters look the same.
 fn one_alphabet(glyphs: &mut [Glyph]) {
     let latin = |c: char| c.is_alphabetic() && !cyrillic(c);
-    // «ООО», прочитанное как три нуля. В числе «100 000» рядом есть другие цифры.
+    // «ООО» read as three zeros. In the number "100 000" there are other digits nearby.
     for i in 0..glyphs.len().saturating_sub(2) {
         let zeros = glyphs[i..i + 3].iter().all(|g| g.ch == '0') && !glyphs[i + 1].gap && !glyphs[i + 2].gap;
         let alone = |n: Option<&Glyph>| n.is_none_or(|g| !g.ch.is_ascii_digit() && !",.".contains(g.ch));
@@ -658,7 +658,7 @@ fn one_alphabet(glyphs: &mut [Glyph]) {
         let own_cyrillic = letters.iter().filter(|&&c| cyrillic(c) && twin(c, true).is_none()).count();
         let own_latin = letters.iter().filter(|&&c| latin(c) && twin(c, false).is_none()).count();
         let mixed = letters.iter().any(|&c| cyrillic(c)) && letters.iter().any(|&c| latin(c));
-        // Номера счетов пишут латиницей.
+        // Account numbers are written in Latin letters.
         let capitals = letters.iter().all(|c| c.is_uppercase());
         let account =
             own_cyrillic == 0 && (digits >= 10 && letters.len() >= 2 || capitals && digits > 0 && letters.len() >= 5);
@@ -666,7 +666,7 @@ fn one_alphabet(glyphs: &mut [Glyph]) {
             _ if account => Some(true),
             (0, 1..) if mixed => Some(true),
             (1.., 0) if mixed => Some(false),
-            // «Стankevич»: модель сбилась на латиницу посреди русского слова.
+            // «Стankevич»: the model slipped into Latin in the middle of a Russian word.
             (1.., 1..) if own_cyrillic >= 2 => {
                 for g in word.iter_mut() {
                     let sound = "nkvirstlmdbguzf".find(g.ch).and_then(|i| "нквирстлмдбгузф".chars().nth(i));
@@ -715,7 +715,7 @@ mod tests {
         assert_eq!(fixed("L\u{43E}renz\u{43E}"), "Lorenzo");
         assert_eq!(fixed("Стankevич"), "Станкевич");
         assert_eq!((fixed("000«Вереск»"), fixed("100000,50")), ("ООО«Вереск»".into(), "100000,50".into()));
-        // Счёт, прочитанный кириллицей.
+        // An account number read as Cyrillic.
         assert_eq!(fixed("\u{412}Y86\u{410}\u{41A}\u{412}\u{412}30120000751930000000"), "BY86AKBB30120000751930000000");
         assert_eq!(fixed("АКВВВУ2Х"), "AKBBBY2X");
         assert_eq!(fixed("МР2847561"), "МР2847561");
@@ -743,7 +743,7 @@ mod tests {
         line(50..350, 150..152);
         line(50..52, 50..152);
         line(348..350, 50..152);
-        // Буква «П»: слишком маленькая для линии.
+        // The letter «П»: too small for a line.
         line(100..104, 80..110);
         let found = rulings(&mut p);
         assert_eq!(found.iter().filter(|r| r.top == r.bottom).count(), 2);

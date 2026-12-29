@@ -1,7 +1,7 @@
-//! Подбор правдоподобных замен.
+//! Picks plausible replacements.
 //!
-//! Имена меняются по словам: основа берётся из словаря того же склонения, а падежное окончание
-//! переносится с оригинала. Поэтому «Ковалёвой» → «Дубровой», а «Ковалёв» → «Дубров».
+//! Names change word by word: the stem comes from a dictionary of the same declension, and the case ending
+//! is carried over from the original. So «Ковалёвой» → «Дубровой», and «Ковалёв» → «Дубров».
 
 use crate::lang::year_word;
 use crate::lang::{Date, Lang, dates, is_cyrillic, like_case, plain_date, skeleton};
@@ -11,7 +11,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-/// Простой генератор: для подбора слов криптостойкость не нужна, повторяемость в тестах нужна.
+/// A simple generator: picking words needs no cryptographic strength, but tests need repeatability.
 #[derive(Clone)]
 pub struct Rng(u64);
 
@@ -31,7 +31,7 @@ impl Rng {
     }
 }
 
-/// Тип склонения. У слов одного типа одинаковые наборы окончаний.
+/// Declension type. Words of one type have the same sets of endings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
     /// -ович / -евич
@@ -46,13 +46,13 @@ pub enum Class {
     In,
     /// -ко
     Ko,
-    /// существительное на согласный: Савчук, Минск
+    /// noun ending in a consonant: Савчук, Минск
     Hard,
-    /// на -ь: Гомель, Коваль
+    /// ending in -ь: Гомель, Коваль
     Soft,
-    /// на -а: Шульга, Полтава
+    /// ending in -а: Шульга, Полтава
     A,
-    /// множественное: Черновцы
+    /// plural: Черновцы
     Plural,
     NameHard,
     NameJ,
@@ -64,7 +64,7 @@ pub enum Class {
     LatinWord,
 }
 
-/// Имена в именительном падеже: по ним отличаем имя от фамилии и узнаём род.
+/// First names in the nominative: used to tell a first name from a surname and to find the gender.
 const MALE: &str = "александр алексей анатолий андрей антон аркадий артем артур богдан борис вадим валентин валерий \
 василий виктор виталий владимир владислав вячеслав геннадий георгий герман глеб григорий даниил денис дмитрий егор \
 евгений иван игорь илья кирилл константин лев леонид максим марк матвей михаил николай олег павел петр роман руслан \
@@ -92,7 +92,7 @@ pub(crate) fn known_name(word: &str) -> Option<(bool, &'static str)> {
             return true;
         }
         let base = n.trim_end_matches(['а', 'я', 'й', 'ь', 'о']);
-        // «Павел» → «Павла»: беглая гласная.
+        // «Павел» → «Павла»: a fleeting vowel.
         let fugitive = base.strip_suffix("ел").map(|b| format!("{b}л"));
         let tail = w.strip_prefix(base).or_else(|| fugitive.as_deref().and_then(|f| w.strip_prefix(f)));
         tail.is_some_and(|t| t.chars().count() <= 2 && t.chars().all(|c| "аяоеуюыиіїйємьў".contains(c)))
@@ -106,7 +106,7 @@ pub(crate) fn known_name(word: &str) -> Option<(bool, &'static str)> {
     }
 }
 
-/// Делит слово на основу и окончание.
+/// Splits a word into stem and ending.
 pub fn split(word: &str, given: bool) -> (Class, String, String) {
     let w = word.to_lowercase();
     let cut = |class: Class, stems: &[&str], endings: &[&str]| -> Option<(Class, String, String)> {
@@ -149,7 +149,7 @@ pub fn split(word: &str, given: bool) -> (Class, String, String) {
     let possessive =
         ["", "а", "у", "ым", "им", "ом", "е", "ой", "ы", "ою", "ої", "ай", "аю", "ую", "ім", "і", "ій", "о"];
     if given {
-        // В отчестве после «ов/ев» стоит «ич» или «на».
+        // In a patronymic «ов/ев» is followed by «ич» or «на».
         let m = ["ович", "евич", "йович", "авіч", "евіч", "явіч", "ьевич", "евіч"];
         let f = ["овн", "евн", "івн", "ївн", "аўн", "еўн", "ичн", "ічн", "яўн"];
         if let Some(x) = cut(Class::PatronymicM, &m, &masculine).or_else(|| cut(Class::PatronymicF, &f, &feminine)) {
@@ -265,7 +265,7 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
     list.into_iter().map(|w| spell(&w, class, lang)).collect()
 }
 
-/// Корни записаны по-русски; здесь они приводятся к буквам нужного языка.
+/// The roots are written in Russian; here they are converted to the letters of the target language.
 fn spell(word: &str, class: Class, lang: Lang) -> String {
     let from_roots = matches!(
         class,
@@ -278,7 +278,7 @@ fn spell(word: &str, class: Class, lang: Lang) -> String {
     }
 }
 
-/// Слова, которые остаются на месте внутри имени, адреса или названия.
+/// Words that stay in place inside a name, address or title.
 const KEEP: &str = "гр гражданин гражданина гражданину гражданином гражданке гражданка гражданки гражданку гражданкой \
 громадянин громадянина громадянину громадянка громадянки громадянці грамадзянін грамадзяніна грамадзянка \
 грамадзянкі citizen cittadino cittadina пан пана пані господин господина госпожа mr mrs ms miss dr sir sig sigra signor signora signore dott avv ing prof dal del della di da de dei \
@@ -298,11 +298,11 @@ pub(crate) fn keeps(word: &str) -> bool {
 }
 
 struct Words {
-    /// (слово целиком на пяти языках: be ru uk en it)
+    /// (the whole word in five languages: be ru uk en it)
     rows: &'static [[&'static str; 5]],
 }
 
-/// Должности: основа без окончания, чтобы падеж перенёсся с оригинала.
+/// Job titles: the stem without the ending, so that the case carries over from the original.
 const POSITIONS: Words = Words {
     rows: &[
         ["каардынатар", "координатор", "координатор", "coordinator", "coordinatore"],
@@ -327,7 +327,7 @@ const ORGS: Words = Words {
     ],
 };
 
-/// Числа прописью: значение и запись.
+/// Numbers in words: value and spelling.
 const NUMBERS: [(u32, [&str; 5]); 6] = [
     (
         347,
@@ -425,7 +425,7 @@ fn column(lang: Lang) -> usize {
     }
 }
 
-/// Как мок из словаря может быть переведён: все пять языков.
+/// How a mock from the dictionary may be translated: all five languages.
 pub fn translations(mock: &str) -> Vec<&'static str> {
     let m = mock.to_lowercase();
     let bare = m.trim_matches(|c: char| !c.is_alphanumeric());
@@ -445,16 +445,16 @@ pub struct Mocker {
     lang: Lang,
     rng: Rng,
     days: i64,
-    /// Готовые замены: один оригинал — один мок.
+    /// Ready replacements: one original, one mock.
     done: BTreeMap<(Kind, String), String>,
-    /// Основа оригинала → основа мока.
+    /// Stem of the original → stem of the mock.
     stems: BTreeMap<String, String>,
-    /// Склонение, подмеченное по всем формам слова в документе.
+    /// The declension inferred from all forms of the word in the document.
     classes: BTreeMap<String, Class>,
     initials: BTreeMap<char, char>,
     used: BTreeSet<String>,
     used_skeletons: BTreeSet<String>,
-    /// Слова оригинала: мок не должен с ними совпасть.
+    /// Words of the original: a mock must not match them.
     taken: BTreeSet<String>,
     counter: usize,
 }
@@ -463,7 +463,7 @@ impl Mocker {
     pub fn new(lang: Lang, seed: u64, document: &str) -> Self {
         let mut rng = Rng::new(seed);
         let sign = if rng.below(2) == 0 { -1 } else { 1 };
-        // Не кратно неделе и месяцу; порядок событий сохраняется, потому что сдвиг один на весь документ.
+        // Not a multiple of a week or month; event order is kept because the whole document has one shift.
         let days = sign * (47 + rng.below(280) as i64);
         let taken: BTreeSet<String> = document
             .split(|c: char| !c.is_alphabetic())
@@ -486,7 +486,7 @@ impl Mocker {
         }
     }
 
-    /// Смотрит на все имена заранее: по одному «Шульга» склонение не понять, по «Шульгой» видно.
+    /// Looks at all names in advance: «Шульга» alone does not reveal the declension, «Шульгой» does.
     pub fn learn(&mut self, surfaces: &[(Kind, String)]) {
         for (kind, s) in surfaces {
             if !matches!(kind, Kind::Person | Kind::City | Kind::Address | Kind::Org) {
@@ -497,7 +497,7 @@ impl Mocker {
                     continue;
                 }
                 let (class, stem, ending) = split(w, *kind == Kind::Person && (i > 0 || known_name(w).is_some()));
-                // «-ой» и «-ом» говорят о склонении точнее, чем «-а» и «-у».
+                // «-ой» and «-ом» tell the declension more precisely than «-а» and «-у».
                 let sure = ending.chars().count() >= 2 || ending == "ь";
                 match self.classes.get(&stem) {
                     Some(_) if !sure => {}
@@ -546,7 +546,7 @@ impl Mocker {
                     format!("https://example.org/{}", self.counter)
                 }
             };
-            // Имена собираются из уже уникальных слов, а числа сверяем целиком.
+            // Names are built from words that are already unique; numbers are compared whole.
             if mock != original && (is_wordy(kind) || self.used.insert(mock.clone())) {
                 break;
             }
@@ -557,7 +557,7 @@ impl Mocker {
 
     fn fresh(&mut self, class: Class, avoid: &str) -> String {
         let list = pool(class, self.lang);
-        // Сначала простые слова, потом с приставками: «Дубров» лучше, чем «Поддубров».
+        // Simple words first, then prefixed ones: «Дубров» is better than «Поддубров».
         let plain = list.len().min(ROOTS.len());
         let start = self.rng.below(plain);
         let order: Vec<&String> = list[..plain].iter().cycle().skip(start).take(plain).chain(&list[plain..]).collect();
@@ -591,7 +591,7 @@ impl Mocker {
         }
         let (guess, mut stem, mut ending) = split(word, given);
         let mut class = guess;
-        // Другая форма того же слова уже встречалась с более длинной или короткой основой.
+        // Another form of the same word was already seen with a longer or shorter stem.
         let lower = word.to_lowercase();
         if !self.stems.contains_key(&stem)
             && let Some(known) = self
@@ -654,7 +654,7 @@ impl Mocker {
                 continue;
             }
             if count == 1 {
-                let c = piece.chars().next().expect("одна буква");
+                let c = piece.chars().next().expect("one letter");
                 out.push(if c.is_uppercase() { self.initial(c) } else { c });
                 continue;
             }
@@ -666,7 +666,7 @@ impl Mocker {
             };
             let given = has_surname && index > 0 || known_name(piece).is_some();
             let mock = self.word(piece, given, class);
-            // Инициалы одного человека должны совпасть с его новым именем.
+            // One person's initials must match their new name.
             if given || first_latin {
                 let (a, b) = (piece.chars().next(), mock.chars().next());
                 if let (Some(a), Some(b)) = (a, b) {
@@ -679,14 +679,14 @@ impl Mocker {
         out
     }
 
-    /// Города, улицы, прочие имена: меняются слова с большой буквы.
+    /// Cities, streets, other names: words with a capital letter change.
     fn proper(&mut self, original: &str) -> String {
         let mut out = String::new();
         let mut changed = false;
         let parts = pieces(original);
         for (i, piece) in parts.iter().enumerate() {
             let upper = piece.chars().next().is_some_and(char::is_uppercase);
-            // Буквы вплотную к цифрам — это код («BS1 6QT»), а не слово.
+            // Letters right next to digits are a code ("BS1 6QT"), not a word.
             let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
             let code =
                 i > 0 && digit(parts[i - 1].chars().last()) || digit(parts.get(i + 1).and_then(|p| p.chars().next()));
@@ -701,7 +701,7 @@ impl Mocker {
             }
         }
         if !changed && !original.chars().any(|c| c.is_ascii_digit()) {
-            // Название со строчной буквы: всё равно меняем первое значимое слово.
+            // A name in lower case: change the first significant word anyway.
             if let Some(w) = name_words(original).into_iter().find(|w| w.chars().count() > 3 && !keeps(w)) {
                 let m = self.word(w, false, Class::LatinWord);
                 return original.replacen(w, &m, 1);
@@ -726,7 +726,7 @@ impl Mocker {
         }
         let latin = !original.chars().any(is_cyrillic);
         if latin {
-            // Остаётся только форма собственности в самом конце; всё до неё меняется целиком.
+            // Only the legal form at the very end stays; everything before it is replaced whole.
             let tail = legal_form(original);
             let head = &original[..original.len() - tail.len()];
             let first = name_words(head).first().is_some_and(|w| !keeps(w));
@@ -744,7 +744,7 @@ impl Mocker {
     fn org_name(&mut self) -> String {
         let n = ORGS.rows.len();
         let start = self.rng.below(n);
-        // Слово названия не должно встречаться в документе ни в каком падеже.
+        // A word of the name must not occur in the document in any case.
         let clear = |name: &str| {
             name_words(name).into_iter().filter(|w| w.chars().count() >= 4).all(|w| {
                 let stem = split(w, false).1;
@@ -775,7 +775,7 @@ impl Mocker {
         if !self.lang.is_slavic() {
             return like_case_latin(original, word);
         }
-        // Главное слово идёт после прилагательных: «галоўнага бухгалтара».
+        // The main word comes after the adjectives: «галоўнага бухгалтара».
         let adjective = |w: &str| {
             ["ый", "ий", "ой", "ая", "ого", "его", "ому", "ему", "ым", "ага", "аму", "ої", "ою", "ую", "ім", "им"]
                 .iter()
@@ -794,7 +794,7 @@ impl Mocker {
 
     fn date(&mut self, original: &str) -> String {
         if !written_dates(original).is_empty() {
-            // Дата прописью (хотя бы частью) становится обычной: иначе часть слов осталась бы настоящей.
+            // A date in words (even partly) becomes an ordinary one: otherwise some of the words would stay real.
             let year = 1990 + self.rng.below(35) as i32;
             let date = Date {
                 day: Some(1 + self.rng.below(28) as u32),
@@ -805,7 +805,7 @@ impl Mocker {
         }
         let found = dates(original);
         if !found.is_empty() {
-            // Вне самих дат в находку могли попасть номера и имена: меняем и их.
+            // Numbers and names outside the dates may have got into the finding: change them too.
             let mut out = String::new();
             let mut pos = 0;
             for d in &found {
@@ -823,7 +823,7 @@ impl Mocker {
         if original.chars().any(|c| c.is_ascii_digit()) {
             return self.digits(original, false);
         }
-        // Срок прописью и дата прописью: различаем по названию месяца или слову «год».
+        // A term in words and a date in words are told apart by a month name or the word «год».
         let lower = original.to_lowercase();
         let is_date = ["год", "рок", "лют", "мая", "жніўн", "січ", "of ", "duemila", "тысяч", "тисяч"]
             .iter()
@@ -864,7 +864,7 @@ impl Mocker {
         let mut prev_digit = false;
         for (i, c) in original.char_indices() {
             if let Some(d) = c.to_digit(10) {
-                // Ведущая цифра не становится нулём, ведущий ноль остаётся.
+                // The leading digit does not become zero; a leading zero stays.
                 let new = if prev_digit {
                     self.rng.below(10)
                 } else if d == 0 {
@@ -876,7 +876,7 @@ impl Mocker {
                 prev_digit = true;
             } else {
                 prev_digit = prev_digit && !c.is_alphabetic();
-                // Две буквы страны в начале IBAN остаются: они задают вид номера.
+                // The two country letters at the start of an IBAN stay: they set the number's format.
                 let country = original.len() > 14 && i < 2;
                 if letters && c.is_ascii_uppercase() && !country {
                     out.push(char::from(b"ABCEHKMPTX"[self.rng.below(10)]));
@@ -889,10 +889,10 @@ impl Mocker {
     }
 }
 
-/// Форма собственности в конце латинского названия вместе с пробелом или запятой перед ней.
+/// The legal form at the end of a Latin name, with the space or comma before it.
 fn legal_form(org: &str) -> &str {
     static FORM: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i),?\s+(?:ltd|limited|llp|llc|plc|inc|corp|gmbh|ag|s\.?\s?r\.?\s?l|s\.?\s?p\.?\s?a|s\.?\s?n\.?\s?c|s\.?\s?a\.?\s?s)\.?$").expect("верное правило")
+        Regex::new(r"(?i),?\s+(?:ltd|limited|llp|llc|plc|inc|corp|gmbh|ag|s\.?\s?r\.?\s?l|s\.?\s?p\.?\s?a|s\.?\s?n\.?\s?c|s\.?\s?a\.?\s?s)\.?$").expect("valid rule")
     });
     FORM.find(org).map_or("", |m| m.as_str())
 }
@@ -922,11 +922,11 @@ fn like_case_latin(sample: &str, word: &str) -> String {
     }
 }
 
-/// Приставляет окончание с поправкой на правописание.
+/// Adds an ending, adjusted for spelling rules.
 pub(crate) fn join(mock: &str, ending: &str, original_stem: &str, lang: Lang) -> String {
     let last = mock.chars().last().unwrap_or(' ');
     let mut stem = mock.to_string();
-    // Белорусское в/ў на конце основы — как в оригинале.
+    // Belarusian в/ў at the end of the stem follows the original.
     if original_stem.ends_with('ў') && last == 'в' {
         stem.pop();
         stem.push('ў');
@@ -949,7 +949,7 @@ pub(crate) fn name_words(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Делит на слова и всё, что между ними, ничего не теряя.
+/// Splits into words and everything between them, losing nothing.
 pub(crate) fn pieces(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -1052,7 +1052,7 @@ mod tests {
                     };
                     let mock = m.mock(kind, value);
                     assert_ne!(mock, value);
-                    assert_eq!(mock, m.mock(kind, value), "один оригинал — один мок");
+                    assert_eq!(mock, m.mock(kind, value), "one original, one mock");
                     if matches!(kind, Kind::Person | Kind::City | Kind::Address) {
                         for w in name_words(value).into_iter().filter(|w| !keeps(w) && w.chars().count() > 3) {
                             assert!(!mock.contains(w), "{value} → {mock}");

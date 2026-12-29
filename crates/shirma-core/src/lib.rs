@@ -14,5 +14,6 @@ pub mod pdf;
 pub mod restore;
 pub mod rules;
 pub mod sanitize;
+pub mod texts;
 pub mod vault;
 pub mod xml;

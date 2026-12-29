@@ -1,6 +1,6 @@
-//! Весь путь пользователя без окна: команды на входе, готовые для показа данные на выходе.
+//! The whole user journey without a window: commands in, ready-to-show data out.
 //!
-//! Окно ничего не решает само, поэтому путь целиком проверяется тестами.
+//! The window decides nothing itself, so tests cover the whole journey.
 
 use crate::detect::{self, FindError, Finder, is_capitalised, locate, stem, words};
 use crate::docx::{Package, Paragraph};
@@ -12,6 +12,7 @@ use crate::ocr::{self, Eyes};
 use crate::pdf::{self, PdfError, Quality};
 use crate::restore::{self, Mode, Phrases, Source};
 use crate::rules::{Finding, Kind, overlaps};
+use crate::texts;
 use crate::vault::{Case, Review, Vault};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -22,15 +23,15 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// Сообщение для человека: что случилось и что делать.
+/// A message for a person: what happened and what to do.
 type Answer = Result<Value, String>;
 
-/// Модель: ищет данные и переводит короткие слова вроде должностей.
+/// The model: finds data and translates short words such as job titles.
 pub trait Mind: Finder + Phrases + Send {}
 impl<T: Finder + Phrases + Send> Mind for T {}
 pub type Wake = Box<dyn Fn() -> Result<Box<dyn Mind>, FindError> + Send>;
 
-/// Сколько держать модель в памяти без дела.
+/// How long an idle model stays in memory.
 const IDLE: Duration = Duration::from_secs(300);
 
 pub struct Desk {
@@ -44,9 +45,9 @@ pub struct Desk {
 struct Shared {
     status: Mutex<Status>,
     cancel: AtomicBool,
-    /// Дело читают, меняют и пишут под этим замком: иначе поздняя запись вернула бы старые отметки.
+    /// A case is read, changed and written under this lock; otherwise a late write would bring old marks back.
     edit: Mutex<()>,
-    /// Правки, которые можно отменить, и перевод, который ждёт проверки.
+    /// Edits that can be undone, and a translation waiting for review.
     history: Mutex<Vec<(String, Review)>>,
     translated: Mutex<Option<(String, Vec<u8>)>>,
 }
@@ -69,19 +70,13 @@ enum Job {
     Match { data: Vec<u8>, case: Option<String> },
 }
 
-const NO_MODEL: &str =
-    "Не получилось запустить помощника внутри программы. Перезагрузите компьютер и попробуйте ещё раз.";
-const NOT_WORD: &str = "Этот файл не открывается как документ Word. Откройте его в Word, сохраните как «Документ Word (.docx)» и выберите снова.";
-const NOT_SAVED: &str = "Не получилось сохранить файл. Проверьте, есть ли место на диске, и попробуйте ещё раз.";
-const GONE: &str = "Этот документ не нашёлся. Вернитесь в начало и откройте его заново.";
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Desk {
     pub fn new(data: &Path, documents: &Path, pdfium: &Path, wake: Wake) -> Result<Self, String> {
-        let vault = Arc::new(Vault::open(data).map_err(|e| format!("Не получилось открыть папку программы: {e}."))?);
+        let vault = Arc::new(Vault::open(data).map_err(|e| texts::no_folder(&e.to_string()))?);
         let shared = Arc::new(Shared::default());
         let (jobs, queue) = mpsc::channel();
         let worker = Worker {
@@ -91,15 +86,15 @@ impl Desk {
             wake,
             mind: None,
         };
-        // Один постоянный поток: модель привязана к потоку, который её запустил.
+        // One permanent thread: the model is tied to the thread that started it.
         std::thread::Builder::new()
             .name("shirma-worker".into())
             .spawn(move || worker.run(&queue))
-            .map_err(|_| "Не хватает памяти. Закройте другие программы и попробуйте ещё раз.".to_string())?;
+            .map_err(|_| texts::NO_MEMORY.to_string())?;
         Ok(Self { vault, documents: documents.to_path_buf(), jobs, shared })
     }
 
-    /// Единственный вход для окна.
+    /// The only entry point for the window.
     pub fn call(&self, command: &str, args: &Value) -> Answer {
         let text = |k: &str| args[k].as_str().unwrap_or_default().to_string();
         let number = |k: &str| args[k].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
@@ -115,54 +110,53 @@ impl Desk {
             "show" => self.change(&text("id"), |ps, r| unhide(ps, r, number("paragraph"), number("from"))),
             "hide" => self.change(&text("id"), |ps, r| mark(ps, r, number("paragraph"), number("from"), number("to"))),
             "keep" => self.change(&text("id"), |ps, r| keep(ps, r, number("paragraph"), number("from"))),
+            "hide_all" => self.change(&text("id"), hide_all),
             "keep_all" => self.change(&text("id"), |_, r| r.doubts.clear()),
             "checked" => self.change(&text("id"), |_, r| r.unchecked.clear()),
             "undo" => self.undo(&text("id")),
             "save" => self.save(&text("id")),
-            "request" => Ok(json!(request(&text("to")))),
+            "request" => Ok(json!(texts::request(&text("to")))),
             "translated" => {
-                let data = std::fs::read(text("path")).map_err(|_| {
-                    "Файл не открывается. Если он открыт в Word, закройте его и попробуйте ещё раз.".to_string()
-                })?;
+                let data = std::fs::read(text("path")).map_err(|_| texts::LOCKED.to_string())?;
                 self.translated(data, args)
             }
             "pasted" => {
                 let pasted = text("text");
                 if pasted.trim().is_empty() {
-                    return Err("Вставьте сюда текст перевода.".into());
+                    return Err(texts::EMPTY_PASTE.into());
                 }
                 let lines: Vec<&str> = pasted.lines().filter(|l| !l.trim().is_empty()).collect();
-                let data = Package::plain(&lines).write().map_err(|_| NOT_SAVED.to_string())?;
+                let data = Package::plain(&lines).write().map_err(|_| texts::NOT_SAVED.to_string())?;
                 self.translated(data, args)
             }
             "spellings" => self.spellings(&text("id")),
             "spell" => self.spell(&text("id"), number("index"), &text("text")),
             "finish" => self.finish(&text("id")),
             "delete" => {
-                self.vault.delete(&text("id")).map_err(|_| GONE.to_string())?;
+                self.vault.delete(&text("id")).map_err(|_| texts::GONE.to_string())?;
                 self.home()
             }
-            _ => Err("Неизвестная команда.".into()),
+            _ => Err(texts::UNKNOWN_COMMAND.into()),
         }
     }
 
     fn case(&self, id: &str) -> Result<Case, String> {
-        self.vault.case(id).map_err(|_| GONE.to_string())
+        self.vault.case(id).map_err(|_| texts::GONE.to_string())
     }
 
     fn document(&self, id: &str) -> Result<(Package, Vec<Paragraph>), String> {
-        let data = self.vault.document(id).map_err(|_| GONE.to_string())?;
-        let package = Package::read(&data).map_err(|_| GONE.to_string())?;
-        let paragraphs = package.paragraphs().map_err(|_| GONE.to_string())?;
+        let data = self.vault.document(id).map_err(|_| texts::GONE.to_string())?;
+        let package = Package::read(&data).map_err(|_| texts::GONE.to_string())?;
+        let paragraphs = package.paragraphs().map_err(|_| texts::GONE.to_string())?;
         Ok((package, paragraphs))
     }
 
     fn update(&self, id: &str, case: &Case) -> Result<(), String> {
-        self.vault.update(id, case).map_err(|_| NOT_SAVED.to_string())
+        self.vault.update(id, case).map_err(|_| texts::NOT_SAVED.to_string())
     }
 
     fn home(&self) -> Answer {
-        let list = self.vault.list().map_err(|_| GONE.to_string())?;
+        let list = self.vault.list().map_err(|_| texts::GONE.to_string())?;
         let cases: Vec<Value> = list
             .into_iter()
             .map(|(id, c)| {
@@ -180,12 +174,12 @@ impl Desk {
     fn start(&self, step: &'static str, job: Job) -> Answer {
         let mut status = lock(&self.shared.status);
         if matches!(*status, Status::Working { .. }) {
-            return Err("Подождите, программа ещё занята предыдущим документом.".into());
+            return Err(texts::BUSY.into());
         }
         *status = Status::Working { step, page: 0, pages: 0 };
         drop(status);
         self.shared.cancel.store(false, Ordering::Relaxed);
-        self.jobs.send(job).map_err(|_| NO_MODEL.to_string())?;
+        self.jobs.send(job).map_err(|_| texts::NO_MODEL.to_string())?;
         Ok(Value::Null)
     }
 
@@ -193,7 +187,7 @@ impl Desk {
         let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match extension.as_str() {
             "docx" | "pdf" => self.start("reading", Job::Read(path.to_path_buf())),
-            _ => Err(NOT_WORD.into()),
+            _ => Err(texts::NOT_WORD.into()),
         }
     }
 
@@ -208,7 +202,7 @@ impl Desk {
         }
     }
 
-    // ------------------------------------------------------------ проверка
+    // ------------------------------------------------------------ review
 
     fn review(&self, id: &str) -> Answer {
         let case = self.case(id)?;
@@ -256,7 +250,7 @@ impl Desk {
         let before = case.review.clone();
         edit(&ps, &mut case.review);
         if case.review != before {
-            // Файл с моками больше не соответствует отметкам.
+            // The file with mocks no longer matches the marks.
             case.masked = None;
             case.replacements.clear();
             self.update(id, &case)?;
@@ -285,61 +279,59 @@ impl Desk {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
         if !case.review.unchecked.is_empty() {
-            return Err(
-                "Есть страницы, которые программа не смогла проверить. Прочитайте их и нажмите «Прочитано, всё в порядке».".into(),
-            );
+            return Err(texts::UNCHECKED_LEFT.into());
         }
         if !case.review.doubts.is_empty() {
-            return Err("Сначала ответьте, что делать с отмеченными местами: скрыть или оставить.".into());
+            return Err(texts::DOUBTS_LEFT.into());
         }
         let (package, ps) = self.document(id)?;
         let seed = u64::from_str_radix(id, 16).unwrap_or(0);
-        let h = hide::hide(&package, &ps, &case.review.findings, seed).map_err(|_| NOT_SAVED.to_string())?;
+        let h = hide::hide(&package, &ps, &case.review.findings, seed).map_err(|_| texts::NOT_SAVED.to_string())?;
         if !h.leaks.is_empty() {
             let places: Vec<usize> = h.leaks.iter().copied().filter(|i| *i < ps.len()).collect();
             return Ok(json!({ "leaks": places, "hidden": h.leaks.contains(&usize::MAX) }));
         }
         case.lang = h.lang;
         case.replacements = h.replacements;
-        // Сначала дело, потом файл: файл без дела было бы нечем вернуть.
+        // The case first, then the file: a file without a case could never be restored.
         self.update(id, &case)?;
-        let path = self.write("Документ для перевода", &h.file)?;
+        let path = self.write(texts::MASKED_NAME, &h.file)?;
         case.masked = Some(path.clone());
         case.finished = None;
         self.update(id, &case)?;
         Ok(json!({"path": path, "lang": case.lang.code(), "count": case.replacements.len()}))
     }
 
-    /// Пишет рядом с прошлыми файлами и никогда не затирает существующий.
-    /// Файл с моками уходит посторонним, поэтому имя у него общее: в исходном бывают фамилии.
+    /// Writes next to earlier files and never overwrites an existing one.
+    /// The file with mocks goes to outsiders, so its name is generic: the original one may contain surnames.
     fn write(&self, name: &str, data: &[u8]) -> Result<PathBuf, String> {
         use std::io::Write;
-        std::fs::create_dir_all(&self.documents).map_err(|_| NOT_SAVED.to_string())?;
+        std::fs::create_dir_all(&self.documents).map_err(|_| texts::NOT_SAVED.to_string())?;
         for n in 1..1000 {
             let suffix = if n == 1 { String::new() } else { format!(" ({n})") };
             let path = self.documents.join(format!("{name}{suffix}.docx"));
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
-                    file.write_all(data).and_then(|()| file.sync_all()).map_err(|_| NOT_SAVED.to_string())?;
+                    file.write_all(data).and_then(|()| file.sync_all()).map_err(|_| texts::NOT_SAVED.to_string())?;
                     return Ok(path);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => break,
             }
         }
-        Err(NOT_SAVED.into())
+        Err(texts::NOT_SAVED.into())
     }
 
-    // ------------------------------------------------------------ возврат
+    // ------------------------------------------------------------ restore
 
     fn translated(&self, data: Vec<u8>, args: &Value) -> Answer {
-        Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| NOT_WORD.to_string())?;
+        Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| texts::NOT_WORD.to_string())?;
         self.start("matching", Job::Match { data, case: args["id"].as_str().map(str::to_string) })
     }
 
     fn spellings(&self, id: &str) -> Answer {
         let case = self.case(id)?;
-        let (to, list) = case.spellings.as_ref().ok_or(GONE)?;
+        let (to, list) = case.spellings.as_ref().ok_or(texts::GONE)?;
         let rows: Vec<Value> = list
             .iter()
             .enumerate()
@@ -351,9 +343,9 @@ impl Desk {
     fn spell(&self, id: &str, index: usize, text: &str) -> Answer {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
-        let (_, list) = case.spellings.as_mut().ok_or(GONE)?;
+        let (_, list) = case.spellings.as_mut().ok_or(texts::GONE)?;
         if index >= list.len() || text.trim().is_empty() {
-            return Err("Это поле нельзя оставить пустым.".into());
+            return Err(texts::EMPTY_FIELD.into());
         }
         restore::correct(list, index, text.trim());
         self.update(id, &case)?;
@@ -367,15 +359,15 @@ impl Desk {
             let held = lock(&self.shared.translated);
             held.as_ref().filter(|(h, _)| h == id).map(|(_, d)| d.clone())
         };
-        let data = data.ok_or("Выберите файл с переводом ещё раз.")?;
-        let sent = Package::read(&data).map_err(|_| NOT_WORD.to_string())?;
+        let data = data.ok_or(texts::PICK_AGAIN)?;
+        let sent = Package::read(&data).map_err(|_| texts::NOT_WORD.to_string())?;
         let (package, ps) = self.document(id)?;
-        let (to, list) = case.spellings.clone().ok_or(GONE)?;
+        let (to, list) = case.spellings.clone().ok_or(texts::GONE)?;
         let source = Source { package: &package, paragraphs: &ps, replacements: &case.replacements, lang: case.lang };
-        let r = restore::restore(&source, &sent, to, &list).map_err(|_| NOT_SAVED.to_string())?;
+        let r = restore::restore(&source, &sent, to, &list).map_err(|_| texts::NOT_SAVED.to_string())?;
         let path = {
             let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
-            self.write(&format!("{base} — перевод"), &r.file)?
+            self.write(&texts::translated_name(base), &r.file)?
         };
         case.finished = Some(path.clone());
         self.update(id, &case)?;
@@ -413,14 +405,14 @@ fn name(kind: Kind) -> &'static str {
     }
 }
 
-/// Несколько слов вокруг места, чтобы человек нашёл его в документе.
+/// A few words around the place, so a person can find it in the document.
 fn near(text: &str, range: &Range<usize>) -> String {
     let start = text[..range.start].char_indices().rev().nth(30).map_or(0, |(i, _)| i);
     let end = text[range.end..].char_indices().nth(30).map_or(text.len(), |(i, _)| range.end + i);
     text[start..end].to_string()
 }
 
-/// Окно считает позиции в единицах UTF-16, ядро — в байтах.
+/// The window counts positions in UTF-16 units, the core in bytes.
 fn utf16(text: &str, byte: usize) -> usize {
     text[..byte].encode_utf16().count()
 }
@@ -452,7 +444,7 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
     if from >= to {
         return;
     }
-    // Выделено полслова — скрываем слово целиком.
+    // Half a word is selected: hide the whole word.
     let solid = |c: char| c.is_alphanumeric();
     let start = p.text[..from].char_indices().rev().take_while(|(_, c)| solid(*c)).last().map_or(from, |(i, _)| i);
     let start = if p.text[from..].starts_with(solid) { start } else { from };
@@ -472,10 +464,10 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
     for (i, p) in ps.iter().enumerate() {
         for range in locate(&p.text, value) {
             let list = &mut r.findings[i];
-            // Новая отметка поглощает те, что внутри; чужая большая остаётся.
+            // A new mark absorbs the ones inside it; a larger existing one stays.
             if let Some(f) = list.iter_mut().find(|f| f.range.start <= range.start && range.end <= f.range.end) {
-                // Имя внутри номера («48/Ромашкин-7»): мок номера сохранил бы буквы, поэтому меняем тип.
-                // Почта, ссылки, должности и слова меняются целиком, их трогать нельзя.
+                // A name inside a number («48/Ромашкин-7»): a number mock would keep the letters, so change the kind.
+                // Emails, links, job titles and words are replaced whole; leave them alone.
                 let coded = matches!(f.kind, Kind::DocNumber | Kind::Account | Kind::Number | Kind::Phone);
                 if coded && value.chars().any(char::is_alphabetic) {
                     f.kind = Kind::Other;
@@ -485,7 +477,7 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
             let mut whole = range.clone();
             let mut kind = kind;
             for f in list.iter().filter(|f| overlaps(&f.range, &range)) {
-                // Моки номеров и дат берегут буквы, поэтому их тип не наследуем: в выделенном может быть имя.
+                // Mocks of numbers and dates keep letters, so their kind is not inherited: the selection may hold a name.
                 if kind == Kind::Other && matches!(f.kind, Kind::Person | Kind::Org | Kind::City | Kind::Address) {
                     kind = f.kind;
                 }
@@ -497,7 +489,7 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
             r.doubts.retain(|(n, d)| *n != i || !overlaps(d, &whole));
         }
     }
-    // Те же слова в других падежах: скрывать ли их, спросим.
+    // The same words in other grammatical cases: ask whether to hide them.
     let stems: BTreeSet<String> = words(value)
         .into_iter()
         .map(|w| &value[w])
@@ -517,6 +509,16 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
     r.doubts.sort_by_key(|(i, d)| (*i, d.start));
 }
 
+/// Hides every place in doubt. Hiding a word may raise doubts about its other forms: they are hidden too.
+fn hide_all(ps: &[Paragraph], r: &mut Review) {
+    while let Some((i, d)) = r.doubts.first().cloned() {
+        let text = &ps[i].text;
+        mark(ps, r, i, utf16(text, d.start), utf16(text, d.end));
+        // Already inside a hidden place: nothing is left to ask about.
+        r.doubts.retain(|x| *x != (i, d.clone()));
+    }
+}
+
 fn keep(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize) {
     let Some(at) = ps.get(paragraph).and_then(|p| byte(&p.text, from)) else { return };
     let Some((_, d)) = r.doubts.iter().find(|(n, d)| *n == paragraph && d.start == at) else { return };
@@ -524,26 +526,7 @@ fn keep(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize) {
     r.doubts.retain(|(n, d)| ps[*n].text[d.clone()].to_lowercase() != value);
 }
 
-/// Готовая просьба для ChatGPT или Claude. Чем точнее сохранена структура, тем лучше вернётся вид.
-fn request(to: &str) -> String {
-    let language = match Lang::from_code(to) {
-        Some(Lang::Be) => "белорусский",
-        Some(Lang::Ru) => "русский",
-        Some(Lang::Uk) => "украинский",
-        Some(Lang::En) => "английский",
-        _ => "итальянский",
-    };
-    format!(
-        "Переведи приложенный документ Word на {language} язык. Это юридический документ, перевод должен быть точным и полным.\n\n\
-         Верни готовый файл .docx. Не создавай документ заново: открой мой файл и замени в нём текст переводом, абзац за абзацем.\n\
-         — Сохрани все абзацы и таблицы в том же порядке. Не объединяй, не разделяй и не пропускай их.\n\
-         — Не добавляй заголовков, примечаний и пояснений.\n\
-         — Имена, названия, номера, даты и суммы перенеси точно. Не исправляй их, даже если они кажутся странными или итог не сходится.\n\
-         — Имена и названия пиши одинаково во всём документе."
-    )
-}
-
-// ------------------------------------------------------------ работа с моделью
+// ------------------------------------------------------------ working with the model
 
 struct Worker {
     pdfium: PathBuf,
@@ -553,7 +536,7 @@ struct Worker {
     mind: Option<Box<dyn Mind>>,
 }
 
-/// Останавливает разметку, когда человек нажал «Отменить».
+/// Stops detection once the person presses Cancel.
 struct Cancellable<'a> {
     mind: &'a mut (dyn Mind + 'static),
     cancel: &'a AtomicBool,
@@ -563,6 +546,35 @@ impl Finder for Cancellable<'_> {
     fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError> {
         if self.cancel.load(Ordering::Relaxed) { Err(FindError::Unavailable) } else { self.mind.find(page) }
     }
+}
+
+/// A PDF turned into a Word document.
+struct Converted {
+    file: Vec<u8>,
+    /// Numbers of pages read from pictures.
+    seen: Vec<usize>,
+    /// Paragraphs of the pages that were read poorly.
+    unclear: Vec<Range<usize>>,
+}
+
+/// Which paragraphs came from this page. Letters keep their order, so counting them is enough;
+/// the margin covers page numbers and placeholders that the layout adds or drops.
+fn paragraphs_of(page: usize, letters: &[usize], paragraphs: &[usize]) -> Range<usize> {
+    const MARGIN: usize = 100;
+    let all: usize = letters.iter().sum::<usize>().max(1);
+    let scale = |n: usize| n * paragraphs.iter().sum::<usize>() / all;
+    let start: usize = letters[..page].iter().sum();
+    let (from, to) = (scale(start).saturating_sub(MARGIN), scale(start + letters[page]) + MARGIN);
+    let mut end = 0;
+    let mut range = paragraphs.len()..0;
+    for (i, n) in paragraphs.iter().enumerate() {
+        let begin = end;
+        end += n;
+        if end >= from && begin <= to {
+            range = range.start.min(i)..i + 1;
+        }
+    }
+    range
 }
 
 impl Worker {
@@ -576,7 +588,7 @@ impl Worker {
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            // Сбой на одном документе не должен останавливать программу.
+            // A failure on one document must not stop the program.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                 Job::Read(path) => self.read(&path),
                 Job::Match { data, case } => self.find_case(data, case),
@@ -586,10 +598,7 @@ impl Worker {
                 _ if cancelled => Status::Idle,
                 Ok(Ok(id)) => Status::Ready(id),
                 Ok(Err(message)) => Status::Failed(message),
-                Err(_) => Status::Failed(
-                    "С этим документом программа не справилась. Он не изменён. Попробуйте сохранить его в Word заново."
-                        .into(),
-                ),
+                Err(_) => Status::Failed(texts::CRASHED.into()),
             };
         }
     }
@@ -601,25 +610,24 @@ impl Worker {
     fn awake(&mut self) -> Result<(), String> {
         if self.mind.is_none() {
             self.step("waking", 0, 0);
-            self.mind = Some((self.wake)().map_err(|_| NO_MODEL.to_string())?);
+            self.mind = Some((self.wake)().map_err(|_| texts::NO_MODEL.to_string())?);
         }
         Ok(())
     }
 
     fn read(&mut self, path: &Path) -> Result<String, String> {
-        let data = std::fs::read(path).map_err(|_| {
-            "Файл не открывается. Если он открыт в Word, закройте его и попробуйте ещё раз.".to_string()
-        })?;
-        // PDF сразу становится документом Word, дальше путь один и тот же.
+        let data = std::fs::read(path).map_err(|_| texts::LOCKED.to_string())?;
+        // A PDF becomes a Word document at once; from there the path is the same.
         let pdf = data.starts_with(b"%PDF") || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        let (data, seen) = if pdf { self.convert_pdf(&data)? } else { (data, vec![]) };
-        let ps = Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| NOT_WORD.to_string())?;
+        let Converted { file: data, seen, unclear } =
+            if pdf { self.convert_pdf(&data)? } else { Converted { file: data, seen: vec![], unclear: vec![] } };
+        let ps = Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| texts::NOT_WORD.to_string())?;
         if ps.iter().all(|p| p.text.trim().is_empty()) {
-            return Err("В этом документе нет текста. Возможно, внутри только картинка. Сохраните документ как PDF и откройте его.".into());
+            return Err(texts::NO_TEXT.into());
         }
         self.awake()?;
         let shared = Arc::clone(&self.shared);
-        let mind = self.mind.as_deref_mut().ok_or(NO_MODEL)?;
+        let mind = self.mind.as_deref_mut().ok_or(texts::NO_MODEL)?;
         let mut finder = Cancellable { mind, cancel: &shared.cancel };
         let d = detect::detect(&ps, &mut finder, |page, pages| {
             *lock(&shared.status) = Status::Working { step: "reading", page, pages };
@@ -629,7 +637,7 @@ impl Worker {
         }
         let all = detect::pages(&ps).len();
         if all > 0 && d.unchecked_pages.len() == all {
-            // Ни одной страницы: скорее всего, модель упала. В следующий раз запустим заново.
+            // Not a single page: the model has most likely crashed. Start it afresh next time.
             self.mind = None;
         }
         let whole = ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
@@ -638,41 +646,47 @@ impl Worker {
             created: now,
             title: path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             lang: Lang::detect(&whole),
-            review: Review { findings: d.findings, doubts: d.doubts, unchecked: d.unchecked_pages },
+            // A poorly read page is not checked until a person has read it: saving waits for that.
+            review: Review { findings: d.findings, doubts: d.doubts, unchecked: [d.unchecked_pages, unclear].concat() },
             seen,
             replacements: vec![],
             spellings: None,
             masked: None,
             finished: None,
         };
-        self.vault.add(&case, &data).map_err(|_| NOT_SAVED.to_string())
+        self.vault.add(&case, &data).map_err(|_| texts::NOT_SAVED.to_string())
     }
 
-    /// Документ Word и номера страниц, прочитанных с картинки.
-    fn convert_pdf(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<usize>), String> {
+    fn convert_pdf(&self, data: &[u8]) -> Result<Converted, String> {
         let mut eyes = None;
-        let mut blurred = false;
+        // One entry per page read from a picture: can a person rely on it?
+        let mut clear = Vec::new();
         let see = |picture: &ocr::Picture, page: &mut pdf::Page| {
-            // Распознавание загружаем, только если встретился скан.
+            // Load recognition only when a scan turns up.
             let eyes = eyes.get_or_insert_with(|| Eyes::open(self.pdfium.parent().unwrap_or(Path::new(""))));
-            if let Some(sure) = eyes.as_mut().and_then(|e| e.read(picture, page)) {
-                blurred |= !page.glyphs.is_empty() && sure < ocr::CLEAR;
+            let images = std::mem::take(&mut page.images);
+            let Some(sure) = eyes.as_mut().and_then(|e| e.read(picture, page)) else { return };
+            let ink = picture.data.iter().filter(|&&v| v < 110).count() * 500 > picture.data.len();
+            if page.glyphs.is_empty() && ink {
+                // Something is there but it is not readable text: leave a visible mark in the document.
+                page.images = images;
             }
+            clear.push(if page.glyphs.is_empty() { !ink } else { sure >= ocr::CLEAR });
         };
         let pages = pdf::read(&self.pdfium, data, see, |page, pages| {
             self.step("reading", page, pages);
             !self.shared.cancel.load(Ordering::Relaxed)
         })
         .map_err(|e| match e {
-            PdfError::Password => "Этот PDF закрыт паролем. Откройте его, сохраните без пароля и выберите снова.",
-            PdfError::TooLarge => "Этот PDF слишком большой. Разделите его на части и откройте их по одной.",
-            PdfError::NotPdf => "Этот файл не открывается как PDF. Возможно, он повреждён.",
-            PdfError::NoLibrary => "В программе не хватает файла для чтения PDF. Установите «Ширму» заново.",
+            PdfError::Password => texts::PDF_PASSWORD,
+            PdfError::TooLarge => texts::PDF_TOO_LARGE,
+            PdfError::NotPdf => texts::PDF_BROKEN,
+            PdfError::NoLibrary => texts::PDF_NO_LIBRARY,
         })?;
         if self.shared.cancel.load(Ordering::Relaxed) {
             return Err(String::new());
         }
-        // Нечитаемую страницу не пропускаем молча: на ней могут быть имена.
+        // Never skip an unreadable page silently: it may contain names.
         let bad: Vec<String> = pages
             .iter()
             .enumerate()
@@ -680,27 +694,34 @@ impl Worker {
             .map(|(i, _)| (i + 1).to_string())
             .collect();
         if !bad.is_empty() {
-            let shown =
-                if bad.len() > 12 { format!("{} и другие", bad[..12].join(", ")) } else { bad.join(", ") };
-            return Err(format!(
-                "Эти страницы не получилось прочитать: {shown}. Установите «Ширму» заново или попробуйте другой скан."
-            ));
+            return Err(texts::unreadable_pages(&bad));
         }
-        if blurred && pages.iter().all(|p| p.quality == Quality::Seen) && pages.iter().all(|p| p.glyphs.len() < 20) {
-            return Err(
-                "На этом скане почти ничего не разобрать. Отсканируйте документ ещё раз, крупнее и ровнее.".into()
-            );
+        let seen: Vec<usize> = (0..pages.len()).filter(|&i| pages[i].quality == Quality::Seen).collect();
+        let blurred: Vec<usize> = seen.iter().zip(&clear).filter(|(_, clear)| !**clear).map(|(i, _)| *i).collect();
+        let letters: Vec<usize> = pages.iter().map(|p| p.glyphs.len()).collect();
+        if blurred.len() == pages.len() && letters.iter().all(|n| *n < 20) {
+            return Err(texts::BLURRED.into());
         }
-        let seen = pages.iter().enumerate().filter(|(_, p)| p.quality == Quality::Seen).map(|(i, _)| i + 1).collect();
-        Ok((layout::document(&pages).write().map_err(|_| NOT_SAVED.to_string())?, seen))
+        let package = layout::document(&pages);
+        let lengths: Vec<usize> = package
+            .paragraphs()
+            .map_err(|_| texts::NOT_SAVED.to_string())?
+            .iter()
+            .map(|p| p.text.chars().filter(|c| !c.is_whitespace()).count())
+            .collect();
+        Ok(Converted {
+            file: package.write().map_err(|_| texts::NOT_SAVED.to_string())?,
+            seen: seen.iter().map(|i| i + 1).collect(),
+            unclear: blurred.iter().map(|&page| paragraphs_of(page, &letters, &lengths)).collect(),
+        })
     }
 
-    /// Узнаёт, от какого документа этот перевод, и готовит таблицу написаний.
+    /// Finds which document this translation belongs to and prepares the table of spellings.
     fn find_case(&mut self, data: Vec<u8>, chosen: Option<String>) -> Result<String, String> {
-        let sent = Package::read(&data).map_err(|_| NOT_WORD.to_string())?;
-        let to = restore::translation_language(&sent).map_err(|_| NOT_WORD.to_string())?;
+        let sent = Package::read(&data).map_err(|_| texts::NOT_WORD.to_string())?;
+        let to = restore::translation_language(&sent).map_err(|_| texts::NOT_WORD.to_string())?;
         let mut best: Option<(f32, String, Case)> = None;
-        for (id, case) in self.vault.list().map_err(|_| GONE.to_string())? {
+        for (id, case) in self.vault.list().map_err(|_| texts::GONE.to_string())? {
             if case.replacements.is_empty() || chosen.as_ref().is_some_and(|c| *c != id) {
                 continue;
             }
@@ -711,16 +732,14 @@ impl Worker {
             }
         }
         let Some((_, id, case)) = best.filter(|(score, ..)| *score >= 0.3) else {
-            return Err(
-                "Этот перевод не похож ни на один из ваших документов. Проверьте, тот ли файл вы выбрали.".into()
-            );
+            return Err(texts::STRANGER.into());
         };
         let known: BTreeSet<(Kind, String)> = case.replacements.iter().map(|r| (r.kind, r.original.clone())).collect();
         let same = case
             .spellings
             .as_ref()
             .is_some_and(|(l, list)| *l == to && list.iter().all(|s| known.contains(&(s.kind, s.original.clone()))));
-        // Человек уже правил таблицу для этого языка: его правки не теряем.
+        // The person has already edited the table for this language: keep the edits.
         if !same {
             let phrases = case.replacements.iter().any(|r| {
                 r.kind == Kind::Position
@@ -729,21 +748,18 @@ impl Worker {
             });
             let list = if phrases && case.lang != to && self.awake().is_ok() {
                 self.step("matching", 0, 0);
-                let mind = self.mind.as_deref_mut().ok_or(NO_MODEL)?;
+                let mind = self.mind.as_deref_mut().ok_or(texts::NO_MODEL)?;
                 restore::spellings(&case.replacements, case.lang, to, &mut Through(mind))
             } else {
                 restore::spellings(&case.replacements, case.lang, to, &mut restore::NoPhrases)
             };
             let _guard = lock(&self.shared.edit);
-            let mut fresh = self.vault.case(&id).map_err(|_| GONE.to_string())?;
+            let mut fresh = self.vault.case(&id).map_err(|_| texts::GONE.to_string())?;
             if fresh.replacements != case.replacements {
-                return Err(
-                    "Пока программа работала, отметки в документе изменились. Сохраните его и переведите заново."
-                        .into(),
-                );
+                return Err(texts::REVIEW_CHANGED.into());
             }
             fresh.spellings = Some((to, list));
-            self.vault.update(&id, &fresh).map_err(|_| NOT_SAVED.to_string())?;
+            self.vault.update(&id, &fresh).map_err(|_| texts::NOT_SAVED.to_string())?;
         }
         *lock(&self.shared.translated) = Some((id.clone(), data));
         Ok(id)
@@ -757,7 +773,7 @@ impl Phrases for Through<'_> {
     }
 }
 
-/// Запуск настоящей модели: сначала на видеокарте, если не вышло — на процессоре.
+/// Starts the real model: on the GPU first, on the CPU if that fails.
 pub fn wake(binary: PathBuf, model: PathBuf, device: Option<String>) -> Wake {
     Box::new(move || {
         let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8));
@@ -802,7 +818,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let desk =
-            Desk::new(&dir.join("data"), &dir.join("Ширма"), Path::new("нет.so"), Box::new(|| Ok(Box::new(Fake))))
+            Desk::new(&dir.join("data"), &dir.join("Ширма"), Path::new("missing.so"), Box::new(|| Ok(Box::new(Fake))))
                 .unwrap();
         Table { desk, dir }
     }
@@ -819,13 +835,13 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            panic!("долго");
+            panic!("timed out");
         }
         fn open(&self, lines: &[&str]) -> String {
             let path = self.dir.join("договор.docx");
             std::fs::write(&path, Package::plain(lines).write().unwrap()).unwrap();
             self.ok("open", json!({ "path": path }));
-            self.wait()["id"].as_str().expect("документ разобран").to_string()
+            self.wait()["id"].as_str().expect("document processed").to_string()
         }
     }
 
@@ -851,26 +867,36 @@ mod tests {
     ];
 
     #[test]
+    fn a_poorly_read_page_maps_to_its_paragraphs() {
+        // Three pages of 1000 letters, ten paragraphs of 100 on each.
+        assert_eq!(paragraphs_of(1, &[1000; 3], &[100; 30]), 8..22);
+        assert_eq!(paragraphs_of(0, &[1000; 3], &[100; 30]), 0..12);
+        assert_eq!(paragraphs_of(2, &[1000; 3], &[100; 30]), 18..30);
+        // Nothing was read on the middle page: the place between its neighbours is marked.
+        assert_eq!(paragraphs_of(1, &[1000, 0, 1000], &[100; 20]), 8..12);
+    }
+
+    #[test]
     fn the_whole_way_from_document_to_finished_translation() {
         let t = table("way");
         let id = t.open(&DOC);
         let review = t.ok("review", json!({ "id": id }));
-        assert_eq!(pieces(&review, "Person"), [(1, 12, "Зуев Игорь Павлович".to_string())], "позиции в UTF-16");
+        assert_eq!(pieces(&review, "Person"), [(1, 12, "Зуев Игорь Павлович".to_string())], "positions are UTF-16");
         let doubt = pieces(&review, "Doubt");
         assert_eq!(doubt.len(), 1);
-        assert!(t.desk.call("save", &json!({ "id": id })).is_err(), "сомнения не разобраны");
+        assert!(t.desk.call("save", &json!({ "id": id })).is_err(), "doubts are unresolved");
         let (p, from, text) = &doubt[0];
         let to = from + text.encode_utf16().count() as u64;
         t.ok("hide", json!({"id": id, "paragraph": p, "from": from, "to": to}));
         let saved = t.ok("save", json!({ "id": id }));
         let masked = lines(&saved["path"]);
-        assert!(!saved["path"].as_str().unwrap().contains("договор"), "имя исходного файла не раскрываем");
+        assert!(!saved["path"].as_str().unwrap().contains("договор"), "the original file name is not disclosed");
         for secret in ["Минск", "Зуев", "Ромашка", "187 500", "14.03.2024"] {
             assert!(!masked.concat().contains(secret), "{secret}: {masked:?}");
         }
         assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "waiting");
 
-        // «Перевод»: обычные слова по-итальянски, моки как есть.
+        // A "translation": ordinary words in Italian, mocks as they are.
         let sent: Vec<String> = masked
             .iter()
             .map(|l| {
@@ -898,7 +924,7 @@ mod tests {
         assert!(out[1].contains("Il venditore Zuyeu Ihar Paulavich e la ditta"), "{out:?}");
         assert!(out[2].contains("187 500 rubli"), "{out:?}");
         assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "ready");
-        // Повторное сохранение не затирает прошлый файл.
+        // Saving again does not overwrite the previous file.
         assert_ne!(t.ok("finish", json!({ "id": id }))["path"], done["path"]);
     }
 
@@ -907,16 +933,26 @@ mod tests {
         let t = table("marks");
         let id = t.open(&["Город Минск", "снова Минск и Борисов", "ещё Борисов"]);
         let r = t.ok("show", json!({"id": id, "paragraph": 0, "from": 6}));
-        assert!(pieces(&r, "City").is_empty(), "сняли в одном месте — сняли везде");
+        assert!(pieces(&r, "City").is_empty(), "unhidden in one place, unhidden everywhere");
         let r = t.ok("undo", json!({ "id": id }));
         assert_eq!((pieces(&r, "City").len(), &r["undo"]), (2, &json!(false)));
-        // Выделено полслова.
+        // Half a word is selected.
         let r = t.ok("hide", json!({"id": id, "paragraph": 2, "from": 6, "to": 8}));
         assert_eq!(pieces(&r, "Other").iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Борисов", "Борисов"]);
         assert_eq!(r["doubts"], 0);
         let id = t.open(&["фирма Ромашка", "для Ромашки"]);
         let r = t.ok("hide", json!({"id": id, "paragraph": 0, "from": 6, "to": 13}));
-        assert_eq!(pieces(&r, "Doubt").iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Ромашки"], "другой падеж");
+        assert_eq!(
+            pieces(&r, "Doubt").iter().map(|x| x.2.as_str()).collect::<Vec<_>>(),
+            ["Ромашки"],
+            "another case form"
+        );
+        t.ok("hide_all", json!({ "id": id }));
+        let review = t.desk.case(&id).unwrap().review;
+        assert!(review.doubts.is_empty() && review.findings.iter().all(|f| !f.is_empty()), "{review:?}");
+        assert!(!lines(&t.ok("save", json!({ "id": id }))["path"]).concat().contains("Ромаш"));
+        t.ok("undo", json!({ "id": id }));
+        assert_eq!(t.ok("review", json!({ "id": id }))["doubts"], 1, "one step back brings all doubts back");
         let id = t.open(&["почта zuev@romashka.by"]);
         t.ok("hide", json!({"id": id, "paragraph": 0, "from": 6, "to": 10}));
         t.ok("keep_all", json!({ "id": id }));

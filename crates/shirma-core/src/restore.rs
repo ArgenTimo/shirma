@@ -1,7 +1,7 @@
-//! Вторая половина пути: перевод с моками → перевод с настоящими данными в оформлении оригинала.
+//! Second half of the way: a translation with mocks → a translation with real data in the original's formatting.
 //!
-//! Переводчик меняет моки: пишет имена латиницей, склоняет, переставляет день и месяц. Поэтому
-//! ищем не строку, а смысл, а всё ненайденное показываем человеку.
+//! The translator changes mocks: writes names in Latin letters, inflects them, swaps day and month. So
+//! we search for the meaning, not the string, and show a person everything that was not found.
 
 use crate::detect::words;
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
@@ -16,21 +16,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// Строка таблицы «Как написать в переводе».
+/// A row of the "How to write it in the translation" table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spelling {
     pub kind: Kind,
     pub original: String,
     pub text: String,
-    /// Человек обязательно должен посмотреть: программа не уверена.
+    /// A person must look at this: the program is not sure.
     pub check: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
-    /// Текст вставлен в оформление оригинала.
+    /// The text was put into the original's formatting.
     Frame,
-    /// Структура перевода другая: данные возвращены в присланный файл.
+    /// The translation has a different structure: the data was put back into the file received.
     AsSent,
 }
 
@@ -38,13 +38,13 @@ pub enum Mode {
 pub struct Restored {
     pub file: Vec<u8>,
     pub mode: Mode,
-    /// Что не нашлось в переводе: номера замен.
+    /// What was not found in the translation: replacement numbers.
     pub missing: Vec<usize>,
-    /// Абзацы готового файла, где остались похожие на моки слова.
+    /// Paragraphs of the finished file that still have words resembling mocks.
     pub leftovers: Vec<String>,
 }
 
-/// Переводит короткие куски: должности, числа прописью. Без него остаётся вопрос человеку.
+/// Translates short pieces: job titles, numbers in words. Without it the question is left to a person.
 pub trait Phrases {
     fn translate(&mut self, text: &str, from: Lang, to: Lang) -> Option<String>;
 }
@@ -56,9 +56,9 @@ impl Phrases for NoPhrases {
     }
 }
 
-// ------------------------------------------------------------ написание
+// ------------------------------------------------------------ spelling
 
-/// Предлагает, как написать каждое данное на языке перевода.
+/// Suggests how to write each piece of data in the target language.
 pub fn spellings(replacements: &[Replacement], from: Lang, to: Lang, phrases: &mut dyn Phrases) -> Vec<Spelling> {
     let women = genders(replacements);
     let mut seen = BTreeSet::new();
@@ -91,7 +91,7 @@ fn needs_spelling(r: &Replacement) -> bool {
         || r.kind == Kind::Date && !written_dates(&r.original).is_empty()
 }
 
-/// Правка одной строки меняет те же слова в остальных: исправили фамилию один раз — исправилась везде.
+/// Editing one row changes the same words in the others: correct a surname once and it is corrected everywhere.
 pub fn correct(list: &mut [Spelling], index: usize, text: &str) {
     let old = std::mem::replace(&mut list[index].text, text.to_string());
     list[index].check = false;
@@ -113,7 +113,7 @@ pub fn correct(list: &mut [Spelling], index: usize, text: &str) {
     }
 }
 
-/// Основы фамилий, которые носят женщины. Нужны, чтобы получить именительный падеж.
+/// Stems of surnames borne by women. Needed to get the nominative case.
 fn genders(replacements: &[Replacement]) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
     for r in replacements.iter().filter(|r| r.kind == Kind::Person) {
@@ -149,10 +149,10 @@ fn genders(replacements: &[Replacement]) -> BTreeMap<String, bool> {
     out
 }
 
-/// Именительный падеж слова.
+/// The nominative case of a word.
 fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool>) -> String {
     if given && let Some((_, name)) = known_name(word) {
-        // В словаре нет «ё»; если слово и так в именительном, оставляем как написано.
+        // The dictionary has no «ё»; if the word is already in the nominative, keep it as written.
         let same = name.replace('ё', "е") == word.to_lowercase().replace('ё', "е");
         return if same { word.to_string() } else { like_case(word, name) };
     }
@@ -177,7 +177,7 @@ fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool
                 "ий"
             }
         }
-        // Без имени рядом пол неизвестен: «Советским РОВД» — мужской или средний род.
+        // With no first name nearby the gender is unknown: «Советским РОВД» is masculine or neuter.
         (Class::Adjective, None) if ["им", "ым", "ого", "ому", "ім", "ага", "аму"].contains(&ending.as_str()) => {
             if lang == Lang::Be {
                 "і"
@@ -188,7 +188,7 @@ fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool
         (Class::Ko, _) => "о",
         (Class::A, _) if ending == "я" => "я",
         (Class::A, _) => "а",
-        // Женская фамилия на согласный не склоняется, мужская в косвенном падеже теряет окончание.
+        // A woman's surname ending in a consonant is not declined; a man's loses its ending in oblique cases.
         (Class::Hard, _) => "",
         (Class::Soft, _) => "ь",
         _ => &ending,
@@ -201,7 +201,7 @@ fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool
     like_case(word, &format!("{stem}{end}"))
 }
 
-/// Пишет имя буквами другого языка.
+/// Writes a name in the letters of another language.
 fn respell(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> String {
     let mut edits = Vec::new();
     let several = name_words(text).len() > 1;
@@ -216,7 +216,7 @@ fn respell(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> 
         } else if upper && w.chars().any(is_cyrillic) {
             let given = several && index > 0 || known_name(w).is_some();
             index += 1;
-            // Название в кавычках не склоняем: «Сож-Банк» так и пишется.
+            // A name in quotes is not declined: «Сож-Банк» is written as is.
             let inside_quotes = text[..r.start].contains(['«', '“', '„', '"']);
             let base = if keeps(w) || inside_quotes || w.chars().all(char::is_uppercase) && w.chars().count() <= 4 {
                 w.to_string()
@@ -232,7 +232,7 @@ fn respell(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> 
     splice(text, edits)
 }
 
-/// Известный город на языке перевода: «Гомеля» → «Homel».
+/// A known city in the target language: «Гомеля» → "Homel".
 fn city(word: &str, from: Lang, to: Lang) -> Option<&'static str> {
     const CITIES: [[&str; 5]; 14] = [
         ["Мінск", "Минск", "Мінськ", "Minsk", "Minsk"],
@@ -260,7 +260,7 @@ fn place(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> St
         return known.to_string();
     }
     if text.chars().any(|c| c.is_ascii_digit()) || words(text).len() > 1 {
-        // Улица стоит в родительном падеже: «ул. Барыкина» → «ul. Barykina», а не «Barykin».
+        // The street is in the genitive: «ул. Барыкина» → "ul. Barykina", not "Barykin".
         return words(text).into_iter().rev().fold(text.to_string(), |mut s, r| {
             let word = &text[r.clone()];
             let new = city(word, from, to).map_or_else(|| letters(word, from, to), str::to_string);
@@ -299,7 +299,7 @@ fn between_slavic(word: &str, from: Lang, to: Lang) -> String {
     like_case(word, &new)
 }
 
-// ------------------------------------------------------------ поиск моков
+// ------------------------------------------------------------ finding mocks
 
 type Edits = Vec<(Range<usize>, String)>;
 
@@ -312,9 +312,9 @@ struct Search<'a> {
 }
 
 static NUMBER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\d(?:[\d .,'’\u{a0}\u{202f}]*\d)?").expect("верное правило"));
+    LazyLock::new(|| Regex::new(r"\d(?:[\d .,'’\u{a0}\u{202f}]*\d)?").expect("valid rule"));
 static INITIALS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:\p{Lu}[\p{Ll}]?\.[\s\u{a0}]*){1,3}").expect("верное правило"));
+    LazyLock::new(|| Regex::new(r"(?:\p{Lu}[\p{Ll}]?\.[\s\u{a0}]*){1,3}").expect("valid rule"));
 
 impl<'a> Search<'a> {
     fn new(text: &'a str, from: Lang, to: Lang) -> Self {
@@ -360,12 +360,12 @@ impl<'a> Search<'a> {
         let Some(found) = dates(self.text).into_iter().find(|d| same(&d.date) && self.free(&d.range)) else {
             return false;
         };
-        // В оригинале дата прописью: ставим её целиком, как её записал человек в таблице.
+        // The original has the date in words: insert it whole, as the person wrote it in the table.
         let written = !written_dates(&r.original).is_empty();
         let Some(original) = original.first().filter(|_| !written) else {
             let new = spelling.unwrap_or(&r.original).to_string();
             let mut range = found.range;
-            // «… 2023 року» → «… п'ятого року»: слово «року» уже есть в обоих.
+            // «… 2023 року» → «… п'ятого року»: the word «року» is already in both.
             if let Some(word) = year_word(&new).filter(|w| self.text[range.end..].starts_with(*w)) {
                 range.end += word.len();
             }
@@ -377,7 +377,7 @@ impl<'a> Search<'a> {
         true
     }
 
-    /// Число узнаём по цифрам, а разделители оставляем те, что выбрал переводчик.
+    /// A number is recognised by its digits, but the separators stay as the translator chose them.
     fn number(&mut self, r: &Replacement) -> bool {
         let key = digits(&r.mock);
         let found: Vec<Range<usize>> = NUMBER
@@ -385,7 +385,7 @@ impl<'a> Search<'a> {
             .map(|m| m.range())
             .filter(|m| self.free(m) && digits(&self.text[m.clone()]) == key)
             .collect();
-        // Слитно с буквами — это номер, а не число.
+        // Joined to letters, it is a code, not a number.
         let Some(at) = found.into_iter().find(|m| {
             let next = self.text[m.end..].chars().next();
             let prev = self.text[..m.start].chars().next_back();
@@ -397,7 +397,7 @@ impl<'a> Search<'a> {
         self.put(at, new)
     }
 
-    /// Номера и коды: сравниваем буквы и цифры, пробелы и дефисы не важны.
+    /// Numbers and codes: compare letters and digits; spaces and hyphens do not matter.
     fn code(&mut self, r: &Replacement) -> bool {
         let key = plain(&r.mock);
         if key.is_empty() {
@@ -437,7 +437,7 @@ impl<'a> Search<'a> {
         false
     }
 
-    /// Названия и должности из словаря моков: ищем любой из известных переводов целиком.
+    /// Titles and positions from the mock dictionary: look for any of the known translations as a whole.
     fn phrase(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
         let mut known: Vec<String> = translations(&r.mock).into_iter().map(str::to_string).collect();
         let quoted = inner_name(&r.mock);
@@ -446,7 +446,7 @@ impl<'a> Search<'a> {
         for k in known.into_iter().filter(|k| !k.is_empty()) {
             let Some(at) = self.find_phrase(&k) else { continue };
             let new = spelling.unwrap_or(&r.original);
-            // Кавычки и форма собственности остались в переводе, меняем только само название.
+            // The quotes and legal form stayed in the translation; only the name itself changes.
             let new = if r.kind == Kind::Org { inner_name(new) } else { new };
             let sample = &self.text[at.clone()];
             let new = if r.kind == Kind::Position { like_case(sample, new) } else { new.to_string() };
@@ -469,7 +469,7 @@ impl<'a> Search<'a> {
         }
         have.windows(want.len()).find_map(|win| {
             let same = win.iter().zip(&want).all(|((_, h), w)| {
-                // Падежное окончание у фразы может быть любым.
+                // The phrase may have any case ending.
                 let common = h.chars().zip(w.chars()).take_while(|(a, b)| a == b).count();
                 let (lh, lw) = (h.chars().count(), w.chars().count());
                 let sounds = |s: &str| skeleton(s).chars().count() >= 2;
@@ -482,13 +482,13 @@ impl<'a> Search<'a> {
         })
     }
 
-    /// Имена: ищем каждое слово мока отдельно, порядок слов в переводе может быть другим.
+    /// Names: look for each word of the mock separately; word order in the translation may differ.
     fn names(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
         let every = |s: &str| -> Vec<Range<usize>> {
             let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
             words(s)
                 .into_iter()
-                // Буквы вплотную к цифрам («BS1») — часть кода, их меняет house_numbers.
+                // Letters right next to digits ("BS1") are part of a code; house_numbers changes them.
                 .filter(|w| !digit(s[..w.start].chars().next_back()) && !digit(s[w.end..].chars().next()))
                 .collect()
         };
@@ -500,7 +500,7 @@ impl<'a> Search<'a> {
             every(s).into_iter().filter(|w| name(s, w)).map(|w| s[w].to_string()).collect()
         };
         let (mocks, originals) = (pick(&r.mock), pick(&r.original));
-        // Написание сопоставляем по месту слова: «РОВД» в оригинале служебное слово, а «ROVD» с виду имя.
+        // Match spellings by word position: «РОВД» in the original is a service word, but "ROVD" looks like a name.
         let target: Vec<String> = match spelling {
             Some(s) => {
                 let (ours, theirs) = (every(&r.original), every(s));
@@ -523,7 +523,7 @@ impl<'a> Search<'a> {
         let mut near: Option<Range<usize>> = None;
         for (i, mock) in mocks.iter().enumerate() {
             let given = i > 0 || known_name(mock).is_some();
-            // Предпочитаем место рядом с уже найденными словами того же имени.
+            // Prefer a place next to words of the same name that were already found.
             let mut options: Vec<Range<usize>> = self
                 .words
                 .iter()
@@ -614,11 +614,11 @@ impl<'a> Search<'a> {
     }
 }
 
-/// «dall'istruttore» — это предлог и слово: ищем только слово.
+/// "dall'istruttore" is a preposition and a word: look only for the word.
 fn split_articles(text: &str) -> Vec<Range<usize>> {
     const ARTICLES: [&str; 16] =
         ["l", "d", "dell", "dall", "nell", "sull", "all", "un", "quell", "c", "s", "m", "t", "coll", "д", "л"];
-    // Одна буква с апострофом — артикль только перед гласной: «L'vovič» — это отчество.
+    // One letter with an apostrophe is an article only before a vowel: "L'vovič" is a patronymic.
     let vowel = |c: char| "aeiouhàèéìòùаеёиоуэюяіїє".contains(c.to_lowercase().next().unwrap_or(c));
     words(text)
         .into_iter()
@@ -642,7 +642,7 @@ fn c_is_plus(text: &str, at: usize) -> bool {
     text[at..].starts_with('+') || !text[..at].ends_with('+')
 }
 
-/// Название без кавычек и формы собственности.
+/// The name without quotes and legal form.
 fn inner_name(org: &str) -> &str {
     const QUOTES: [char; 5] = ['«', '»', '“', '”', '"'];
     if let (Some(a), Some(b)) = (org.find(QUOTES), org.rfind(QUOTES)) {
@@ -668,7 +668,7 @@ fn digits(text: &str) -> String {
     text.chars().filter(char::is_ascii_digit).collect()
 }
 
-/// Буквы и цифры, где одинаковые на вид кириллица и латиница не различаются.
+/// Letters and digits, with look-alike Cyrillic and Latin letters treated as the same.
 fn plain(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_alphanumeric())
@@ -690,14 +690,14 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-/// Настоящее число в записи, которую выбрал переводчик: `8,878.61` вместо `8 878,61`.
+/// The real number in the format the translator chose: `8,878.61` instead of `8 878,61`.
 fn like_number(found: &str, mock: &str, original: &str) -> String {
     let separators = |s: &str| -> Vec<char> { s.chars().filter(|c| !c.is_ascii_digit()).collect() };
     if separators(found) == separators(mock) && digits(mock).len() == digits(original).len() {
-        // Вид записи не изменился.
+        // The number format has not changed.
         return original.to_string();
     }
-    // Дробная часть — один или два знака после последнего разделителя.
+    // The fractional part is one or two digits after the last separator.
     let fraction = |s: &str| {
         s.rfind(['.', ','])
             .filter(|i| s.len() - i <= 3 && s[i + 1..].chars().all(|c| c.is_ascii_digit()))
@@ -729,7 +729,7 @@ fn like_number(found: &str, mock: &str, original: &str) -> String {
     out
 }
 
-/// Одно ли это имя в разных падежах и алфавитах.
+/// Whether this is one name in different cases and alphabets.
 fn same_word(mock: &str, found: &str, given: bool) -> bool {
     if !found.chars().next().is_some_and(char::is_uppercase) || found.chars().count() < 2 {
         return false;
@@ -752,13 +752,13 @@ fn same_word(mock: &str, found: &str, given: bool) -> bool {
         return a == b;
     }
     let extra = b.chars().count().saturating_sub(a.chars().count());
-    // Итальянцы и англичане пишут «Лазарь» как Lazzaro, «Нестор» как Nestore: костяк тот же.
+    // Italian and English write «Лазарь» as Lazzaro and «Нестор» as Nestore: the skeleton is the same.
     b == a
         || b.starts_with(&a) && extra <= 2
         || a.chars().count() >= 4 && distance(&a, &b) <= 1 && a.chars().next() == b.chars().next()
 }
 
-/// Настоящее имя в том падеже, в котором переводчик поставил мок.
+/// The real name in the case in which the translator put the mock.
 fn inflect(
     original: &str,
     mock: &str,
@@ -775,7 +775,7 @@ fn inflect(
     let (class, mock_stem, _) = split(mock, given);
     let (_, stem, _) = split(&base, given);
     let f = found.to_lowercase();
-    // Окончание — то, что стоит в переводе после основы мока.
+    // The ending is whatever follows the mock's stem in the translation.
     let cut: usize = f
         .chars()
         .zip(mock_stem.chars())
@@ -793,7 +793,7 @@ fn inflect(
     like_case(&base, &join(&stem, &ending, &mock_stem, to))
 }
 
-// ------------------------------------------------------------ сборка
+// ------------------------------------------------------------ assembly
 
 pub struct Source<'a> {
     pub package: &'a Package,
@@ -802,13 +802,13 @@ pub struct Source<'a> {
     pub lang: Lang,
 }
 
-/// Язык присланного перевода.
+/// The language of the translation received.
 pub fn translation_language(translated: &Package) -> Result<Lang, DocxError> {
     let ps = translated.paragraphs()?;
     Ok(Lang::detect(&ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")))
 }
 
-/// Похож ли перевод на этот документ: доля моков, которые в нём нашлись. Помогает узнать дело.
+/// How well a translation matches this document: the share of mocks found in it. Helps to identify the case.
 pub fn likeness(source: &Source, translated: &Package) -> Result<f32, DocxError> {
     let ps = translated.paragraphs()?;
     let to = translation_language(translated)?;
@@ -835,7 +835,7 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
     let mut searches: Vec<Search> = sent.iter().map(|p| Search::new(&p.text, source.lang, to)).collect();
     let place: BTreeMap<usize, usize> = pairs.iter().copied().collect();
     let mut missing = Vec::new();
-    // Сначала то, что ищется точно; имена и короткие числа — после, чтобы не занять чужое место.
+    // First what can be found exactly; names and short numbers later, so they do not take another's place.
     let mut order: Vec<usize> = (0..source.replacements.len()).collect();
     order.sort_by_key(|i| {
         let r = &source.replacements[*i];
@@ -857,7 +857,7 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
             _ => second.push(i),
         }
     }
-    // Абзац мог уйти к соседу. Короткие числа вдали от своего места не ищем: они не уникальны.
+    // The paragraph may have moved to a neighbour. Short numbers are not searched for far away: they are not unique.
     for i in second {
         let r = &source.replacements[i];
         let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
@@ -917,7 +917,7 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
     Ok(Restored { file: out.write()?, mode, missing, leftovers })
 }
 
-/// Абзац оригинала → абзац перевода.
+/// Paragraph of the original → paragraph of the translation.
 fn align(
     ours: &[usize],
     theirs: &[usize],
@@ -930,7 +930,7 @@ fn align(
     if same_shape {
         return ours.iter().copied().zip(theirs.iter().copied()).collect();
     }
-    // Общие признаки: цифры и моки, похожая длина, таблица или нет.
+    // Common features: digits and mocks, similar length, in a table or not.
     struct Features {
         numbers: BTreeSet<String>,
         names: BTreeSet<String>,
@@ -979,20 +979,20 @@ fn align(
     out
 }
 
-/// Раскладывает новый текст по кускам старого абзаца, чтобы жирное осталось жирным.
+/// Spreads the new text over the old paragraph's runs so that bold stays bold.
 fn fit(p: &Paragraph, text: &str) -> Edits {
-    // Табуляции и разрывы строк делят абзац на поля; их менять нельзя, поэтому делим текст так же.
+    // Tabs and line breaks split a paragraph into fields; they must not change, so the text is split the same way.
     let mut fields: Vec<Vec<Range<usize>>> = vec![Vec::new()];
     for s in &p.segments {
         if s.is_fixed() {
             fields.push(Vec::new());
         } else if !s.text.is_empty() {
-            fields.last_mut().expect("есть хотя бы одно поле").push(s.text.clone());
+            fields.last_mut().expect("there is at least one field").push(s.text.clone());
         }
     }
     let mut parts: Vec<String> = text.split(['\t', '\n']).map(str::to_string).collect();
     if parts.len() != fields.len() {
-        // Переводчик потерял или добавил табуляцию: весь текст в самое большое поле.
+        // The translator lost or added a tab: all the text goes into the largest field.
         let big = (0..fields.len()).max_by_key(|i| fields[*i].iter().map(|r| r.len()).sum::<usize>()).unwrap_or(0);
         let joined = parts.join(" ");
         parts = vec![String::new(); fields.len()];
@@ -1001,7 +1001,7 @@ fn fit(p: &Paragraph, text: &str) -> Edits {
     let format = |r: &Range<usize>| p.segments.iter().find(|s| s.text == *r).map_or("", |s| s.format.as_str());
     let mut out = Vec::new();
     for (ranges, part) in fields.iter().zip(&parts) {
-        // Соседние куски одного вида — один кусок.
+        // Adjacent runs that look the same are one run.
         let mut groups: Vec<Range<usize>> = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
             match groups.last_mut() {
@@ -1026,7 +1026,7 @@ fn fit(p: &Paragraph, text: &str) -> Edits {
     out
 }
 
-/// Граница слова рядом с нужным местом; лучше та, перед которой тот же знак, что и в оригинале.
+/// A word boundary near the desired place; better one preceded by the same character as in the original.
 fn boundary(text: &str, from: usize, want: usize, before: &str) -> usize {
     let mark =
         before.trim_end().chars().next_back().filter(|c| matches!(c, ':' | '.' | ',' | ';' | ')' | '»' | '"' | '”'));
@@ -1051,7 +1051,7 @@ fn boundary(text: &str, from: usize, want: usize, before: &str) -> usize {
     best.1.max(from)
 }
 
-/// Слова, которые всё ещё похожи на моки.
+/// Words that still resemble mocks.
 fn leftovers(replacements: &[Replacement], finals: &[String]) -> Vec<String> {
     let mut mocks: BTreeSet<String> = BTreeSet::new();
     let mut originals: BTreeSet<String> = BTreeSet::new();
@@ -1107,7 +1107,7 @@ mod tests {
         package(&lines.iter().map(|l| format!("<w:r><w:t>{}</w:t></w:r>", crate::xml::escape(l))).collect::<Vec<_>>())
     }
 
-    /// Строки с разметкой `[[ТИП|текст]]` → документ и находки.
+    /// Lines with `[[TYPE|text]]` markup → a document and findings.
     fn marked(lines: &[&str]) -> (Package, Vec<Paragraph>, Vec<Vec<Finding>>) {
         let (mut texts, mut all) = (vec![], vec![]);
         for line in lines {
@@ -1205,9 +1205,9 @@ mod tests {
                     let (got, r) = cycle(&lines, seed, Lang::from_code(&code).unwrap(), |_, t| t.to_vec());
                     let missing: Vec<_> = r.missing.iter().collect();
                     for (g, p) in got.iter().zip(&ps) {
-                        assert_eq!(*g, p.text, "{code} зерно {seed}");
+                        assert_eq!(*g, p.text, "{code} seed {seed}");
                     }
-                    assert!(missing.is_empty(), "{code} зерно {seed}: {missing:?}");
+                    assert!(missing.is_empty(), "{code} seed {seed}: {missing:?}");
                     assert!(r.leftovers.is_empty(), "{:?}", r.leftovers);
                     assert_eq!(r.mode, Mode::Frame);
                 }
@@ -1215,7 +1215,7 @@ mod tests {
         }
     }
 
-    /// Имитация переводчика: имена в другой транслитерации, даты и числа по-итальянски.
+    /// Imitates a translator: names in another transliteration, dates and numbers the Italian way.
     #[test]
     fn russian_contract_comes_back_in_italian() {
         let lines = [
@@ -1249,7 +1249,7 @@ mod tests {
                 };
                 let name = m(2);
                 let short = {
-                    // «Дубровой Э.А.» → «E.A. Dubrova»
+                    // «Дубровой Э.А.» → "E.A. Dubrova"
                     let full = name.split(' ').next().unwrap().to_string();
                     let i = m(6).split_once(' ').unwrap().1.to_string();
                     format!("{} {}", latin(&i), latin(&full))
@@ -1270,20 +1270,20 @@ mod tests {
                     format!("Autenticato dall'{position} {}, {org} S.p.A.", latin(&m(10))),
                 ]
             });
-            assert!(r.missing.is_empty(), "зерно {seed}: {:?} {got:#?}", r.missing);
-            assert_eq!(got[0], "Città di Minsk, 14 marzo 2024", "зерно {seed}");
-            assert_eq!(got[1], "Il venditore Melnikova Olga Pavlovna, passaporto HB 2847561", "зерно {seed}");
-            assert_eq!(got[2], "Prezzo 187.500,50 rubli, tassa di centoventotto rubli", "зерно {seed}");
+            assert!(r.missing.is_empty(), "seed {seed}: {:?} {got:#?}", r.missing);
+            assert_eq!(got[0], "Città di Minsk, 14 marzo 2024", "seed {seed}");
+            assert_eq!(got[1], "Il venditore Melnikova Olga Pavlovna, passaporto HB 2847561", "seed {seed}");
+            assert_eq!(got[2], "Prezzo 187.500,50 rubli, tassa di centoventotto rubli", "seed {seed}");
             assert_eq!(
                 got[3], "Le chiavi sono state consegnate a O.P. Melnikova il 05/04/2024, tel. +375 29 614-73-05",
-                "зерно {seed}"
+                "seed {seed}"
             );
-            assert_eq!(got[4], "Autenticato dall'notaio R. V. Dashkevich, Sozh-Bank S.p.A.", "зерно {seed}");
+            assert_eq!(got[4], "Autenticato dall'notaio R. V. Dashkevich, Sozh-Bank S.p.A.", "seed {seed}");
             assert!(r.leftovers.is_empty(), "{:?}", r.leftovers);
         }
     }
 
-    /// Так перекраивает документ ChatGPT: таблицы, свои заголовки, другая транслитерация.
+    /// This is how ChatGPT reshapes a document: tables, its own headings, another transliteration.
     #[test]
     fn rebuilt_document_gets_exact_names_back() {
         let lines = [
@@ -1358,7 +1358,7 @@ mod tests {
         ];
         let (p, ps, found) = marked(&lines);
         let h = hide(&p, &ps, &found, 5).unwrap();
-        // Два первых абзаца слиты, третий потерян.
+        // The first two paragraphs are merged, the third is lost.
         let sent = plain_package(&[format!(
             "Citizen {}, account {}",
             to_latin(&h.replacements[0].mock, Lang::Ru),
@@ -1375,7 +1375,7 @@ mod tests {
     fn case_moves_back_in_translation_between_slavic_languages() {
         let lines = ["Выдана [[Person|Мельниковой Ольге Павловне]] на срок"];
         let (got, r) = cycle(&lines, 11, Lang::Uk, |h, _| {
-            // Переводчик поставил родительный падеж вместо дательного.
+            // The translator used the genitive instead of the dative.
             let m = &h.replacements[0].mock;
             let surname = m.split(' ').next().unwrap();
             vec![format!("Видана на ім'я {surname} {}", m.split_once(' ').unwrap().1)]

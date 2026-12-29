@@ -1,6 +1,6 @@
-//! Убирает из файла то, чего не видно на странице: автора, картинки, ссылки, вложения.
+//! Removes what is not visible on the page: author, pictures, links, attachments.
 //!
-//! Обратно ничего возвращать не нужно: готовый перевод собирается в каркас оригинала.
+//! Nothing needs to be put back: the finished translation is built on the original's frame.
 
 use crate::docx::{DocxError, Package};
 use crate::numbering;
@@ -27,7 +27,7 @@ pub fn sanitize(pkg: &mut Package) -> Result<Report, DocxError> {
             pkg.set(&name, Vec::new());
             report.embedded += 1;
         } else if name.starts_with("word/ink/") && name.ends_with(".xml") {
-            // Рукописная подпись пером.
+            // A handwritten ink signature.
             pkg.set(&name, b"<inkml:ink xmlns:inkml=\"http://www.w3.org/2003/InkML\"/>".to_vec());
             report.embedded += 1;
         } else if name.starts_with("word/") && name.ends_with(".xml") {
@@ -39,7 +39,7 @@ pub fn sanitize(pkg: &mut Package) -> Result<Report, DocxError> {
     Ok(report)
 }
 
-/// Что может остаться в файле. Незнакомая часть удаляется: проверить её мы не умеем.
+/// What may stay in the file. An unknown part is removed: we cannot check it.
 fn allowed(name: &str) -> bool {
     const EXACT: [&str; 5] =
         ["[Content_Types].xml", "_rels/.rels", "docProps/core.xml", "docProps/app.xml", "word/document.xml"];
@@ -70,7 +70,7 @@ fn allowed(name: &str) -> bool {
                     "_rels" => ends(&[".rels"]),
                     "theme" | "charts" | "diagrams" | "ink" => ends(&[".xml", ".xml.rels"]),
                     "fonts" => ends(&[".odttf", ".ttf"]),
-                    // Их содержимое стирается целиком, вид файла не важен.
+                    // Their content is erased completely, so the file type does not matter.
                     "media" | "embeddings" | "activeX" => true,
                     _ => false,
                 }
@@ -81,7 +81,7 @@ fn allowed(name: &str) -> bool {
     }
 }
 
-/// Макросы, данные форм, список людей, миниатюра, вложенные документы.
+/// Macros, form data, the list of people, the thumbnail, embedded documents.
 fn drop_parts(pkg: &mut Package) -> Result<(), DocxError> {
     let dropped = |n: &str| !allowed(n);
     let gone: Vec<String> = pkg.entries.iter().map(|e| e.name.clone()).filter(|n| dropped(n)).collect();
@@ -102,7 +102,7 @@ fn drop_parts(pkg: &mut Package) -> Result<(), DocxError> {
     })
 }
 
-/// Папка, от которой считаются пути в файле связей: `word/_rels/document.xml.rels` → `word`.
+/// The folder that paths in a relationships file are relative to: `word/_rels/document.xml.rels` → `word`.
 fn rels_base(rels: &str) -> String {
     rels.split_once("_rels/").map_or("", |(b, _)| b.trim_end_matches('/')).to_string()
 }
@@ -156,13 +156,13 @@ fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// Любая картинка → серая точка. Размер на странице задан в документе и не меняется.
+/// Any picture → a grey dot. Its size on the page is set in the document and does not change.
 fn replace_media(pkg: &mut Package, report: &mut Report) -> Result<(), DocxError> {
     let mut renamed = Vec::new();
     for e in pkg.entries.iter_mut().filter(|e| e.name.starts_with("word/media/")) {
         report.images += 1;
         e.data = GRAY_PNG.to_vec();
-        // Номер вместо имени: в имени файла тоже бывают фамилии.
+        // A number instead of the name: file names can contain surnames too.
         let new = format!("word/media/image{}.png", report.images);
         renamed.push((std::mem::replace(&mut e.name, new.clone()), new));
     }
@@ -220,7 +220,7 @@ fn clean_links(pkg: &mut Package, rel: &str, report: &mut Report) -> Result<(), 
     Ok(())
 }
 
-/// Блоки, которые удаляются целиком: связь с данными форм, рассылка, переменные, вложенный документ, шаблон.
+/// Blocks removed completely: form data bindings, mail merge, variables, embedded document, template.
 const BLOCKS: [&str; 6] = ["dataBinding", "mailMerge", "docVars", "altChunk", "printerSettings", "attachedTemplate"];
 
 fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
@@ -246,7 +246,7 @@ fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
             }
             continue;
         }
-        // Ссылка на лист и вид числа в диаграмме: в именах листов бывают имена людей.
+        // A sheet reference and number format in a chart: sheet names may contain people's names.
         if t.kind == TokenKind::Text {
             match chart_text {
                 _ if src[t.range.clone()].trim().is_empty() => {}
@@ -257,7 +257,7 @@ fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
             continue;
         }
         chart_text = match (t.kind, name) {
-            // Комментарий посреди текста не должен сбивать стирание.
+            // A comment in the middle of the text must not break the erasing.
             (TokenKind::Other, _) => chart_text,
             (TokenKind::Open, "f") => Some("f"),
             (TokenKind::Open, "formatCode") => Some("formatCode"),
@@ -284,14 +284,14 @@ fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
                 ("imagedata" | "shape" | "OLEObject", "title" | "alt") => String::new(),
                 ("textpath", "string") => "Text".to_string(),
                 ("alias" | "tag" | "helpText" | "statusText" | "default", "val") if is_text => String::new(),
-                // Поле внутри одного тега: код поля может содержать адрес или имя файла.
+                // A field inside a single tag: the field code may contain an address or a file name.
                 ("fldSimple", "instr") => safe_field(&xml::unescape(&src[r.clone()])),
                 ("listItem", "displayText" | "value") => {
                     items += 1;
                     items.to_string()
                 }
                 ("hyperlink", "tooltip") => String::new(),
-                // Имена закладок и всё остальное: в разметке кириллицы не бывает, кроме имён стилей.
+                // Bookmark names and everything else: markup never has Cyrillic, except in style names.
                 ("bookmarkStart", "name") | ("hyperlink", "anchor") if !src[r.clone()].starts_with('_') => {
                     ascii_name(&src[r.clone()])
                 }
@@ -311,7 +311,7 @@ fn clean_attributes(pkg: &mut Package, part: &str) -> Result<(), DocxError> {
     Ok(())
 }
 
-/// Комментарии и инструкции разметки: Word их не показывает, но прочитать может любой.
+/// Markup comments and instructions: Word does not show them, but anyone can read them.
 fn strip_comments(pkg: &mut Package) -> Result<(), DocxError> {
     let names: Vec<String> = pkg.entries.iter().filter(|e| !e.data.is_empty()).map(|e| e.name.clone()).collect();
     for part in names.into_iter().filter(|n| n.ends_with(".xml") || n.ends_with(".rels")) {
@@ -334,7 +334,7 @@ fn is_style(tag: &str, key: &str) -> bool {
         || matches!(key, "ascii" | "hAnsi" | "cs" | "eastAsia" | "typeface" | "font")
 }
 
-/// Одинаковое имя для одинакового исходного: ссылки на закладку продолжают работать.
+/// The same name for the same source name, so links to a bookmark keep working.
 fn ascii_name(raw: &str) -> String {
     let hash = raw.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
     format!("n{:08x}", hash as u32)

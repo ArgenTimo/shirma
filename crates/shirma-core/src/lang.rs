@@ -1,4 +1,4 @@
-//! Языки: определение, даты, транслитерация и сравнение имён в разных написаниях.
+//! Languages: detection, dates, transliteration and comparing names in different spellings.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ pub enum Lang {
 pub const LANGS: [Lang; 5] = [Lang::Be, Lang::Ru, Lang::Uk, Lang::En, Lang::It];
 
 impl Lang {
-    /// Место языка в таблицах be, ru, uk, en, it.
+    /// The language's position in the be, ru, uk, en, it tables.
     pub fn column(self) -> usize {
         match self {
             Self::Be => 0,
@@ -46,7 +46,7 @@ impl Lang {
         matches!(self, Self::Be | Self::Ru | Self::Uk)
     }
 
-    /// Язык по буквам и частым словам.
+    /// The language, judged by letters and frequent words.
     pub fn detect(text: &str) -> Self {
         let lower = text.to_lowercase();
         let count = |chars: &[char]| lower.chars().filter(|c| chars.contains(c)).count();
@@ -73,9 +73,9 @@ pub fn is_cyrillic(c: char) -> bool {
     ('\u{400}'..='\u{52f}').contains(&c)
 }
 
-// ---------------------------------------------------------------- даты
+// ---------------------------------------------------------------- dates
 
-/// Месяцы: именительный и родительный падеж. Где формы совпадают, строка повторяется.
+/// Months: nominative and genitive. Where the forms are the same, the string is repeated.
 const MONTHS: [(Lang, [(&str, &str); 12]); 5] = [
     (
         Lang::Ru,
@@ -172,7 +172,7 @@ pub struct Date {
 }
 
 impl Date {
-    /// Сдвиг на число дней. Неизвестные части остаются неизвестными.
+    /// Shifts by a number of days. Unknown parts stay unknown.
     pub fn shift(self, days: i64) -> Self {
         let n = days_from_civil(self.year.unwrap_or(2023), self.month, self.day.unwrap_or(15)) + days;
         let (y, m, d) = civil_from_days(n);
@@ -205,13 +205,13 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     ((yoe + era * 400 + i64::from(m <= 2)) as i32, m, d)
 }
 
-/// Слово «года» в конце вместе с пробелом перед ним.
+/// The word «года» at the end, with the space before it.
 pub fn year_word(text: &str) -> Option<&str> {
     let (head, last) = text.trim_end().rsplit_once(char::is_whitespace)?;
     ["года", "году", "год", "року", "рік", "годзе", "г.", "р."].contains(&last).then(|| &text[head.len()..])
 }
 
-/// Дата обычной записью: «12 марта 2023».
+/// A date in the usual form: «12 марта 2023».
 pub fn plain_date(date: Date, lang: Lang) -> String {
     let months = MONTHS.iter().find(|(l, _)| *l == lang).map_or(&MONTHS[0].1, |(_, m)| m);
     let month = months[(date.month as usize).clamp(1, 12) - 1].1;
@@ -223,7 +223,7 @@ pub fn plain_date(date: Date, lang: Lang) -> String {
     out
 }
 
-/// Дата в тексте вместе с местами её частей: так можно поменять значение, сохранив вид записи.
+/// A date in the text with the positions of its parts, so the value can change while the format stays.
 #[derive(Debug, Clone)]
 pub struct DateSpot {
     pub range: Range<usize>,
@@ -239,7 +239,7 @@ static DATE_WORDS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     names.dedup();
     let m = names.join("|");
-    let re = |p: String| Regex::new(&p).expect("верное правило");
+    let re = |p: String| Regex::new(&p).expect("valid rule");
     (
         re(format!(
             r"(?i)\b(?P<d>\d{{1,2}})(?:-?(?:го|е|st|nd|rd|th)|º|°)?[»”\x22]?\s+(?:of\s+|di\s+)?(?P<m>{m})\b(?:[,.]?\s+(?:del\s+)?(?P<y>\d{{4}}))?"
@@ -248,17 +248,16 @@ static DATE_WORDS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
         re(format!(r"(?i)\b(?P<m>{m})\s+(?P<y>\d{{4}})\b")),
     )
 });
-static DATE_DMY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?P<d>\d{1,2})[./-](?P<m>\d{1,2})[./-](?P<y>\d{4}|\d{2})\b").expect("верное правило")
-});
+static DATE_DMY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?P<d>\d{1,2})[./-](?P<m>\d{1,2})[./-](?P<y>\d{4}|\d{2})\b").expect("valid rule"));
 static DATE_YMD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})\b").expect("верное правило"));
+    LazyLock::new(|| Regex::new(r"\b(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})\b").expect("valid rule"));
 
 pub fn dates(text: &str) -> Vec<DateSpot> {
     let mut out: Vec<DateSpot> = Vec::new();
     for rule in [&DATE_WORDS.0, &DATE_WORDS.1, &DATE_WORDS.2, &*DATE_YMD, &*DATE_DMY] {
         for c in rule.captures_iter(text) {
-            let range = c.get(0).expect("совпадение есть").range();
+            let range = c.get(0).expect("there is a match").range();
             if out.iter().any(|o| o.range.start < range.end && range.start < o.range.end) {
                 continue;
             }
@@ -297,7 +296,7 @@ fn month_word_in(word: &str, lang: Lang) -> Option<u32> {
     months.iter().position(|(a, b)| a.to_lowercase() == w || b.to_lowercase() == w).map(|i| i as u32 + 1)
 }
 
-/// Язык, родительный ли падеж, номер месяца.
+/// The language, whether it is genitive, the month number.
 fn month_word(word: &str) -> Option<(Lang, bool, u32)> {
     let w = word.to_lowercase();
     for (lang, months) in &MONTHS {
@@ -314,7 +313,7 @@ fn month_word(word: &str) -> Option<(Lang, bool, u32)> {
 }
 
 impl DateSpot {
-    /// Замены внутри текста, чтобы на этом месте стояла другая дата в том же виде.
+    /// Replacements inside the text that put another date in the same format in this place.
     pub fn edits(&self, text: &str, new: Date, lang: Lang) -> Vec<(Range<usize>, String)> {
         let same_width = |r: &Range<usize>, n: u32| {
             if text[r.clone()].starts_with('0') || (r.len() == 2 && self.word.is_none()) {
@@ -329,10 +328,10 @@ impl DateSpot {
         }
         let month = match self.word {
             Some((guess, genitive)) => {
-                // «Мая» есть и в русском, и в белорусском: решает язык документа.
+                // «Мая» exists in both Russian and Belarusian: the document's language decides.
                 let here = month_word_in(&text[self.month.clone()], lang).is_some();
                 let lang = if here { lang } else { guess };
-                let table = &MONTHS.iter().find(|(l, _)| *l == lang).expect("язык из таблицы").1;
+                let table = &MONTHS.iter().find(|(l, _)| *l == lang).expect("a language from the table").1;
                 let pair = table[new.month as usize - 1];
                 like_case(&text[self.month.clone()], if genitive { pair.1 } else { pair.0 })
             }
@@ -346,7 +345,7 @@ impl DateSpot {
     }
 }
 
-/// Повторяет вид букв образца: ВСЕ ЗАГЛАВНЫЕ, С заглавной или строчные.
+/// Repeats the sample's letter case: ALL CAPITALS, Capitalised or lower case.
 pub fn like_case(sample: &str, word: &str) -> String {
     let mut letters = sample.chars().filter(|c| c.is_alphabetic());
     let first_upper = letters.next().is_some_and(char::is_uppercase);
@@ -363,9 +362,9 @@ pub fn like_case(sample: &str, word: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------- написание латиницей
+// ---------------------------------------------------------------- Latin spelling
 
-/// Транслитерация, как в паспортах: русская ИКАО, белорусская и украинская своя.
+/// Transliteration as in passports: ICAO for Russian, their own systems for Belarusian and Ukrainian.
 pub fn to_latin(text: &str, lang: Lang) -> String {
     let mut out = String::new();
     let mut word_start = true;
@@ -446,7 +445,7 @@ pub fn to_latin(text: &str, lang: Lang) -> String {
     out
 }
 
-/// Приблизительная запись латинского имени кириллицей. Человек её всегда проверяет.
+/// An approximate Cyrillic spelling of a Latin name. A person always checks it.
 pub fn to_cyrillic(text: &str, lang: Lang) -> String {
     let i = if lang == Lang::Ru { "и" } else { "і" };
     let pairs: [(&str, &str); 44] = [
@@ -549,13 +548,13 @@ fn plain_latin(c: char) -> char {
     }
 }
 
-/// Костяк слова из согласных: одинаков у «Ковалёвой», «Kovaleva», «Kavaliova».
+/// The consonant skeleton of a word: the same for «Ковалёвой», "Kovaleva", "Kavaliova".
 pub fn skeleton(word: &str) -> String {
     let lower: String = word.to_lowercase();
     let latin = if lower.chars().any(is_cyrillic) { to_latin(&lower, Lang::Ru) } else { lower };
     let latin = latin.replace('š', "sh").replace('č', "ch").replace('ž', "zh");
     let latin: String = latin.chars().map(plain_latin).collect();
-    // Порядок важен: длинные сочетания раньше.
+    // The order matters: longer combinations come first.
     let steps = [
         ("shch", "s"),
         ("sch", "s"),
@@ -581,11 +580,11 @@ pub fn skeleton(word: &str) -> String {
     }
     let mut out = String::new();
     for c in s.chars() {
-        // У первой гласной важно, что она есть, а не какая.
+        // For the first vowel it matters that it is there, not which one it is.
         let c = match c {
             'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'j' if out.is_empty() => 'a',
             'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'j' => continue,
-            // «Elisa» по-русски «Элиза».
+            // "Elisa" is «Элиза» in Russian.
             'z' => 's',
             c if c.is_alphanumeric() => c,
             _ => continue,

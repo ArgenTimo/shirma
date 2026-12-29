@@ -1,10 +1,10 @@
-# Открытые вопросы
+# Open questions
 
-| Вопрос | Кто решает | До |
+| Question | Who decides | By |
 |---|---|---|
-| Правила транслитерации по умолчанию: паспортные каждой страны? | пользовательница | M3-T3 |
-| Лицензия репозитория | владелец | публикация |
+| Default transliteration rules: each country's passport rules? | the user | M3-T3 |
+| Repository licence | owner | publication |
 
-## Решено
+## Resolved
 
-- Номера и даты законов не скрываем (ответ владельца, 29.12.2026).
+- We do not hide the numbers and dates of laws (owner's answer, 29.12.2026).

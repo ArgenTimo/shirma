@@ -1,4 +1,4 @@
-//! Полнота поиска на выдуманных документах с разметкой `[[ТИП|текст]]`.
+//! Recall on invented documents marked up as `[[KIND|text]]`.
 
 use crate::Result;
 use shirma_core::detect::detect;
@@ -34,7 +34,7 @@ pub fn run(path: &str, only: &[&str]) -> Result<()> {
                         .char_indices()
                         .map(|(k, c)| if c.is_alphanumeric() && hidden(r.start + k) { '·' } else { c })
                         .collect();
-                    println!("   открыто: {left}");
+                    println!("   visible: {left}");
                 }
                 if !open {
                     hit += 1;
@@ -42,7 +42,7 @@ pub fn run(path: &str, only: &[&str]) -> Result<()> {
                 }
                 let noticed = d.doubts.iter().any(|(n, w)| *n == i && w.start < r.end && r.start < w.end);
                 doubted += usize::from(noticed);
-                missed.push(format!("{kind}:{}{}", &p.text[r.clone()], if noticed { " (показано)" } else { "" }));
+                missed.push(format!("{kind}:{}{}", &p.text[r.clone()], if noticed { " (shown)" } else { "" }));
             }
             for f in &d.findings[i] {
                 if !gold.iter().any(|(_, r)| r.start < f.range.end && f.range.start < r.end) {
@@ -50,10 +50,10 @@ pub fn run(path: &str, only: &[&str]) -> Result<()> {
                 }
             }
         }
-        println!("{name}: {}/{} за {seconds:.1} с", hit - before.0, total - before.1);
-        println!("   пропущено: {missed:?}\n   лишнее: {extra:?}\n   ненадёжных страниц: {}", d.unchecked_pages.len());
+        println!("{name}: {}/{} in {seconds:.1} s", hit - before.0, total - before.1);
+        println!("   missed: {missed:?}\n   extra: {extra:?}\n   unreliable pages: {}", d.unchecked_pages.len());
     }
-    println!("ИТОГО: скрыто полностью {hit} из {total}; из пропущенных показано человеку {doubted}");
+    println!("TOTAL: fully hidden {hit} of {total}; of the missed, shown to a person: {doubted}");
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Собирает shirma.exe в контейнере. Rust и скачанные библиотеки берутся с этой машины только для чтения.
+# Builds shirma.exe in a container. Rust and downloaded crates come from this machine read-only.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-# Своя копия исходников библиотек: контейнер не может изменить общий склад Cargo этой машины.
+# Our own copy of crate sources: the container cannot change the shared Cargo registry of this machine.
 mkdir -p "$root/target/win" "$root/crates/shirma-app/gen"
 (cd "$root" && cargo vendor --locked --quiet target/vendor >/dev/null)
 docker run --rm --network none --user "$(id -u):$(id -g)" \

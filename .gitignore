@@ -1,7 +1,7 @@
 /target
 node_modules
 dist
-# Модели и настоящие документы никогда не попадают в репозиторий
+# Models and real documents never get into the repository
 /models
 /private
 *.gguf

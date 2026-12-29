@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/shirma-core", "crates/shirma-cli", "crates/shirma-app", "crates/shirma-update"]
-# Окну нужны системные библиотеки, поэтому без явной просьбы собираются только ядро и команды.
+# The window needs system libraries, so only the core and the command line are built by default.
 default-members = ["crates/shirma-core", "crates/shirma-cli", "crates/shirma-update"]
 
 [workspace.package]

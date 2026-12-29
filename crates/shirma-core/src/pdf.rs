@@ -1,6 +1,6 @@
-//! Чтение PDF: буквы с местом на листе, линии и картинки. Абзацы и таблицы собирает `layout`.
+//! Reading PDF: letters with their place on the sheet, lines and pictures. `layout` builds paragraphs and tables.
 //!
-//! Разбирает файл PDFium, отдельная библиотека рядом с программой. Сценарии внутри PDF она не выполняет.
+//! The file is parsed by PDFium, a separate library next to the program. It does not run scripts inside the PDF.
 #![allow(unsafe_code)]
 
 use crate::ocr::{Picture, SCALE};
@@ -11,14 +11,14 @@ use std::sync::{Mutex, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfError {
-    /// Нет библиотеки или она не та.
+    /// The library is missing or is the wrong one.
     NoLibrary,
     Password,
     NotPdf,
     TooLarge,
 }
 
-/// Буква на листе. Начало координат слева сверху, единица — пункт.
+/// A letter on the sheet. The origin is at the top left, the unit is a point.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Glyph {
     pub ch: char,
@@ -29,7 +29,7 @@ pub struct Glyph {
     pub bold: bool,
     pub italic: bool,
     pub font: &'static str,
-    /// Перед буквой в файле был пробел.
+    /// There was a space before the letter in the file.
     pub gap: bool,
 }
 
@@ -45,11 +45,11 @@ pub struct Rect {
 pub enum Quality {
     #[default]
     Text,
-    /// Картинка вместо текста.
+    /// A picture instead of text.
     Scan,
-    /// Буквы есть, но вместо них мусор.
+    /// There are letters, but they are garbage.
     Broken,
-    /// Прочитано с картинки.
+    /// Read from an image.
     Seen,
 }
 
@@ -58,20 +58,20 @@ pub struct Page {
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<Glyph>,
-    /// Повёрнутый текст: его порядок берём из файла.
+    /// Rotated text: its order is taken from the file.
     pub turned: Vec<String>,
-    /// Горизонтальные и вертикальные линии, у них нулевая толщина.
+    /// Horizontal and vertical lines; their thickness is zero.
     pub lines: Vec<Rect>,
     pub images: Vec<Rect>,
     pub quality: Quality,
 }
 
-/// Самая длинная сторона картинки страницы, в точках.
+/// The longest side of the page image, in pixels.
 const MAX_SIDE: f32 = 3400.0;
 const MAX_PAGES: i32 = 2000;
 const MAX_GLYPHS: usize = 20_000_000;
 const MAX_OBJECTS: usize = 200_000;
-/// PDFium не умеет работать из нескольких потоков.
+/// PDFium cannot work from several threads.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 type Handle = *mut c_void;
@@ -105,7 +105,7 @@ impl Matrix {
         (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
     }
 
-    /// Сначала `self`, потом `outer`.
+    /// First `self`, then `outer`.
     fn then(&self, outer: &Self) -> Self {
         let (a, b) = (self.a * outer.a + self.b * outer.c, self.a * outer.b + self.b * outer.d);
         let (c, d) = (self.c * outer.a + self.d * outer.c, self.c * outer.b + self.d * outer.d);
@@ -128,7 +128,7 @@ macro_rules! functions {
         struct Api { $($field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* _library: Library }
         impl Api {
             fn load(path: &Path) -> Result<Self, PdfError> {
-                // SAFETY: путь даёт сама программа, это её библиотека; типы сверены с заголовками PDFium.
+                // SAFETY: the program supplies the path to its own library; types are checked against the PDFium headers.
                 unsafe {
                     let library = Library::new(path).map_err(|_| PdfError::NoLibrary)?;
                     $(let $field = *library.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>($name)
@@ -186,8 +186,8 @@ functions! {
     close_bitmap = b"FPDFBitmap_Destroy": fn(Handle);
 }
 
-/// Все страницы по порядку. `see` читает картинку страницы, на которой нет надёжного текста.
-/// `progress` получает номер готовой страницы и их число; `false` прерывает чтение.
+/// All pages in order. `see` reads the image of a page that has no reliable text.
+/// `progress` gets the number of the finished page and the page count; `false` stops reading.
 pub fn read(
     library: &Path,
     data: &[u8],
@@ -205,12 +205,12 @@ pub fn read(
         renderer: 0,
         font_library: 0,
     };
-    // SAFETY: порядок вызовов такой, как требует PDFium; `data` живёт дольше документа.
+    // SAFETY: calls are made in the order PDFium requires; `data` outlives the document.
     unsafe {
         (api.init)(&raw const config);
         let document = (api.open)(data.as_ptr().cast(), data.len(), std::ptr::null());
         let result = if document.is_null() {
-            // 4 — пароль, 5 — неизвестная защита.
+            // 4 is a password, 5 is unknown protection.
             Err(if matches!((api.error)(), 4 | 5) { PdfError::Password } else { PdfError::NotPdf })
         } else {
             let pages = api.pages(document, &mut see, &mut progress);
@@ -229,7 +229,7 @@ impl Api {
         see: &mut impl FnMut(&Picture, &mut Page),
         progress: &mut impl FnMut(usize, usize) -> bool,
     ) -> Result<Vec<Page>, PdfError> {
-        // SAFETY: указатели только что получены от PDFium и закрываются здесь же.
+        // SAFETY: the pointers have just come from PDFium and are closed right here.
         unsafe {
             let count = (self.page_count)(document);
             if count > MAX_PAGES {
@@ -242,7 +242,7 @@ impl Api {
                 if page.is_null() {
                     return Err(PdfError::NotPdf);
                 }
-                // Поля формы и пометки становятся обычным текстом страницы, иначе они бы потерялись.
+                // Form fields and annotations become ordinary page text; otherwise they would be lost.
                 if (self.flatten)(page, 1) == 1 {
                     (self.close_page)(page);
                     page = (self.page)(document, n);
@@ -267,12 +267,12 @@ impl Api {
         }
     }
 
-    /// Рисует страницу так, как её видит человек.
+    /// Draws the page the way a person sees it.
     unsafe fn picture(&self, page: Handle) -> Option<Picture> {
-        // SAFETY: размеры буфера берём у самой PDFium, картинку закрываем до выхода.
+        // SAFETY: buffer sizes come from PDFium itself; the bitmap is closed before returning.
         unsafe {
             let (width, height) = ((self.width)(page), (self.height)(page));
-            // Большой лист уменьшаем, чтобы не занять всю память; масштаб остаётся единым для `ocr`.
+            // A large sheet is shrunk so as not to take all the memory; the scale stays uniform for `ocr`.
             let k = (MAX_SIDE / width.max(height)).min(SCALE);
             let (w, h) = ((width * k) as c_int, (height * k) as c_int);
             if w < 8 || h < 8 {
@@ -300,11 +300,11 @@ impl Api {
     }
 
     unsafe fn one(&self, page: Handle) -> Page {
-        // SAFETY: `page` открыта; номера букв берутся из счётчика этой же страницы.
+        // SAFETY: `page` is open; letter indexes come from this same page's counter.
         unsafe {
             let (width, height) = ((self.width)(page), (self.height)(page));
             let mut out = Page { width, height, ..Page::default() };
-            // PDFium сам учитывает поворот листа и обрезку. Считает в целых, поэтому берём сотые доли пункта.
+            // PDFium accounts for rotation and cropping itself. It counts in integers, so we use hundredths of a point.
             let place = |x: f32, y: f32| {
                 let (mut dx, mut dy) = (0, 0);
                 let size = |v: f32| (v * 100.0) as c_int;
@@ -339,11 +339,11 @@ impl Api {
                         bad += 1;
                     }
                     let object = (self.text_object)(text, i);
-                    // 3 — невидимый текст: так под скан подкладывают распознанное.
+                    // 3 is invisible text: this is how recognised text is placed under a scan.
                     if !object.is_null() && (self.render_mode)(object) == 3 {
                         hidden += 1;
                     }
-                    // PDFium отмечает перенос в конце строки служебным знаком.
+                    // PDFium marks end-of-line hyphenation with a special character.
                     let ch = if code == 2 { '\u{AD}' } else { ch };
                     if ch.is_control() {
                         continue;
@@ -357,7 +357,7 @@ impl Api {
                     let (x0, y0) = place(b.left, b.bottom);
                     let (x1, y1) = place(b.right, b.top);
                     let (_, base) = place(x as f32, y as f32);
-                    // Куда на листе идёт строка: вправо или боком.
+                    // Which way the line runs on the sheet: to the right or sideways.
                     let (ox, oy) = place(x as f32, y as f32);
                     let long = m.a.hypot(m.b).max(1e-6);
                     let (ax, ay) = place(x as f32 + m.a / long * 100.0, y as f32 + m.b / long * 100.0);
@@ -378,8 +378,8 @@ impl Api {
                     turned_run = false;
                     let size = (self.font_size)(text, i) as f32 * m.c.hypot(m.d);
                     let (font, bold, italic) = self.face(text, i);
-                    // Буквы одного шрифта идут в файле подряд, а точки между ними отдельно, поэтому пробелу
-                    // верим, только если на листе между этими буквами правда есть место: «г. Минск».
+                    // Letters of one font come in a row in the file and the dots between them separately, so a space
+                    // is trusted only if there really is room between these letters on the sheet: «г. Минск».
                     let near = out.glyphs.last().is_some_and(|p| {
                         let room = x0.min(x1) - p.right;
                         (p.base - base).abs() < 1.0 && room > 0.05 * size && room < size
@@ -411,7 +411,7 @@ impl Api {
     unsafe fn face(&self, text: Handle, i: c_int) -> (&'static str, bool, bool) {
         let mut name = [0u8; 128];
         let mut flags = 0;
-        // SAFETY: длина буфера передаётся вместе с ним, лишнего PDFium не пишет.
+        // SAFETY: the buffer length is passed along with it; PDFium writes nothing beyond it.
         let (len, weight) = unsafe {
             let n = (self.font)(text, i, name.as_mut_ptr().cast(), name.len() as c_ulong, &raw mut flags);
             (n as usize, (self.weight)(text, i))
@@ -448,7 +448,7 @@ impl Api {
             return;
         }
         *left -= 1;
-        // SAFETY: `object` принадлежит открытой странице; номера частей берутся из её же счётчиков.
+        // SAFETY: `object` belongs to an open page; part indexes come from its own counters.
         unsafe {
             let mut own = Matrix::ONE;
             (self.object_matrix)(object, &raw mut own);
@@ -488,7 +488,7 @@ impl Api {
                     let ys = || path.iter().flat_map(|(a, b)| [a.1, b.1]);
                     let wide = xs().fold(f32::MIN, f32::max) - xs().fold(f32::MAX, f32::min);
                     let high = ys().fold(f32::MIN, f32::max) - ys().fold(f32::MAX, f32::min);
-                    // Заливка без обводки — фон. Тонкая заливка — нарисованная линия.
+                    // A fill without a stroke is a background. A thin fill is a drawn line.
                     if stroke == 0 && wide.min(high) > 3.0 {
                         return;
                     }
@@ -503,7 +503,7 @@ impl Api {
                         }
                     }
                 }
-                // Картинка занимает единичный квадрат своей матрицы.
+                // A picture takes up the unit square of its matrix.
                 3 => {
                     let corners = [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)];
                     let side = |f: fn(f32, f32) -> f32, from: f32, x: bool| {
@@ -528,7 +528,7 @@ impl Api {
     }
 }
 
-/// Можно ли верить тексту страницы. При сомнении — нет: пропущенное имя хуже лишнего отказа.
+/// Whether the page text can be trusted. If in doubt, no: a missed name is worse than an extra refusal.
 fn quality(page: &Page, hidden: usize, bad: usize) -> Quality {
     let count = page.glyphs.len();
     let area: f32 = page
@@ -545,7 +545,7 @@ fn quality(page: &Page, hidden: usize, bad: usize) -> Quality {
         return Quality::Scan;
     }
     let letters = page.glyphs.iter().filter(|g| g.ch.is_alphabetic()).count();
-    // «Äîãîâîð»: кириллица, записанная латиницей с чужой таблицей знаков.
+    // "Äîãîâîð": Cyrillic written as Latin with the wrong character table.
     let foreign = page.glyphs.iter().filter(|g| ('\u{A1}'..='\u{FF}').contains(&g.ch) && g.ch.is_alphabetic()).count();
     if bad * 50 > count || foreign * 3 > letters { Quality::Broken } else { Quality::Text }
 }

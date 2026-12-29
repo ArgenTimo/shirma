@@ -1,4 +1,4 @@
-//! Слова в автоматической нумерации: «Статья %1.». Они хранятся отдельно от текста документа.
+//! Words in automatic numbering: «Статья %1.». They are stored apart from the document text.
 
 use crate::lang::{Lang, like_case};
 
@@ -32,16 +32,16 @@ fn map(value: &str, word: impl Fn(&str) -> Option<String>) -> String {
     out
 }
 
-/// Для чужих глаз: остаются только известные слова, номера уровней и знаки.
+/// For outside eyes: only known words, level numbers and punctuation remain.
 pub fn clean(value: &str) -> String {
     map(value, |w| {
         let low = w.to_lowercase();
-        // Маркер списка бывает буквой: «o» — кружок в шрифте Courier.
+        // A list marker can be a letter: "o" is a circle in the Courier font.
         (w.chars().count() == 1 || LABELS.iter().flatten().any(|l| *l == low)).then(|| w.to_string())
     })
 }
 
-/// Для готового перевода: известные слова на нужном языке, остальное как было.
+/// For the finished translation: known words in the target language, the rest as it was.
 pub fn translate(value: &str, from: Lang, to: Lang) -> String {
     map(value, |w| {
         let low = w.to_lowercase();

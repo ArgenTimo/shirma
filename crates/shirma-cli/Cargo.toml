@@ -10,5 +10,5 @@ serde_json = "1.0.157"
 shirma-core = { path = "../shirma-core" }
 
 [features]
-# Окно в браузере для разработки; в обычную сборку не попадает.
+# The window in a browser, for development; not part of a normal build.
 preview = []

@@ -1,6 +1,6 @@
-//! Из букв на листе — документ Word: строки, абзацы, колонки, таблицы.
+//! From letters on a page to a Word document: lines, paragraphs, columns, tables.
 //!
-//! Цель — удобный для правки Word, похожий на оригинал. Плавающих рамок нет: перевод в них не помещается.
+//! The goal is easy editing in Word and a look close to the original. No floating frames: translations overflow them.
 
 use crate::docx::Package;
 use crate::pdf::{Glyph, Page, Rect};
@@ -38,17 +38,17 @@ struct Para {
     first: f32,
     left: f32,
     before: f32,
-    /// Место правой части строки: «г. Минск        14 марта».
+    /// Where the right part of the line starts: «г. Минск        14 марта».
     tab: Option<f32>,
     new_page: bool,
-    /// Последняя строка дошла до края: абзац может продолжаться на следующей странице.
+    /// The last line reached the edge: the paragraph may continue on the next page.
     open: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Cell {
     span: usize,
-    /// `Some(true)` — начало объединения по вертикали, `Some(false)` — его продолжение.
+    /// `Some(true)` starts a vertical merge, `Some(false)` continues it.
     merge: Option<bool>,
     blocks: Vec<Block>,
 }
@@ -89,7 +89,7 @@ impl Line {
     }
 }
 
-/// Документ Word из страниц PDF.
+/// A Word document from PDF pages.
 pub fn document(pages: &[Page]) -> Package {
     let mut pages: Vec<Page> = pages.to_vec();
     let numbered = take_page_numbers(&mut pages);
@@ -98,7 +98,7 @@ pub fn document(pages: &[Page]) -> Package {
     let mut rest = 0.0;
     for page in &pages {
         let (mut blocks, margins, tail) = page_blocks(page);
-        // Страница могла целиком уйти в таблицу на предыдущей: ищем последнюю непустую.
+        // A page may have gone entirely into a table on the previous one: find the last non-empty page.
         if let Some((last, ..)) = out.iter_mut().rev().find(|p| !p.0.is_empty()) {
             stitch(last, &mut blocks);
             match blocks.first_mut() {
@@ -130,7 +130,7 @@ fn cell_text(cell: &Cell) -> String {
     out
 }
 
-/// Таблица, разрезанная концом страницы, снова становится одной.
+/// A table cut by the end of a page becomes one again.
 fn stitch(before: &mut [Block], after: &mut Vec<Block>) {
     let Some(Block::Table { widths, rows, borders: true }) = before.last_mut() else { return };
     let Some(Block::Table { widths: next, rows: more, borders: true }) = after.first_mut() else { return };
@@ -138,7 +138,7 @@ fn stitch(before: &mut [Block], after: &mut Vec<Block>) {
         return;
     }
     let texts = |row: &[Cell]| row.iter().map(cell_text).collect::<Vec<_>>();
-    // Шапку повторяют на каждой странице: оставляем одну.
+    // The header row is repeated on every page: keep one.
     if rows.len() > 1 && more.len() > 1 && texts(&rows[0]) == texts(&more[0]) {
         more.remove(0);
     }
@@ -146,7 +146,7 @@ fn stitch(before: &mut [Block], after: &mut Vec<Block>) {
         let same = last.len() == first.len()
             && last.iter().zip(first).all(|(a, b)| a.span == b.span && a.merge.is_none() && b.merge.is_none());
         let (a, b) = (texts(last), texts(first));
-        // Строку разрезало посередине: первая клетка пуста, а текст в другой не похож на начало.
+        // A row was cut in the middle: the first cell is empty and the text in another does not look like a beginning.
         let cut = b[0].is_empty() && !a[0].is_empty();
         let goes_on = |(a, b): (&String, &String)| {
             let digits = b.starts_with(|c: char| c.is_ascii_digit()) && b.chars().any(char::is_lowercase);
@@ -174,10 +174,10 @@ fn continues(last: Option<&Block>, next: &Para) -> bool {
     p.open && starts_low && p.align != Align::Center
 }
 
-/// Склеивает куски одного абзаца; перенос слова убирается.
+/// Joins pieces of one paragraph; the hyphenation is removed.
 fn join(to: &mut Vec<Run>, from: Vec<Run>) {
     let next = from.first().and_then(|r| r.text.chars().next());
-    // Дефис бывает набран другим шрифтом, тогда буква перед ним — в предыдущем куске.
+    // A hyphen may be set in another font; then the letter before it is in the previous piece.
     let before = to.iter().rev().flat_map(|r| r.text.chars().rev()).nth(1);
     if let Some(last) = to.last_mut() {
         let hyphen = last.text.ends_with('-');
@@ -187,7 +187,7 @@ fn join(to: &mut Vec<Run>, from: Vec<Run>) {
             && before.is_some_and(char::is_alphabetic)
             && next.is_some_and(|c| c.is_alphabetic() || c.is_ascii_digit())
         {
-            // «дого-/вор» — перенос; «Сож-/Банк» — часть названия.
+            // «дого-/вор» is hyphenation; «Сож-/Банк» is part of a name.
             if before.is_some_and(char::is_lowercase) && next.is_some_and(char::is_lowercase) {
                 last.text.pop();
             }
@@ -203,9 +203,9 @@ fn join(to: &mut Vec<Run>, from: Vec<Run>) {
     }
 }
 
-// ---------------------------------------------------------------- колонтитулы
+// ---------------------------------------------------------------- headers and footers
 
-/// Номера страниц убираем из текста: Word поставит их сам.
+/// Page numbers are removed from the text: Word will add them itself.
 fn take_page_numbers(pages: &mut [Page]) -> bool {
     if pages.len() < 2 {
         return false;
@@ -219,13 +219,13 @@ fn take_page_numbers(pages: &mut [Page]) -> bool {
                 let at_edge = l.base < p.height * 0.1 || l.base > p.height * 0.88;
                 let digits: String =
                     l.text().chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '–' | '—')).collect();
-                // Номер идёт подряд со страницами: иначе это может быть номер документа.
+                // The number must run in step with the pages: otherwise it may be the document's number.
                 let own = digits.parse::<usize>().is_ok_and(|n| n == i + 1 || n == i);
                 (at_edge && own).then_some(l.base)
             })
         })
         .collect();
-    // На первой странице номера часто нет.
+    // The first page often has no number.
     if found.iter().flatten().count() + 1 < pages.len() || found.iter().flatten().count() < 2 {
         return false;
     }
@@ -237,7 +237,7 @@ fn take_page_numbers(pages: &mut [Page]) -> bool {
     true
 }
 
-/// Одинаковая верхняя строка на всех страницах — колонтитул.
+/// The same top line on every page is a header.
 fn take_repeated(pages: &mut [Page]) -> Vec<Run> {
     if pages.len() < 3 {
         return Vec::new();
@@ -254,13 +254,13 @@ fn take_repeated(pages: &mut [Page]) -> Vec<Run> {
     runs(&top, &[])
 }
 
-// -------------------------------------------------------------------- страница
+// -------------------------------------------------------------------- page
 
 fn page_blocks(page: &Page) -> (Vec<Block>, [f32; 4], f32) {
     let mut glyphs = page.glyphs.clone();
     let (tables, loose) = grids(&page.lines);
     fill_blanks(&mut glyphs, &loose);
-    // Место картинки: переводчики так помечают печати и подписи.
+    // Place of a picture: translators mark stamps and signatures this way.
     for r in &page.images {
         if r.right - r.left > 14.0 && r.bottom - r.top > 14.0 {
             for (i, ch) in "[изображение]".chars().enumerate() {
@@ -313,7 +313,7 @@ fn page_blocks(page: &Page) -> (Vec<Block>, [f32; 4], f32) {
     (blocks, margins, page.height - bottom)
 }
 
-/// Пустая линия под текст становится подчёркиваниями: в бланке её заполняют.
+/// An empty line meant for text becomes underscores: in a form it gets filled in.
 fn fill_blanks(glyphs: &mut Vec<Glyph>, lines: &[Rect]) {
     let mut added = Vec::new();
     for l in lines.iter().filter(|l| l.top == l.bottom && l.right - l.left > 25.0) {
@@ -324,7 +324,7 @@ fn fill_blanks(glyphs: &mut Vec<Glyph>, lines: &[Rect]) {
             .filter(|g| g.right > l.left && g.left < l.right)
             .map(|g| (g.left, g.right))
             .collect();
-        // Линия под текстом — подчёркивание, а не пропуск.
+        // A line under text is an underline, not a blank.
         if taken.iter().map(|(a, b)| b - a).sum::<f32>() > (l.right - l.left) * 0.4 {
             continue;
         }
@@ -362,7 +362,7 @@ fn lines(glyphs: &[Glyph]) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     for g in order {
         match out.last_mut() {
-            // Верхние и нижние индексы остаются в своей строке.
+            // Superscripts and subscripts stay in their own line.
             Some(l) if g.base - l.base < 0.4 * l.size.max(g.size) => {
                 l.glyphs.push(g.clone());
                 if g.size > l.size {
@@ -375,7 +375,7 @@ fn lines(glyphs: &[Glyph]) -> Vec<Line> {
     for l in &mut out {
         l.glyphs.sort_by(|a, b| a.left.total_cmp(&b.left));
         for i in 1..l.glyphs.len() {
-            // Между буквами мог встать знак другого шрифта, поэтому расстояние меряем после сортировки.
+            // A character in another font may have landed between letters, so distances are measured after sorting.
             let room = (l.glyphs[i].left - l.glyphs[i - 1].right) / l.size;
             l.glyphs[i].gap = room > if l.glyphs[i].gap { 0.05 } else { 0.17 };
         }
@@ -383,9 +383,9 @@ fn lines(glyphs: &[Glyph]) -> Vec<Line> {
     out
 }
 
-// --------------------------------------------------------------------- колонки
+// --------------------------------------------------------------------- columns
 
-/// Пустые вертикальные полосы внутри строк.
+/// Empty vertical strips inside lines.
 fn gutters(lines: &[Line]) -> Vec<(f32, f32)> {
     let size = lines.iter().map(|l| l.size).fold(0.0, f32::max);
     let mut spans: Vec<(f32, f32)> = lines.iter().flat_map(|l| l.glyphs.iter().map(|g| (g.left, g.right))).collect();
@@ -411,7 +411,7 @@ fn flow(glyphs: &[Glyph], left: f32, right: f32, rules: &[Rect], from: f32) -> V
         while end < ls.len() && !gutters(&ls[i..=end]).is_empty() {
             end += 1;
         }
-        // Конец колонок: дальше идёт строка только слева и с отступом — это уже следующий абзац.
+        // End of the columns: next comes a line only on the left and indented, which is already the next paragraph.
         while end > i + 1 {
             let edge = gutters(&ls[i..end])[0].0;
             let last = &ls[end - 1];
@@ -445,7 +445,7 @@ fn columns(run: &[Line], gaps: &[(f32, f32)], left: f32, right: f32, rules: &[Re
         let here = |g: &&Glyph| g.left >= xs[n] - 0.5 && (g.left < xs[n + 1] - 0.5 || n + 2 == xs.len());
         ls.iter().flat_map(|l| l.glyphs.iter().filter(here).cloned()).collect()
     };
-    // Текст заполняет колонку почти целиком — это сплошной текст. Иначе это строки таблицы без линий.
+    // Text that fills the column almost completely is running text. Otherwise these are rows of a table without lines.
     let dense = |n: usize| {
         let edge = if n < gaps.len() { gaps[n].0 } else { xs[n + 1] };
         let mut wide: Vec<f32> = run
@@ -485,7 +485,7 @@ fn columns(run: &[Line], gaps: &[(f32, f32)], left: f32, right: f32, rules: &[Re
     Block::Table { widths, rows, borders: false }
 }
 
-// ---------------------------------------------------------------------- абзацы
+// ---------------------------------------------------------------------- paragraphs
 
 fn marker(text: &str) -> bool {
     let word = text.split(' ').next().unwrap_or_default();
@@ -502,7 +502,7 @@ fn paragraphs(ls: &[Line], left: f32, right: f32, rules: &[Rect], from: f32) -> 
     let width = (right - left).max(1.0);
     let mut pitches: Vec<f32> = ls.windows(2).map(|w| (w[1].base - w[0].base) / w[0].size.max(1.0)).collect();
     pitches.sort_by(f32::total_cmp);
-    // Обычный шаг строк — нижняя четверть: большие шаги между абзацами его не портят.
+    // The usual line spacing is the lower quartile: large gaps between paragraphs do not distort it.
     let pitch = pitches.get(pitches.len() / 4).copied().unwrap_or(1.2).clamp(0.9, 2.2);
     let mut groups: Vec<Vec<&Line>> = Vec::new();
     for l in ls {
@@ -541,7 +541,7 @@ fn paragraphs(ls: &[Line], left: f32, right: f32, rules: &[Rect], from: f32) -> 
             if g.len() > 1 && g[..g.len() - 1].iter().all(|l| right - l.right() < 3.0) {
                 p.align = Align::Both;
             }
-            // Одна строка с небольшим отступом — это красная строка.
+            // A single line with a small indent is a first-line indent.
             let own = if g.len() == 1 && body - left < 60.0 { left } else { body };
             p.left = (own - left).max(0.0);
             p.first = first.left() - own.max(left);
@@ -566,7 +566,7 @@ fn centered(l: &Line, left: f32, right: f32) -> bool {
     a > (right - left) * 0.05 && (a - b).abs() < ((right - left) * 0.03).max(4.0)
 }
 
-/// Самый широкий разрыв в строке и номер буквы после него.
+/// The widest gap in a line and the number of the letter after it.
 fn widest(l: &Line) -> Option<(usize, f32)> {
     (1..l.glyphs.len())
         .map(|i| (i, l.glyphs[i].left - l.glyphs[i - 1].right))
@@ -616,7 +616,7 @@ fn runs(l: &Line, rules: &[Rect]) -> Vec<Run> {
     out
 }
 
-// --------------------------------------------------------------------- таблицы
+// --------------------------------------------------------------------- tables
 
 struct Grid {
     xs: Vec<f32>,
@@ -637,13 +637,13 @@ fn cluster(mut values: Vec<f32>) -> Vec<f32> {
     out
 }
 
-/// Сетки из соединённых линий и линии, которые остались сами по себе.
+/// Grids made of connected lines, and the lines left on their own.
 fn grids(lines: &[Rect]) -> (Vec<Grid>, Vec<Rect>) {
     let touch = |a: &Rect, b: &Rect| {
         a.left <= b.right + TOUCH && b.left <= a.right + TOUCH && a.top <= b.bottom + TOUCH && b.top <= a.bottom + TOUCH
     };
     let mut group: Vec<usize> = (0..lines.len()).collect();
-    // Чертёж из тысяч линий — не таблица; без предела разбор занял бы минуты.
+    // A drawing of thousands of lines is not a table; without a limit parsing would take minutes.
     if lines.len() > 6000 {
         return (Vec::new(), Vec::new());
     }
@@ -671,7 +671,7 @@ fn grids(lines: &[Rect]) -> (Vec<Grid>, Vec<Rect>) {
         }
     }
     tables.sort_by(|a, b| a.ys[0].total_cmp(&b.ys[0]));
-    // Рамка внутри другой рамки: внутреннюю отдельно не строим.
+    // A frame inside another frame: the inner one is not built separately.
     let mut out: Vec<Grid> = Vec::new();
     for t in tables {
         let end = |g: &Grid| g.ys[g.ys.len() - 1];
@@ -691,7 +691,7 @@ impl Grid {
             && y <= self.ys[self.ys.len() - 1]
     }
 
-    /// Есть ли линия между соседними клетками.
+    /// Whether there is a line between neighbouring cells.
     fn wall(&self, vertical: bool, at: f32, from: f32, to: f32) -> bool {
         let middle = from.midpoint(to);
         self.lines.iter().any(|l| {
@@ -736,7 +736,7 @@ impl Grid {
                 }
             }
         }
-        // Каждая буква попадает ровно в одну клетку: по последней границе левее и выше неё.
+        // Each letter goes into exactly one cell: by the last border to the left of it and above it.
         let mut content: Vec<Vec<Glyph>> = vec![Vec::new(); cols * rows];
         for g in glyphs {
             let (x, y) = (g.left.midpoint(g.right), g.base - g.size * 0.3);
@@ -768,7 +768,7 @@ impl Grid {
     }
 }
 
-// ---------------------------------------------------------------------- запись
+// ---------------------------------------------------------------------- output
 
 fn twips(points: f32) -> i32 {
     (points * 20.0).round() as i32
@@ -860,7 +860,7 @@ fn write_blocks(out: &mut String, blocks: &[Block]) {
                         }
                         out.push_str("</w:tcPr>");
                         write_blocks(out, &cell.blocks);
-                        // Клетка обязана кончаться абзацем.
+                        // A cell must end with a paragraph.
                         if !matches!(cell.blocks.last(), Some(Block::Para(_))) {
                             out.push_str("<w:p/>");
                         }
@@ -869,7 +869,7 @@ fn write_blocks(out: &mut String, blocks: &[Block]) {
                     out.push_str("</w:tr>");
                 }
                 out.push_str("</w:tbl>");
-                // Две таблицы подряд Word склеил бы в одну.
+                // Word would merge two tables in a row into one.
                 if matches!(blocks.get(i + 1), Some(Block::Table { .. })) {
                     out.push_str("<w:p/>");
                 }
@@ -906,7 +906,7 @@ fn write(pages: &[Sheet], header: &[Run], numbered: bool) -> Package {
             margin(0),
         );
         for (n, (blocks, ..)) in pages[i..end].iter().enumerate() {
-            // Таблицы на стыке страниц не склеиваем: у них могут быть разные колонки.
+            // Tables at a page break are not joined: their columns may differ.
             if n > 0 && matches!(blocks.first(), Some(Block::Table { .. })) {
                 body.push_str("<w:p/>");
             }
@@ -952,7 +952,7 @@ fn write(pages: &[Sheet], header: &[Run], numbered: bool) -> Package {
 mod tests {
     use super::*;
 
-    /// Строка, набранная буквами по 5 пунктов.
+    /// A line set in letters 5 points wide.
     fn put(page: &mut Page, x: f32, base: f32, text: &str) {
         let mut gap = false;
         for (i, ch) in text.chars().enumerate() {
@@ -1107,7 +1107,7 @@ mod tests {
 
     #[test]
     fn every_letter_is_kept() {
-        // Буквы в случайных местах: разметка может быть любой, но пропасть не должна ни одна.
+        // Letters in random places: the layout may be anything, but not one letter may be lost.
         let mut seed = 7u32;
         let mut next = |n: u32| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);

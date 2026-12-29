@@ -1,6 +1,6 @@
 #!/bin/sh
-# Складывает программу для Linux в target/linux-app из готовой сборки (packaging/build-linux.sh).
-# LLAMA — папка llama.cpp для Linux. Новые файлы встают на место старых: открытая программа работает дальше.
+# Puts the Linux program together in target/linux-app after packaging/build-linux.sh.
+# LLAMA is the llama.cpp folder for Linux. New files replace old ones, a running program keeps working.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 parts="$root/target/linux-app/lib/shirma/llama"
@@ -10,4 +10,4 @@ mv -f "$parts/libonnxruntime.so.1.32.0" "$parts/libonnxruntime.so"
 cp -a --remove-destination "$LLAMA"/lib*.so* "$LLAMA/llama-server" "$parts/"
 cp --remove-destination "$root"/models/ocr/* "$root/models/pdfium-linux/lib/libpdfium.so" "$parts/"
 cp --remove-destination "$root/target/linux/release/shirma" "$root/target/linux-app/bin/"
-ln -sfn shirma "$root/target/linux-app/lib/Ширма"
+ln -sfn shirma "$root/target/linux-app/lib/Shirma"

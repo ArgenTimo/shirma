@@ -1,7 +1,7 @@
-//! Обновление по кнопке: описание выпуска, проверка подписи, загрузка установщика.
+//! One-click update: the release description, signature check, installer download.
 //!
-//! Подписано описание выпуска, а в нём записана сумма установщика. Поэтому ни сайт, ни сеть не могут
-//! подсунуть другую программу: для этого нужен закрытый ключ, которого там нет.
+//! The release description is signed, and it holds the installer's checksum. So neither the site nor the network
+//! can slip in another program: that takes the private key, which is not there.
 #![deny(unsafe_code)]
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -12,9 +12,9 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateError {
-    /// Нет связи или выпуска.
+    /// No connection or no release.
     Network,
-    /// Подпись, сумма или описание не сходятся.
+    /// The signature, checksum or description does not match.
     Untrusted,
     Disk,
 }
@@ -30,7 +30,7 @@ pub struct Release {
 
 const MAX_ABOUT: u64 = 64 * 1024;
 const MAX_INSTALLER: u64 = 1 << 30;
-/// Подпись относится только к выпускам «Ширмы»: в другом месте она не подойдёт.
+/// The signature applies only to Shirma releases: it will not fit anywhere else.
 const PURPOSE: &[u8] = b"shirma release v1\n";
 
 pub fn signed_bytes(about: &[u8]) -> Vec<u8> {
@@ -49,13 +49,13 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
     (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok()).collect()
 }
 
-/// «1.10.0» новее «1.9.3». Незнакомая запись версии не подходит вовсе.
+/// "1.10.0" is newer than "1.9.3". An unfamiliar version format is not accepted at all.
 fn numbers(version: &str) -> Option<[u32; 3]> {
     let parts: Vec<u32> = version.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
     parts.try_into().ok()
 }
 
-/// Проверяет подпись и читает описание. `None` — выпуск не новее нашего.
+/// Checks the signature and reads the description. `None`: the release is not newer than ours.
 pub fn read(about: &[u8], signature: &str, key: &str, current: &str) -> Result<Option<Release>, UpdateError> {
     let bad = UpdateError::Untrusted;
     let key: [u8; 32] = unhex(key).ok_or(bad)?.try_into().map_err(|_| bad)?;
@@ -71,7 +71,7 @@ pub fn read(about: &[u8], signature: &str, key: &str, current: &str) -> Result<O
         size: v["size"].as_u64().ok_or(bad)?,
         sha256: text("sha256")?,
     };
-    // Имя файла попадает в адрес и на диск, поэтому в нём нет ничего, кроме букв, цифр, точек и дефисов.
+    // The file name goes into a URL and onto the disk, so it has only letters, digits, dots and hyphens.
     let plain = release.file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
     if !plain || !release.file.ends_with(".exe") || release.size > MAX_INSTALLER {
         return Err(bad);
@@ -92,7 +92,7 @@ fn agent(secure: bool) -> ureq::Agent {
 }
 
 pub struct Updates {
-    /// Папка выпуска без косой черты в конце.
+    /// The release folder without a trailing slash.
     pub address: String,
     pub key: String,
     pub current: String,
@@ -100,7 +100,7 @@ pub struct Updates {
 
 impl Updates {
     fn get(&self, name: &str) -> Result<impl Read + use<>, UpdateError> {
-        // Без https можно только на своём компьютере, для проверки.
+        // Without https only on this computer, for testing.
         let local = self.address.starts_with("http://127.0.0.1:");
         let answer = agent(!local).get(format!("{}/{name}", self.address)).call().map_err(|_| UpdateError::Network)?;
         Ok(answer.into_body().into_reader())
@@ -118,7 +118,7 @@ impl Updates {
         read(&about, &signature, &self.key, &self.current)
     }
 
-    /// Скачивает установщик. Файл с исполняемым именем появляется только после проверки суммы.
+    /// Downloads the installer. A file with an executable name appears only after the checksum is verified.
     pub fn download(
         &self,
         release: &Release,
@@ -126,7 +126,7 @@ impl Updates {
         mut progress: impl FnMut(u64, u64),
     ) -> Result<PathBuf, UpdateError> {
         let disk = |_| UpdateError::Disk;
-        // Прошлые установщики больше не нужны.
+        // Earlier installers are no longer needed.
         let _ = std::fs::remove_dir_all(folder);
         std::fs::create_dir_all(folder).map_err(disk)?;
         let part = folder.join("update.part");
@@ -166,7 +166,7 @@ mod tests {
     use std::io::{BufRead, BufReader};
 
     fn about(version: &str, file: &str, data: &[u8]) -> Vec<u8> {
-        serde_json::json!({"version": version, "notes": "Быстрее", "file": file, "size": data.len(), "sha256": hex(&Sha256::digest(data))})
+        serde_json::json!({"version": version, "notes": "Faster", "file": file, "size": data.len(), "sha256": hex(&Sha256::digest(data))})
             .to_string()
             .into_bytes()
     }
@@ -182,7 +182,7 @@ mod tests {
         let (s, k) = sign(&a);
         assert_eq!(read(&a, &s, &k, "0.9.9").unwrap().unwrap().version, "0.10.0");
         assert_eq!(read(&a, &s, &k, "0.10.0"), Ok(None));
-        assert_eq!(read(&a, &s, &k, "1.0.0"), Ok(None), "на старую версию не откатываемся");
+        assert_eq!(read(&a, &s, &k, "1.0.0"), Ok(None), "never roll back to an old version");
         let changed = String::from_utf8(a.clone()).unwrap().replace("0.10.0", "0.11.0");
         assert_eq!(read(changed.as_bytes(), &s, &k, "0.9.9"), Err(UpdateError::Untrusted));
         let other = hex(SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes());
@@ -195,7 +195,7 @@ mod tests {
         }
     }
 
-    /// Маленький сайт на этом компьютере.
+    /// A small site on this computer.
     fn site(files: Vec<(&'static str, Vec<u8>)>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -213,7 +213,7 @@ mod tests {
                 let (code, body) = files
                     .iter()
                     .find(|(n, _)| *n == name)
-                    .map_or(("404 Нет", vec![]), |(_, d)| ("200 OK", d.clone()));
+                    .map_or(("404 Not Found", vec![]), |(_, d)| ("200 OK", d.clone()));
                 let head = format!("HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&body);
@@ -254,6 +254,6 @@ mod tests {
         let nowhere = Updates { address: site(vec![]), key: key.clone(), current: "0.1.0".into() };
         assert_eq!(nowhere.check(), Err(UpdateError::Network));
         let open = Updates { address: "http://example.invalid".into(), key, current: "0.1.0".into() };
-        assert_eq!(open.check(), Err(UpdateError::Network), "без https не ходим");
+        assert_eq!(open.check(), Err(UpdateError::Network), "never connect without https");
     }
 }

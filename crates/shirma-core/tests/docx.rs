@@ -45,7 +45,7 @@ fn word_split_between_runs_is_replaced_once_and_keeps_formatting() {
     edit(&mut p, 0, "Ковалевич", "Дубровский");
     assert_eq!(p.paragraphs().unwrap()[0].text, "Гр. Дубровский пришёл");
     assert!(doc(&p).contains("<w:b/>"));
-    // Остаток начинается с пробела, иначе Word его съест.
+    // The remainder starts with a space; otherwise Word would swallow it.
     assert!(doc(&p).contains("<w:t xml:space=\"preserve\"> пришёл</w:t>"));
 }
 

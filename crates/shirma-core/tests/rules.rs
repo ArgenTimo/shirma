@@ -5,7 +5,7 @@ fn hits(text: &str) -> Vec<(Kind, &str)> {
     find(text).into_iter().map(|f| (f.kind, &text[f.range])).collect()
 }
 
-/// Текст после скрытия: удобно видеть, что осталось.
+/// The text after hiding: makes it easy to see what is left.
 fn left(text: &str) -> String {
     let mut out = text.to_string();
     for f in find(text).into_iter().rev() {
@@ -14,7 +14,7 @@ fn left(text: &str) -> String {
     out
 }
 
-/// Разметка вида [[ТИП|текст]] → текст и места.
+/// Markup like [[TYPE|text]] → the text and the positions.
 type Gold = Vec<(String, std::ops::Range<usize>)>;
 
 fn corpus() -> Vec<(String, Gold)> {

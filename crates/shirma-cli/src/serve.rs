@@ -1,4 +1,4 @@
-//! Окно программы в обычном браузере — только для разработки и проверок интерфейса.
+//! The program window in an ordinary browser, only for development and interface checks.
 
 use crate::Result;
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
 pub fn run(ui: &str, port: &str) -> Result<()> {
-    let var = |n: &str| std::env::var(n).map_err(|_| format!("не задана переменная {n}"));
+    let var = |n: &str| std::env::var(n).map_err(|_| format!("{n} is not set"));
     let home = PathBuf::from(var("SHIRMA_HOME")?);
     let wake =
         desk::wake(var("SHIRMA_SERVER")?.into(), var("SHIRMA_MODEL")?.into(), std::env::var("SHIRMA_DEVICE").ok());
@@ -20,7 +20,7 @@ pub fn run(ui: &str, port: &str) -> Result<()> {
     let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     println!("http://{host}/#{token}");
     for stream in listener.incoming().flatten() {
-        // Один запрос за раз: этого достаточно, долгая работа идёт в потоке ядра.
+        // One request at a time is enough: long work runs in the core thread.
         let _ = answer(stream, &desk, Path::new(ui), &home, &host, &token);
     }
     Ok(())
@@ -41,7 +41,7 @@ fn answer(mut stream: TcpStream, desk: &Desk, ui: &Path, home: &Path, host: &str
             "content-length" => length = value.parse().unwrap_or(0),
             "x-token" => known = value == token,
             "host" => trusted = value == host,
-            // Чужая страница в том же браузере не должна читать документы.
+            // A foreign page in the same browser must not read documents.
             "origin" if value != format!("http://{host}") => return reply(&mut stream, 403, "text/plain", b""),
             _ => {}
         }
@@ -64,7 +64,7 @@ fn answer(mut stream: TcpStream, desk: &Desk, ui: &Path, home: &Path, host: &str
         };
         return reply(&mut stream, 200, kind, &std::fs::read(ui.join(file))?);
     }
-    // Другие программы на этом компьютере тоже не должны читать документы.
+    // Nor may other programs on this computer.
     if !known {
         return reply(&mut stream, 403, "application/json", b"\"\"");
     }
@@ -75,7 +75,7 @@ fn answer(mut stream: TcpStream, desk: &Desk, ui: &Path, home: &Path, host: &str
         "/call" => desk.call(args["command"].as_str().unwrap_or(""), &args["args"]),
         "/version" => Ok(json!(env!("CARGO_PKG_VERSION"))),
         "/update_check" => Ok(Value::Null),
-        // Вместо окна выбора файла: путь лежит в файле pick.
+        // Instead of a file dialog: the path is in the file "pick".
         "/pick" => Ok(std::fs::read_to_string(home.join("pick")).map_or(Value::Null, |p| json!(p.trim()))),
         "/reveal" | "/open_file" => Ok(Value::Null),
         _ => return reply(&mut stream, 404, "text/plain", b""),

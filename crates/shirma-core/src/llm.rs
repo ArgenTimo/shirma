@@ -1,4 +1,4 @@
-//! Локальная модель: дочерний процесс llama-server, доступный только этому компьютеру.
+//! The local model: a llama-server child process reachable only from this computer.
 
 use crate::detect::{FindError, Finder};
 use crate::lang::Lang;
@@ -25,7 +25,7 @@ position: job titles, also in signature lines
 other: any other proper name
 Skip numbers, codes and dates. Skip generic words such as Seller, Contractor, Agreement. Repeat nothing. Miss nothing.";
 
-// Числа прописью ищут правила: модель в этом поле начинала просто считать до предела.
+// Numbers in words are found by rules: in this field the model just started counting up to the limit.
 const KINDS: [(&str, Kind); 6] = [
     ("person", Kind::Person),
     ("org", Kind::Org),
@@ -35,7 +35,7 @@ const KINDS: [(&str, Kind); 6] = [
     ("other", Kind::Other),
 ];
 
-// Достигнутый предел значит, что ответ мог быть обрезан: такой ответ не принимаем.
+// Reaching the limit means the answer may be cut off, so such an answer is rejected.
 const MAX_ITEMS: usize = 40;
 const MAX_LENGTH: usize = 200;
 
@@ -49,7 +49,7 @@ pub struct Server {
 pub struct Options<'a> {
     pub binary: &'a Path,
     pub model: &'a Path,
-    /// Имя устройства llama.cpp; `None` — выбор самой программы.
+    /// llama.cpp device name; `None` lets the program choose.
     pub device: Option<&'a str>,
     pub gpu: bool,
     pub threads: usize,
@@ -57,7 +57,7 @@ pub struct Options<'a> {
 
 impl Server {
     pub fn start(o: &Options) -> Result<Self, FindError> {
-        // Ключи RandomState приходят от системы, этого хватает для ключа на один запуск.
+        // RandomState keys come from the system, which is enough for a key used for one run.
         let key: String = (0..4u8).map(|i| format!("{:016x}", RandomState::new().hash_one(i))).collect();
         let mut cmd = Command::new(o.binary);
         cmd.arg("-m").arg(o.model);
@@ -67,7 +67,7 @@ impl Server {
         if let Some(d) = o.device {
             cmd.args(["-dev", d]);
         }
-        // Через окружение, а не аргумент: аргументы видны другим программам.
+        // Through the environment, not an argument: other programs can see arguments.
         cmd.env("LLAMA_API_KEY", &key);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         orphan::prepare(&mut cmd);
@@ -79,8 +79,8 @@ impl Server {
         };
         let log = child.stderr.take();
         let mut server = Self { child, _leash: leash, addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), key };
-        // Порт выбирает и сразу занимает сам процесс, а сообщает по каналу, который видим только мы:
-        // подставить чужой порт нельзя.
+        // The process picks and takes the port itself, then reports it over a channel only we can see,
+        // so nobody can slip in another port.
         let (tell, port) = mpsc::channel();
         if let Some(log) = log {
             std::thread::spawn(move || {
@@ -88,7 +88,7 @@ impl Server {
                     if let Some(port) = listening_port(&line) {
                         let _ = tell.send(port);
                     }
-                    // Остальное читаем и выбрасываем, чтобы канал не переполнился.
+                    // Read and discard the rest so that the pipe does not fill up.
                 }
             });
         }
@@ -123,7 +123,7 @@ impl Server {
         let io = |_| FindError::Unavailable;
         let mut s = TcpStream::connect_timeout(&self.addr, Duration::from_secs(2)).map_err(io)?;
         s.set_read_timeout(Some(timeout)).map_err(io)?;
-        // Ключ уходит только вместе с настоящим запросом, но не с проверкой готовности.
+        // The key is sent only with a real request, never with the readiness check.
         let auth = body.map_or(String::new(), |_| format!("Authorization: Bearer {}\r\n", self.key));
         let body = body.unwrap_or("");
         let length = body.len();
@@ -171,11 +171,11 @@ impl Finder for Server {
         if !self.alive() {
             return Err(FindError::Unavailable);
         }
-        // Пределы не дают модели зациклиться на повторах.
+        // The limits keep the model from looping on repeats.
         let list = json!({"type":"array","maxItems":MAX_ITEMS,"items":{"type":"string","maxLength":MAX_LENGTH}});
         let limit = (page.chars().count() * 2 / 3).clamp(300, 2000);
-        // Порядок полей влияет на полноту: с «person» на первом месте модель пропускала людей
-        // (51 из 54 против 53), поэтому поля идут по алфавиту.
+        // Field order affects recall: with "person" first the model missed people
+        // (51 of 54 versus 53), so the fields are in alphabetical order.
         let mut names: Vec<&str> = KINDS.iter().map(|(n, _)| *n).collect();
         names.sort_unstable();
         let properties: serde_json::Map<String, Value> = names.iter().map(|n| (n.to_string(), list.clone())).collect();
@@ -196,7 +196,7 @@ impl Finder for Server {
 }
 
 impl Phrases for Server {
-    /// Перевод должности или числа прописью. Человек всё равно видит результат в таблице.
+    /// Translates a job title or a number in words. A person sees the result in the table anyway.
     fn translate(&mut self, text: &str, from: Lang, to: Lang) -> Option<String> {
         const NAMES: [&str; 5] = ["Belarusian", "Russian", "Ukrainian", "English", "Italian"];
         let system = format!(
@@ -220,7 +220,7 @@ impl Phrases for Server {
     }
 }
 
-/// Порт из строки журнала. Разные версии пишут то `127.0.0.1`, то `localhost`.
+/// The port from a log line. Different versions write either `127.0.0.1` or `localhost`.
 fn listening_port(line: &str) -> Option<u16> {
     let (_, address) = line.split_once("listening on http://")?;
     let (_, port) = address.trim().trim_end_matches('/').rsplit_once(':')?;
@@ -230,7 +230,7 @@ fn listening_port(line: &str) -> Option<u16> {
 fn parse_answer(answer: &str) -> Option<Vec<(Kind, String)>> {
     let v: Value = serde_json::from_str(answer).ok()?;
     let choice = &v["choices"][0];
-    // Ответ оборван по длине: часть данных потеряна, доверять нельзя.
+    // The answer was cut by length: some data is lost, so it cannot be trusted.
     if choice["finish_reason"] == "length" {
         return None;
     }
@@ -267,7 +267,7 @@ mod tests {
         let many = vec!["Гомель"; MAX_ITEMS];
         let full = json!({"person":many,"org":[],"address":[],"place":[],"position":[],"other":[]});
         let answer = json!({"choices":[{"finish_reason":"stop","message":{"content":full.to_string()}}]});
-        assert!(parse_answer(&answer.to_string()).is_none(), "упёрлись в предел — ответ неполный");
+        assert!(parse_answer(&answer.to_string()).is_none(), "hit the limit, so the answer is incomplete");
     }
 
     #[test]

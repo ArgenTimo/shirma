@@ -1,17 +1,17 @@
-; Установщик: программа, модель и всё нужное для работы без интернета. Права администратора не нужны.
-; Собирается packaging/build-installer.sh.
+; The installer: the program, the model and everything needed to work offline. No administrator rights.
+; Built by packaging/build-installer.sh. User-facing texts are in ru.isl.
 #ifndef Version
   #define Version "0.1.0"
 #endif
 #ifndef Stage
-  #error Stage: папка с файлами программы
+  #error Stage: the folder with program files
 #endif
 
 [Setup]
 AppId={{7E1B2C64-52C8-4B1E-9A53-5C1B0F6D8A31}
-AppName=Ширма
+AppName={cm:App}
 AppVersion={#Version}
-AppVerName=Ширма {#Version}
+AppVerName={cm:App} {#Version}
 VersionInfoVersion={#Version}
 DefaultDirName={localappdata}\Programs\Shirma
 DisableDirPage=yes
@@ -24,7 +24,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 SetupIconFile={#Stage}\icon.ico
 UninstallDisplayIcon={app}\shirma.exe
-UninstallDisplayName=Ширма
+UninstallDisplayName={cm:App}
 WizardStyle=modern
 Compression=lzma2/fast
 SolidCompression=no
@@ -34,14 +34,7 @@ AppMutex=app.shirma.desktop-sim
 OutputBaseFilename={#OutputName}
 
 [Languages]
-Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
-
-[Messages]
-ru.WelcomeLabel1=Установка программы «Ширма»
-ru.WelcomeLabel2=Нажмите «Далее», и программа установится сама. Это займёт несколько минут.%n%nИнтернет не нужен.
-ru.FinishedHeadingLabel=Готово
-ru.FinishedLabelNoIcons=«Ширма» установлена. Её значок теперь на рабочем столе.
-ru.FinishedLabel=«Ширма» установлена. Её значок теперь на рабочем столе.
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,ru.isl"
 
 [Files]
 Source: "{#Stage}\shirma.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,12 +46,12 @@ Source: "{#Model}"; DestDir: "{localappdata}\app.shirma.desktop\models"; Flags: 
 #endif
 
 [Icons]
-Name: "{userdesktop}\Ширма"; Filename: "{app}\shirma.exe"
-Name: "{userprograms}\Ширма"; Filename: "{app}\shirma.exe"
+Name: "{userdesktop}\{cm:App}"; Filename: "{app}\shirma.exe"
+Name: "{userprograms}\{cm:App}"; Filename: "{app}\shirma.exe"
 
 [Run]
-Filename: "{app}\shirma.exe"; Description: "Открыть «Ширму»"; Flags: nowait postinstall skipifsilent
-; Кнопка «Обновить» ставит молча и открывает программу снова.
+Filename: "{app}\shirma.exe"; Description: "{cm:Open}"; Flags: nowait postinstall skipifsilent
+; The update button installs silently and opens the program again.
 Filename: "{app}\shirma.exe"; Flags: nowait; Check: Relaunch
 
 [InstallDelete]
@@ -70,7 +63,7 @@ begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
-{ Программа запускает обновление и выходит: даём ей на это время. }
+{ The program starts the update and exits: give it time to do so. }
 function InitializeSetup: Boolean;
 var
   I: Integer;

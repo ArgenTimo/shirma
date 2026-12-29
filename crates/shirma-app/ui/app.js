@@ -1,6 +1,6 @@
 "use strict";
-/* Окно только показывает и передаёт нажатия. Все решения принимает ядро (shirma_core::desk).
-   Текст документа вставляется только через textContent: разметка из документа не исполняется. */
+/* The window only shows things and passes clicks on. The core (shirma_core::desk) makes all decisions.
+   Document text is inserted only through textContent: markup from a document never runs. */
 
 const tauri = window.__TAURI__;
 const $ = id => document.getElementById(id);
@@ -24,7 +24,7 @@ function el(tag, props = {}, ...children) {
   e.append(...children.filter(c => c !== null && c !== undefined));
   return e;
 }
-/* Кнопка: на время работы выключается, ошибку показывает словами. */
+/* A button: disabled while it works, shows errors in words. */
 function button(text, look, action) {
   const b = el("button", { type: "button", className: look, textContent: text });
   b.addEventListener("click", () => run(action, b));
@@ -56,7 +56,7 @@ function notice(text, ...buttons) {
   all[0].focus();
 }
 
-// ---------------------------------------------------------------- начало
+// ---------------------------------------------------------------- start
 
 async function home() {
   const { cases } = await core("home");
@@ -105,7 +105,7 @@ function paste(id) {
   area.focus();
 }
 
-// ---------------------------------------------------------------- ожидание
+// ---------------------------------------------------------------- waiting
 
 async function progress(step, then) {
   const title = el("h1"), line = el("p", { "aria-live": "polite" }), fill = el("i"), bar = el("div", { className: "bar wait" }, fill);
@@ -128,7 +128,7 @@ async function progress(step, then) {
   }
 }
 
-// ---------------------------------------------------------------- проверка
+// ---------------------------------------------------------------- review
 
 let leaks = new Set();
 async function review(id) { leaks = new Set(); drawReview(await core("review", { id }), true); }
@@ -163,8 +163,8 @@ function drawReview(r, fresh) {
 
   const side = el("div", { className: "scroll" });
   if (r.seen.length) side.append(el("div", { className: "box" }, el("h2", { textContent: T.seenTitle }), el("p", { textContent: T.seenHelp })));
-  if (r.unchecked) side.append(el("div", { className: "box" }, el("h2", { textContent: T.uncheckedTitle }), el("p", { textContent: T.uncheckedHelp }), button(T.checked, "plain", () => act("checked"))));
-  if (r.doubts) side.append(el("div", { className: "box" }, el("h2", { textContent: T.doubts(r.doubts) }), el("p", { textContent: T.doubtsHelp }), el("div", { className: "row" }, button(T.next, "plain", nextDoubt), button(T.keepAll, "link", () => act("keep_all")))));
+  if (r.unchecked) side.append(el("div", { className: "box" }, el("h2", { textContent: T.uncheckedTitle }), el("p", { textContent: T.uncheckedHelp }), el("div", { className: "row" }, button(T.uncheckedShow, "plain", nextUnchecked), button(T.checked, "plain", () => act("checked")))));
+  if (r.doubts) side.append(el("div", { className: "box" }, el("h2", { textContent: T.doubts(r.doubts) }), el("p", { textContent: T.doubtsHelp }), doubtWords(sheet), el("div", { className: "row" }, button(T.hideAll, "plain", () => act("hide_all")), button(T.keepAll, "plain", () => act("keep_all")), button(T.next, "link", nextDoubt))));
   side.append(el("h2", { textContent: groups.size ? T.list : T.nothing }));
   for (const kind of Object.keys(T.kinds)) {
     if (!groups.has(kind)) continue;
@@ -172,6 +172,11 @@ function drawReview(r, fresh) {
     side.append(el("h3", { textContent: `${T.kinds[kind]}: ${g.size}` }), el("ul", {}, ...[...g.values()].map(x => el("li", {}, el("span", { textContent: x.text }), button(T.showIt, "link", () => act("show", x.at))))));
   }
   const save = button(T.save, "big", async () => {
+    if (r.unchecked) return notice(T.uncheckedAsk, [T.uncheckedShow, "big", nextUnchecked]);
+    if (r.doubts) {
+      const all = command => async () => { r = await core(command, { id: r.id }); drawReview(r); document.querySelector(".end .big").click(); };
+      return notice(T.doubtsAsk(r.doubts), [T.hideAll, "big", all("hide_all")], [T.keepAll, "plain", all("keep_all")], [T.next, "link", nextDoubt]);
+    }
     const s = await core("save", { id: r.id });
     if (s.leaks) {
       leaks = new Set(s.leaks);
@@ -191,15 +196,32 @@ function drawReview(r, fresh) {
   dropped = null;
 }
 
+/* The words in doubt in one list, so that a glance is enough. A click shows the place. */
+function doubtWords(sheet) {
+  const words = new Map();
+  for (const m of sheet.querySelectorAll("mark.Doubt")) if (!words.has(m.textContent.toLowerCase())) words.set(m.textContent.toLowerCase(), m);
+  return el("div", { className: "words" }, ...[...words.values()].map(m => button(m.textContent, "link", () => point(m))));
+}
+function point(m) {
+  document.querySelectorAll(".now").forEach(x => x.classList.remove("now"));
+  m.classList.add("now");
+  m.scrollIntoView({ block: "center" });
+}
+let place = -1;
+function nextUnchecked() {
+  // Neighbouring paragraphs make one place.
+  const all = [...document.querySelectorAll(".sheet p.unchecked")].filter(p => !(p.previousElementSibling && p.previousElementSibling.classList.contains("unchecked")));
+  if (!all.length) return;
+  place = (place + 1) % all.length;
+  all[place].scrollIntoView({ block: "start" });
+}
 let doubt = -1;
 function nextDoubt() {
   const all = [...document.querySelectorAll("mark.Doubt")];
   if (!all.length) return;
   doubt = (doubt + 1) % all.length;
-  document.querySelectorAll("mark.now").forEach(m => m.classList.remove("now"));
   const m = all[doubt];
-  m.classList.add("now");
-  m.scrollIntoView({ block: "center" });
+  point(m);
   setTimeout(() => m.click(), 60);
 }
 
@@ -230,7 +252,7 @@ function selectionBubble(act) {
   before.selectNodeContents(a);
   before.setEnd(range.startContainer, range.startOffset);
   const from = before.toString().length;
-  // Двойной щелчок в конце строки захватывает начало следующей: берём только первую строку.
+  // A double click at the end of a line grabs the start of the next one: take only the first line.
   const to = a === b ? from + range.toString().length : a.textContent.length;
   if (!a.textContent.slice(from, to).trim()) return;
   bubble(range.getBoundingClientRect(), el("div", { className: "row" }, button(T.hideIt, "big", async () => { s.removeAllRanges(); await act("hide", { paragraph: +a.dataset.i, from, to }); })), el("p", { textContent: T.everywhere }));
@@ -238,7 +260,7 @@ function selectionBubble(act) {
 document.addEventListener("mousedown", e => { if (!$("bubble").contains(e.target)) closeBubble(); });
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeBubble(); });
 
-// ---------------------------------------------------------------- можно переводить
+// ---------------------------------------------------------------- ready to translate
 
 async function saved(c) {
   let to = c.from === "it" || c.from === "en" ? "ru" : "it";
@@ -264,7 +286,7 @@ async function saved(c) {
   dropped = p => openTranslation(p, c.id);
 }
 
-// ---------------------------------------------------------------- возврат
+// ---------------------------------------------------------------- restore
 
 async function spellings(id) { drawSpellings(await core("spellings", { id })); }
 function drawSpellings(s) {
@@ -273,7 +295,7 @@ function drawSpellings(s) {
     const input = el("input", { value: r.text, "aria-label": `${T.inTranslation}: ${r.original}`, spellcheck: false });
     input.addEventListener("change", () => {
       const job = core("spell", { id: s.id, index: r.index, text: input.value }).then(next => {
-        // Та же фамилия в других строках исправилась сама.
+        // The same surname in other rows has been corrected too.
         next.rows.forEach((n, i) => { if (inputs[i] !== document.activeElement) inputs[i].value = n.text; });
       });
       pending.add(job);
@@ -307,3 +329,6 @@ if (tauri) tauri.event.listen("tauri://drag-drop", e => {
   if (path && dropped && $("notice").hidden) run(() => dropped(path));
 });
 run(home);
+
+document.title = $("home").textContent = T.app;
+$("steps").setAttribute("aria-label", T.stepsLabel);

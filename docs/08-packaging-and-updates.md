@@ -1,64 +1,64 @@
-# Установка и обновление
+# Installation and updating
 
-## Что получает пользователь
+## What the user gets
 
-Один файл `Ширма-установка.exe` (около 3 ГБ, вместе с моделью). Двойной щелчок → «Установить» → «Открыть». Права администратора и интернет не нужны, ярлык на рабочем столе создаётся сам.
+One file, `Shirma-Setup.exe` (about 3 GB, including the model). Double click → "Install" → "Open". Administrator rights and the internet are not needed; the desktop shortcut is created automatically.
 
-## Два файла выпуска
+## Two release files
 
-| Файл | Внутри | Для чего |
+| File | Contents | Purpose |
 |---|---|---|
-| Полный установщик | программа, llama-server, PDFium, OCR, WebView2, модель | первая установка |
-| Обновление | всё, кроме моделей | кнопка «Обновить» |
+| Full installer | program, llama-server, PDFium, OCR, WebView2, model | first installation |
+| Update | everything except the models | "Update" button |
 
-Модели лежат отдельно от программы, в `%LOCALAPPDATA%\Shirma\models`, и обновление их не трогает. Если новой версии нужна другая модель, программа скажет размер и докачает её частями с проверкой sha256. Старая удаляется после успешной проверки новой.
+The models are kept separately from the program, in `%LOCALAPPDATA%\Shirma\models`, and an update does not touch them. If a new version needs a different model, the program states the size and downloads it in parts with a sha256 check. The old one is deleted after the new one has been verified.
 
-## Проверенные ограничения
+## Verified limits
 
-- GitHub Releases принимает файлы **меньше 2 ГиБ**. Модель 4B весит 2,74 ГБ, поэтому полный установщик туда не поместится. Его собирает владелец и передаёт сам, а на GitHub лежат обновления и модель, разрезанная на части.
-- Inno Setup 6 делает один `Setup.exe` почти до 4 ГБ, это же предел Windows. Полный установщик помещается, но запас невелик.
-- Встроенное обновление Tauri требует подпись, отключить её нельзя.
+- GitHub Releases accepts files **smaller than 2 GiB**. The 4B model weighs 2.74 GB, so the full installer does not fit there. The owner builds it and hands it over personally, while GitHub holds the updates and the model cut into parts.
+- Inno Setup 6 makes a single `Setup.exe` of up to almost 4 GB, which is also the Windows limit. The full installer fits, but the margin is small.
+- Tauri's built-in updater requires a signature; it cannot be turned off.
 
-## Как устроено (ADR-004)
+## How it works (ADR-004)
 
-И полный установщик, и обновление делает Inno Setup из одного файла `packaging/shirma.iss`: разница только в модели. Ставится для текущего пользователя, запись в списке программ Windows одна. Модель не сжимается: выигрыша почти нет, а установка идёт дольше.
+Both the full installer and the update are made by Inno Setup from one file, `packaging/shirma.iss`: the only difference is the model. It installs for the current user, with a single entry in the Windows list of programs. The model is not compressed: there is almost no gain, and installation takes longer.
 
-## Кнопка «Обновить»
+## The "Update" button
 
-1. По нажатию программа читает `latest.json` последнего выпуска на GitHub. Сама, без нажатия, она в сеть не ходит.
-2. Проверяет подпись ed25519. В описании лежат версия, размер и sha256 установщика, поэтому подписи описания достаточно. Более старая или та же версия не ставится.
-3. Показывает, что изменилось, и спрашивает.
-4. Скачивает установщик, сверяет сумму, запускает его без вопросов и закрывается. Установщик открывает новую версию.
+1. When pressed, the program reads `latest.json` of the latest release on GitHub. It does not go online by itself, without a press.
+2. It checks the ed25519 signature. The description contains the version, size and sha256 of the installer, so signing the description is enough. An older or identical version is not installed.
+3. It shows what has changed and asks.
+4. It downloads the installer, verifies the checksum, runs it without questions and closes. The installer opens the new version.
 
-Модель и дела лежат отдельно от программы, обновление их не трогает. Возврата к прошлой версии пока нет.
+The model and cases are kept separately from the program; an update does not touch them. There is no rollback to the previous version yet.
 
-Обновляются готовые проверенные сборки, а не код из ветки.
+Updates are finished, tested builds, not code from a branch.
 
-## Как выпустить версию
+## How to release a version
 
-1. Поднять `version` в `Cargo.toml`.
-2. `packaging/build-windows.sh`, затем `packaging/build-installer.sh update`.
-3. `packaging/release.sh "Что нового"` — подпишет и выложит выпуск на GitHub.
+1. Raise `version` in `Cargo.toml`.
+2. `packaging/build-windows.sh`, then `packaging/build-installer.sh update`.
+3. `packaging/release.sh "What's new"` signs the release and publishes it on GitHub.
 
-Закрытый ключ хранится только у владельца, вне репозитория. Потеряется ключ — установленные программы не примут новых обновлений, поэтому нужна его копия в надёжном месте.
+Only the owner holds the private key, outside the repository. If the key is lost, installed programs will not accept new updates, so a copy of it is needed in a safe place.
 
-## Предупреждения и блокировки Windows
+## Windows warnings and blocking
 
-Без подписи SmartScreen показывает предупреждение, которое можно пройти. Smart App Control (SAC) строже: неизвестный неподписанный файл он блокирует. Защиту не обманываем, а делаем программу доверенной.
+Without a signature, SmartScreen shows a warning that can be passed. Smart App Control (SAC) is stricter: it blocks an unknown unsigned file. We do not trick the protection; we make the program trusted.
 
-Для 1.0 подписи Windows нет. План на случай, если SAC включён:
+There is no Windows signature for 1.0. The plan in case SAC is on:
 
-1. **Microsoft Store (основной путь).** Пакет MSIX подписывает Microsoft бесплатно, регистрация разработчика-физлица бесплатная, нужны документ и селфи. По ответам на форуме Microsoft, SAC пропускает программы из Store; проверить на первой сборке. Обновления тогда идут через Store, а модель поставляется отдельным пакетом или докачивается: проверить пределы размера.
-2. **Свой сертификат OV** от центра из Microsoft Trusted Root Program. Платно. Подписываются все `exe` и `dll`, включая llama-server и PDFium: одна неподписанная библиотека может вызвать блокировку. Новую программу SAC иногда блокирует и с верной подписью.
-3. **SignPath Foundation**: бесплатная подпись для открытых проектов. Нужны открытая лицензия и публичный репозиторий; малоизвестным проектам могут отказать.
-4. **Выключить SAC** — только решением владельца компьютера. С обновлений весны 2026 его можно включить обратно без переустановки, но есть сообщения о сбое этой возможности после октябрьского обновления. Перед выключением проверить номер сборки.
+1. **Microsoft Store (main path).** Microsoft signs the MSIX package for free, registration as an individual developer is free, an identity document and a selfie are needed. According to answers on the Microsoft forum, SAC lets programs from the Store through; verify on the first build. Updates then go through the Store, and the model is delivered as a separate package or downloaded: check the size limits.
+2. **Our own OV certificate** from an authority in the Microsoft Trusted Root Program. Paid. All `exe` and `dll` files are signed, including llama-server and PDFium: one unsigned library can cause blocking. SAC sometimes blocks a new program even with a valid signature.
+3. **SignPath Foundation**: free signing for open source projects. An open licence and a public repository are required; little-known projects may be refused.
+4. **Turn SAC off**: only by decision of the computer's owner. Since the spring 2026 updates it can be turned back on without reinstalling, but there are reports that this ability broke after the October update. Check the build number before turning it off.
 
-Не подходит: самоподписанный сертификат; Azure Artifact Signing (физлицам только США и Канада).
+Not suitable: a self-signed certificate; Azure Artifact Signing (individuals only in the USA and Canada).
 
-Чтобы не закрыть себе путь: MSIX не пишет в папку программы, поэтому дела и модели с самого начала хранятся только в папке данных пользователя.
+To keep this path open: MSIX does not write to the program folder, so from the very beginning cases and models are stored only in the user's data folder.
 
-Диагностика: «Просмотр событий» → CodeIntegrity → Operational, события 3076 и 3077 называют заблокированный файл.
+Diagnostics: "Event Viewer" → CodeIntegrity → Operational; events 3076 and 3077 name the blocked file.
 
 ## Linux
 
-AppImage или `.deb` из той же сборки, модель скачивается отдельно. Нужен разработчику и как проверка переносимости.
+AppImage or `.deb` from the same build, the model is downloaded separately. Needed by the developer and as a portability check.

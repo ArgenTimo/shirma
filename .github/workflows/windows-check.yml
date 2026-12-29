@@ -1,10 +1,10 @@
-# Полный путь на чистой Windows: установка, обновление кнопкой, документ туда и обратно. Запускается вручную.
+# The whole journey on clean Windows: install, update by the button, a document there and back. Started by hand.
 name: windows-check
 on:
   workflow_dispatch:
     inputs:
       from:
-        description: С какой версии обновляться
+        description: Version to update from
         default: "0.1.1"
 permissions:
   contents: read
@@ -17,10 +17,10 @@ jobs:
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222
     steps:
       - uses: actions/checkout@v4
-      - name: Папки пользователя с русским именем и пробелом
+      - name: User folders with a Cyrillic name and a space
         shell: pwsh
         run: |
-          $home2 = "C:\Users\Анна Ёлкина"
+          $home2 = "C:\Users\" + (-join [char[]](0x410,0x43D,0x43D,0x430,0x20,0x401,0x43B,0x43A,0x438,0x43D,0x430))
           $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
           foreach ($p in @(@("Local AppData","AppData\Local"), @("Desktop","Desktop"), @("Personal","Documents"))) {
             New-Item -ItemType Directory -Force "$home2\$($p[1])" | Out-Null
@@ -32,16 +32,16 @@ jobs:
           "HOME2=$home2" >> $env:GITHUB_ENV
           (Get-CimInstance Win32_OperatingSystem).Caption
           Get-Culture | Select-Object Name
-      - name: Установка прошлой версии без вопросов
+      - name: Install the earlier version silently
         shell: pwsh
         run: |
           $v = "${{ inputs.from }}"
           curl.exe -sSfL -o setup.exe "https://github.com/ArgenTimo/shirma/releases/download/v$v/Shirma-Update-$v.exe"
           $p = Start-Process .\setup.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=setup.log" -PassThru -Wait
-          "код установки $($p.ExitCode)"
+          "setup exit code $($p.ExitCode)"
           Get-ChildItem "$env:HOME2\Desktop", "$env:HOME2\AppData\Local\Programs\Shirma"
           if ($p.ExitCode -ne 0) { Get-Content setup.log -Tail 40; exit 1 }
-      - name: Модель
+      - name: Model
         shell: pwsh
         run: |
           $d = "$env:HOME2\AppData\Local\app.shirma.desktop\models"
@@ -49,7 +49,7 @@ jobs:
           curl.exe -sSfL -o "$d\Qwen3.5-4B-Q4_K_M.gguf" "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
           if ((Get-FileHash "$d\Qwen3.5-4B-Q4_K_M.gguf").Hash -ne "00FE7986FF5F6B463E62455821146049DB6F9313603938A70800D1FB69EF11A4") { exit 1 }
       - run: pip install -q playwright==1.* python-docx==1.* pillow
-      - name: Весь путь в окне программы
+      - name: The whole journey in the program window
         run: python tests/windows/walk.py
       - if: always()
         uses: actions/upload-artifact@v4

@@ -1,53 +1,53 @@
-# Моки и возврат данных
+# Mocks and restoring data
 
-Самая сложная часть: переводчик не сохраняет моки буквально. `Ковалёвой` станет `Kovaleva`, `14 марта 2024 года` станет `14 marzo 2024`, `1 280,00` станет `1,280.00`.
+The hardest part: the translator does not keep mocks literally. `Ковалёвой` becomes `Kovaleva`, `14 марта 2024 года` becomes `14 marzo 2024`, `1 280,00` becomes `1,280.00`.
 
-## Свойства мока
+## Properties of a mock
 
-- Тот же тип, язык, род, число и **падеж**: рядом с верными окончаниями перевод получается лучше.
-- Уникален внутри документа, не совпадает ни с одним словом оригинала и с другими моками, в том числе после транслитерации.
-- Один оригинал — один мок по всему документу.
-- Имена и города берутся из собранного вручную словаря с готовыми формами по падежам и ожидаемыми написаниями на других языках.
-- Номера сохраняют вид (буквы, цифры, пробелы). Контрольная сумма намеренно неверна, чтобы номер не оказался чьим-то.
-- Почта на `example.org`. Телефоны из диапазонов для примеров, где они есть.
-- Даты сдвигаются на одно случайное число дней для всего документа: порядок событий и сроки сохраняются. Год остаётся правдоподобным.
-- Суммы получают новое значение той же длины. Связь «цифрами и прописью» сохраняется. Итоги таблиц после замены не сходятся, это указано в просьбе для ИИ.
-- Короткие числа (`3`, `30`) не бывают уникальными, поэтому их место запоминается вместе с соседним текстом.
+- The same type, language, gender, number and **grammatical case**: with correct endings around it, the translation comes out better.
+- Unique within the document; does not match any word of the original or any other mock, including after transliteration.
+- One original, one mock across the whole document.
+- Names and cities come from a hand-made dictionary with ready case forms and expected spellings in other languages.
+- Numbers keep their shape (letters, digits, spaces). The checksum is deliberately wrong so that the number does not turn out to be someone's.
+- Email at `example.org`. Phones from ranges reserved for examples, where they exist.
+- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. The year stays plausible.
+- Amounts get a new value of the same length. The link between "in digits" and "in words" is preserved. Table totals do not add up after replacement; the request for the AI says so.
+- Short numbers (`3`, `30`) are never unique, so their place is remembered together with the neighbouring text.
 
-## Просьба для ИИ
+## Request for the AI
 
-Копируется кнопкой: перевести на выбранный язык, вернуть Word с тем же порядком абзацев и таблиц, не менять имена, номера и суммы, не исправлять итоги, ничего не пропускать и не добавлять пояснений.
+Copied with a button: translate into the chosen language, return a Word file with the same order of paragraphs and tables, do not change names, numbers and amounts, do not correct totals, do not skip anything and do not add explanations.
 
-## Поиск моков в переводе
+## Finding mocks in the translation
 
-1. Сопоставляем абзацы и ячейки оригинала и перевода по порядку, структуре и найденным мокам.
-2. В паре абзацев ищем по очереди: точное совпадение → то же без пробелов и регистра → известная форма или транслитерация → разбор даты и числа по значению → близкое написание.
-3. Чего не нашли, спрашиваем у локальной модели, с той же проверкой цитаты.
-4. Остаток показываем человеку. Два кандидата на одно место тоже решает человек.
+1. We match paragraphs and cells of the original and the translation by order, structure and mocks found.
+2. In a pair of paragraphs we search in turn: exact match → the same ignoring spaces and letter case → a known form or transliteration → parsing a date or number by value → similar spelling.
+3. For what we did not find, we ask the local model, with the same quote check.
+4. The remainder is shown to the person. Two candidates for one place are also decided by the person.
 
-Все найденные места заменяются за один проход, чтобы вставленный оригинал не был принят за другой мок.
+All the places found are replaced in one pass, so that an inserted original is not taken for another mock.
 
-## Как писать настоящие данные на другом языке
+## How to write real data in another language
 
-Вернуть исходную строку недостаточно: в итальянском тексте нельзя оставить `Мельниковой О.П.` кириллицей.
+Returning the source string is not enough: `Мельниковой О.П.` cannot be left in Cyrillic in an Italian text.
 
-| Тип | Что делаем |
+| Type | What we do |
 |---|---|
-| Имена | Транслитерация по выбранным правилам. Написание в паспорте может отличаться, поэтому поле всегда показывается |
-| Имя в славянском переводе | Именительный падеж, затем форма по падежу мока в этом месте |
-| Даты, суммы | Настоящее значение в формате, который выбрал переводчик |
-| Прописью | Число превращает в слова код, человек подтверждает |
-| Города | Словарь известных названий, иначе транслитерация |
-| Организации | Кавычки и форма собственности из перевода, имя транслитерируется |
-| Должности | Предлагает локальная модель, человек подтверждает |
-| Номера, счета, почта | Без изменений |
+| Names | Transliteration by the chosen rules. The spelling in the passport may differ, so the field is always shown |
+| A name in a Slavic translation | Nominative case, then the form matching the mock's case in that place |
+| Dates, amounts | The real value in the format chosen by the translator |
+| In words | Code turns the number into words, the person confirms |
+| Cities | Dictionary of known names, otherwise transliteration |
+| Organisations | Quotation marks and legal form from the translation, the name is transliterated |
+| Job titles | The local model suggests, the person confirms |
+| Numbers, accounts, email | Unchanged |
 
-Подтверждённые написания хранятся только в деле. Общая память между документами — в бэклоге: это отдельный склад личных данных.
+Confirmed spellings are stored only in the case. Shared memory between documents is in the backlog: it would be a separate store of personal data.
 
-## Сборка
+## Assembly
 
-- **Структура совпала:** берём каркас оригинала и вставляем текст перевода в его абзацы. Оформление внутри абзаца (жирное слово) переносим по мокам и положению; если не вышло, абзац получает своё основное оформление.
-- **Структура отличается местами:** сопоставленное вставляем в каркас, спорные абзацы показываем.
-- **Структура другая целиком:** предупреждаем и возвращаем данные прямо в присланный файл с его оформлением.
+- **The structure matched:** we take the frame of the original and insert the translated text into its paragraphs. Formatting inside a paragraph (a bold word) is carried over by mocks and position; if that fails, the paragraph gets its main formatting.
+- **The structure differs in places:** what was matched goes into the frame, disputed paragraphs are shown.
+- **The structure is entirely different:** we warn the person and restore the data directly in the file we were given, with its own formatting.
 
-Страницы не совпадут одна в одну, потому что перевод другой длины. Порядок, стили, таблицы, поля и явные разрывы сохраняются.
+Pages will not match one to one, because the translation has a different length. Order, styles, tables, margins and explicit breaks are preserved.

@@ -1,62 +1,62 @@
-# Архитектура
+# Architecture
 
 ```
-┌──────────────── Ширма (один процесс, Tauri 2) ────────────────┐
-│ интерфейс (TypeScript) ── команды/события ── shirma-app       │
+┌──────────────── Shirma (one process, Tauri 2) ────────────────┐
+│ interface (TypeScript) ── commands/events ── shirma-app       │
 │                                                │              │
 │                                          shirma-core          │
 │    ┌──────────┬───────────┬──────────┬─────────┼─────────┐    │
 │  docx        pdf        detect      mock     restore   vault  │
 └───────────────┼───────────┼───────────────────────────────────┘
-          PDFium, ONNX   llama-server (дочерний процесс, 127.0.0.1)
+          PDFium, ONNX   llama-server (child process, 127.0.0.1)
 ```
 
-## Модули (Cargo workspace)
+## Modules (Cargo workspace)
 
-| Крейт | Отвечает за |
+| Crate | Responsible for |
 |---|---|
-| `shirma-core` | Всё ядро, без интерфейса. Модули: `xml`, `docx`, `sanitize`, `rules`, `llm`, `detect`, `mock`, `restore`, `vault`, `pdf` |
-| `shirma-cli` | То же из командной строки, для тестов и CI |
-| `shirma-app` | Tauri: окна, команды, обновление |
+| `shirma-core` | The whole core, without the interface. Modules: `xml`, `docx`, `sanitize`, `rules`, `llm`, `detect`, `mock`, `restore`, `vault`, `pdf` |
+| `shirma-cli` | The same from the command line, for tests and CI |
+| `shirma-app` | Tauri: windows, commands, updating |
 
-Ядро — один крейт с модулями: части тесно связаны общими типами, отдельные крейты только добавили бы связок.
+The core is one crate with modules: the parts are closely tied by shared types, and separate crates would only add glue.
 
-## Шаги и контракты
+## Steps and contracts
 
-Каждый шаг берёт сохранённое состояние дела и пишет новое, поэтому работа продолжается с последней готовой страницы.
+Each step takes the saved state of the case and writes a new one, so work resumes from the last finished page.
 
-| Шаг | Вход → выход | Проверка |
+| Step | Input → output | Check |
 |---|---|---|
-| Чтение | файл → `Document` | запись без изменений даёт тот же вид |
-| Разметка | страница → `Vec<Finding>` | текст находки точно совпадает с местом в документе |
-| Сведение | находки → `Vec<Entity>` | каждая находка принадлежит одной записи |
-| Замена | документ + записи → DOCX | поиск оригиналов по всему файлу ничего не дал |
-| Поиск моков | перевод + записи → `Vec<Match>` | каждая запись найдена или стоит в списке ненайденных |
-| Сборка | каркас + перевод → DOCX | файл открывается, моков в нём не осталось |
+| Reading | file → `Document` | writing without changes gives the same appearance |
+| Marking | page → `Vec<Finding>` | the finding's text exactly matches the place in the document |
+| Consolidation | findings → `Vec<Entity>` | every finding belongs to one record |
+| Replacement | document + records → DOCX | a search for originals across the whole file found nothing |
+| Mock search | translation + records → `Vec<Match>` | every record is found or is in the not-found list |
+| Assembly | frame + translation → DOCX | the file opens, no mocks are left in it |
 
-## Модель документа
+## Document model
 
-`Document` хранит исходный пакет DOCX и ссылки на текстовые узлы в нём. Мы меняем текст в узлах, а остальной XML не трогаем. Для PDF пакет DOCX создаётся при чтении, дальше путь общий.
+`Document` holds the original DOCX package and references to the text nodes in it. We change the text in the nodes and leave the rest of the XML alone. For PDF, the DOCX package is created during reading; from there the path is shared.
 
-Текст абзаца собирается из всех его кусков (`w:t`), потому что Word часто режет одно слово на несколько. Находка хранит позиции в собранном тексте и раскладывается обратно на куски.
+The text of a paragraph is assembled from all its pieces (`w:t`), because Word often cuts one word into several. A finding stores positions in the assembled text and is mapped back to the pieces.
 
-Страница — это единица обработки, а не хранения. В DOCX точных страниц нет: берём `lastRenderedPageBreak` и явные разрывы, если их нет, режем примерно по 2500 знаков на границе абзаца или строки таблицы.
+A page is a unit of processing, not of storage. DOCX has no exact pages: we use `lastRenderedPageBreak` and explicit breaks; if there are none, we cut at roughly 2500 characters on a paragraph or table row boundary.
 
-## Локальная модель
+## Local model
 
-- `llama-server` из официального релиза llama.cpp, сборка Vulkan; если видеокарта не подошла, CPU.
-- Случайный порт, только `127.0.0.1`, случайный ключ API на каждый запуск, логирование запросов выключено.
-- Дочерний процесс входит в Windows Job Object: закрылась программа, закрылся и он.
-- Ответ ограничен JSON-схемой, температура 0. Страницы с небольшим перекрытием.
-- Модель загружается при первой разметке и выгружается после простоя.
+- `llama-server` from the official llama.cpp release, Vulkan build; CPU if the graphics card is not suitable.
+- Random port, `127.0.0.1` only, a random API key for each launch, request logging turned off.
+- The child process belongs to a Windows Job Object: when the program closes, so does it.
+- The answer is constrained by a JSON schema, temperature 0. Pages overlap slightly.
+- The model is loaded at the first marking and unloaded after idling.
 
-## Прошлые проекты: что берём
+## Past projects: what we take
 
-| Откуда | Что |
+| From | What |
 |---|---|
-| re-traductor | Подход к `llama-server` на разных ОС, выбор GPU, `models.lock.json` с sha256, матрица CI, установщик Inno Setup для текущего пользователя, защита от осиротевших процессов |
-| holovoice | Выпуск обновлений через GitHub Releases. Там обновления не проверяются по подписи; здесь подпись обязательна |
-| inboxscout | Правила против инструкций внутри документа: у модели нет инструментов, ответ строго по схеме |
-| agent-desk | Проверка вывода на утечку последним шагом |
+| re-traductor | The approach to `llama-server` on different OSes, GPU selection, `models.lock.json` with sha256, the CI matrix, the Inno Setup installer for the current user, protection against orphaned processes |
+| holovoice | Shipping updates through GitHub Releases. There, updates are not checked by signature; here a signature is mandatory |
+| inboxscout | Rules against instructions inside a document: the model has no tools, the answer strictly follows the schema |
+| agent-desk | Checking the output for leaks as the last step |
 
-Код этих проектов на Python и JavaScript, поэтому переносим решения, а не файлы.
+The code of these projects is in Python and JavaScript, so we carry over decisions, not files.

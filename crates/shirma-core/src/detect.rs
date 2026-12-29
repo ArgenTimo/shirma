@@ -1,4 +1,4 @@
-//! Сведение находок по всему документу: правила + модель + поиск тех же данных в других местах.
+//! Combines findings across the whole document: rules + model + a search for the same data elsewhere.
 
 use crate::docx::Paragraph;
 use crate::lang::distance;
@@ -17,21 +17,21 @@ pub enum FindError {
 }
 
 pub trait Finder {
-    /// Точные цитаты из страницы.
+    /// Exact quotes from the page.
     fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError>;
 }
 
 #[derive(Debug, Default)]
 pub struct Detection {
-    /// Находки по абзацам, по порядку, без пересечений.
+    /// Findings by paragraph, in order, without overlaps.
     pub findings: Vec<Vec<Finding>>,
-    /// Места, на которые человеку стоит посмотреть.
+    /// Places a person should look at.
     pub doubts: Vec<(usize, Range<usize>)>,
-    /// Абзацы страниц, где модель не дала надёжного ответа.
+    /// Paragraphs of the pages where the model gave no reliable answer.
     pub unchecked_pages: Vec<Range<usize>>,
 }
 
-/// Делит документ на страницы: по разметке Word, а длинные ещё и по размеру.
+/// Splits the document into pages: by Word's markup, and long ones by size as well.
 pub fn pages(ps: &[Paragraph]) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let (mut start, mut size) = (0, 0);
@@ -53,12 +53,12 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
     let mut d = Detection { findings: vec![Vec::new(); ps.len()], ..Default::default() };
     let mut quotes: BTreeMap<String, Kind> = BTreeMap::new();
     let mut soft: BTreeSet<String> = BTreeSet::new();
-    // Имена, которых на странице нет в таком виде: модель их исказила.
+    // Names that are not on the page in this form: the model distorted them.
     let mut distorted: Vec<(Range<usize>, String)> = Vec::new();
     let pages = pages(ps);
     for (n, page) in pages.iter().enumerate() {
         progress(n, pages.len());
-        // Строки из одних цифр разбирают правила, повторы модели не нужны.
+        // Lines of digits only are handled by rules; the model does not need repeats.
         let mut seen = BTreeSet::new();
         let text: Vec<&str> = ps[page.clone()]
             .iter()
@@ -75,7 +75,7 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
                 for (kind, quote) in items {
                     for q in quote.lines().map(str::trim) {
                         if !is_data(q) {
-                            // Фамилия может совпасть с ролью основой («Стороно»): имя молча не отбрасываем.
+                            // A surname may share its stem with a role («Стороно»): a name is never dropped silently.
                             if kind == Kind::Person && !q.is_empty() && !known_role(q) {
                                 soft.insert(q.to_string());
                             }
@@ -89,10 +89,10 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
                             }
                             continue;
                         }
-                        // Название разорвано на две строки, а модель его склеила.
+                        // A name was broken over two lines and the model joined it.
                         let parts = locate(&text.replace('\n', " "), q);
                         if parts.is_empty() {
-                            // Модель пересказала вместо цитаты: её слова, которые есть на странице, покажем человеку.
+                            // The model paraphrased instead of quoting: show a person its words that are on the page.
                             let open = rules::public(q);
                             let named: Vec<&str> = words(q)
                                 .into_iter()
@@ -164,8 +164,8 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
             if rules::law_covers(f.kind) {
                 return !laws.iter().any(|l| overlaps(l, &f.range));
             }
-            // Название целиком внутри ссылки на закон. Состав таких ссылок задан списком слов,
-            // кроме «… Act 1971»: там решает человек.
+            // A name entirely inside a reference to a law. The wording of such references is set by a word list,
+            // except for "… Act 1971": there a person decides.
             let inside = matches!(f.kind, Kind::Org | Kind::Other)
                 && laws.iter().any(|l| l.start <= f.range.start && f.range.end <= l.end);
             if inside && acts.iter().any(|a| overlaps(a, &f.range)) {
@@ -188,7 +188,7 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
             .filter(|(i, w)| looks_like(&ps[*i].text[w.clone()], &name))
             .collect();
         if near.is_empty() {
-            // Ничего похожего: что именно модель имела в виду, неизвестно. Пусть страницу прочитает человек.
+            // Nothing similar: it is unknown what exactly the model meant. Let a person read the page.
             if !d.unchecked_pages.contains(&page) {
                 d.unchecked_pages.push(page);
             }
@@ -218,7 +218,7 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
     d
 }
 
-/// Спрашивает модель. Если ответ негодный, делит страницу пополам: повтор того же вопроса дал бы то же.
+/// Asks the model. If the answer is unusable, splits the page in half: repeating the question would give the same.
 fn ask(finder: &mut dyn Finder, text: &str, splits: u8) -> Result<Vec<(Kind, String)>, FindError> {
     let error = match finder.find(text) {
         Ok(items) => return Ok(items),
@@ -236,7 +236,7 @@ fn ask(finder: &mut dyn Finder, text: &str, splits: u8) -> Result<Vec<(Kind, Str
     }
 }
 
-const ROLES: [&str; 70] = [
+const ROLES: [&str; 112] = [
     "annex",
     "appendix",
     "penalty",
@@ -307,10 +307,56 @@ const ROLES: [&str; 70] = [
     "acquirente",
     "contratto",
     "parti",
+    "истец",
+    "истица",
+    "ответчик",
+    "ответчица",
+    "представитель",
+    "заявитель",
+    "должник",
+    "взыскатель",
+    "получатель",
+    "получательница",
+    "свидетель",
+    "позивач",
+    "позивачка",
+    "відповідач",
+    "відповідачка",
+    "представник",
+    "представниця",
+    "заявник",
+    "заявниця",
+    "боржник",
+    "стягувач",
+    "отримувач",
+    "отримувачка",
+    "свідок",
+    "пазоўнік",
+    "адказчык",
+    "прадстаўнік",
+    "заяўнік",
+    "сведка",
+    "plaintiff",
+    "claimant",
+    "defendant",
+    "respondent",
+    "applicant",
+    "representative",
+    "witness",
+    "attore",
+    "convenuto",
+    "ricorrente",
+    "resistente",
+    "rappresentante",
+    "testimone",
 ];
 
-// Беглая гласная: «продавец» — «продавца».
-const SELLER: [&str; 10] = [
+// A fleeting vowel: «продавец» — «продавца».
+const SELLER: [&str; 14] = [
+    "истца",
+    "истцу",
+    "истцом",
+    "истце",
     "продавца",
     "продавцу",
     "продавцом",
@@ -323,21 +369,25 @@ const SELLER: [&str; 10] = [
     "продавцю",
 ];
 
-/// Роль или служебное слово ровно в том виде, как в списке.
+/// A role or service word exactly as it is in the list.
 fn known_role(quote: &str) -> bool {
     let q = quote.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     q.is_empty() || ROLES.contains(&q.as_str()) || SELLER.contains(&q.as_str())
 }
 
-/// Обычные слова, которые модель иногда принимает за данные.
+/// Ordinary words that the model sometimes takes for data.
 fn is_data(quote: &str) -> bool {
+    // «Представник позивачки»: every word is a role.
+    if quote.split_whitespace().nth(1).is_some() {
+        return quote.split_whitespace().any(is_data);
+    }
     let q = quote.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-    // «Покупателя», «Продавцу»: те же роли в других падежах.
+    // «Покупателя», «Продавцу»: the same roles in other cases.
     let role = |r: &&str| *r == q || is_cyrillic(r) && r.chars().count() >= 5 && stem(r) == stem(&q);
     !known_role(quote) && !ROLES.iter().any(role)
 }
 
-/// «Earned income tax»: вид налога, а не имя. Не скрываем, но показываем человеку.
+/// "Earned income tax" is a kind of tax, not a name. Do not hide it, but show it to a person.
 fn is_common_phrase(kind: Kind, quote: &str) -> bool {
     const KNOWN: [&str; 44] = [
         "income",
@@ -391,14 +441,14 @@ fn is_common_phrase(kind: Kind, quote: &str) -> bool {
         let low = quote[w.clone()].to_lowercase();
         KNOWN.contains(&low.as_str()) || SMALL.contains(&low.as_str())
     };
-    // Незнакомое слово — скрываем: лишняя замена лучше утечки.
+    // An unknown word is hidden: an extra replacement is better than a leak.
     matches!(kind, Kind::Other | Kind::Org)
         && list.len() >= 2
         && !quote.chars().any(|c| c.is_ascii_digit())
         && list.iter().all(known)
 }
 
-/// Убирает из находки страны и министерства; остаток скрываем, только если в нём есть имя.
+/// Removes countries and ministries from a finding; the rest is hidden only if it contains a name.
 fn without_public(text: &str, f: Finding, public: &[rules::Public]) -> Vec<Finding> {
     const GENERIC: [&str; 26] = [
         "inspectorate",
@@ -454,7 +504,7 @@ fn without_public(text: &str, f: Finding, public: &[rules::Public]) -> Vec<Findi
             is_capitalised(w) && !GENERIC.contains(&w.to_lowercase().as_str())
         })
     };
-    // «Bank of Italy»: страна — часть названия, скрываем целиком.
+    // "Bank of Italy": the country is part of the name, hide it whole.
     let rest: Vec<_> = pieces.into_iter().filter(named).collect();
     if !rest.is_empty() && !inside.iter().any(|p| p.ministry) {
         return vec![f];
@@ -468,7 +518,7 @@ fn without_public(text: &str, f: Finding, public: &[rules::Public]) -> Vec<Findi
         .collect()
 }
 
-/// «ОВД» вместо «РОВД», «Мельничкова» вместо «Мельникова».
+/// «ОВД» instead of «РОВД», «Мельничкова» instead of «Мельникова».
 fn looks_like(word: &str, name: &str) -> bool {
     let (a, b) = (word.to_lowercase(), name.to_lowercase());
     let (la, lb) = (a.chars().count(), b.chars().count());
@@ -478,12 +528,12 @@ fn looks_like(word: &str, name: &str) -> bool {
             || la >= 4 && stem(&a) == stem(&b))
 }
 
-/// Инициалы до и после фамилии: «О.П. Мельникова», «Мельниковой О. П.».
+/// Initials before and after a surname: «О.П. Мельникова», «Мельниковой О. П.».
 fn initials_near(text: &str, name: &Range<usize>) -> Vec<Range<usize>> {
     static AFTER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[\s\u{a0}]*((?:\p{Lu}\.[\s\u{a0}]*){1,3})").expect("верное правило"));
+        LazyLock::new(|| Regex::new(r"^[\s\u{a0}]*((?:\p{Lu}\.[\s\u{a0}]*){1,3})").expect("valid rule"));
     static BEFORE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|[^\p{L}])((?:\p{Lu}\.[\s\u{a0}]*){1,3})$").expect("верное правило"));
+        LazyLock::new(|| Regex::new(r"(?:^|[^\p{L}])((?:\p{Lu}\.[\s\u{a0}]*){1,3})$").expect("valid rule"));
     let after = AFTER.captures(&text[name.end..]).and_then(|c| c.get(1)).map(|m| {
         let end = name.end + m.start() + m.as_str().trim_end().len();
         name.end + m.start()..end
@@ -492,7 +542,7 @@ fn initials_near(text: &str, name: &Range<usize>) -> Vec<Range<usize>> {
     after.into_iter().chain(before).collect()
 }
 
-/// Все места цитаты в тексте как отдельного слова; пробелы и кавычки могут отличаться видом.
+/// All places where the quote occurs as a separate word; spaces and quotation marks may look different.
 pub(crate) fn locate(text: &str, quote: &str) -> Vec<Range<usize>> {
     fn plain(c: char) -> char {
         match c {
@@ -554,7 +604,7 @@ fn is_cyrillic(w: &str) -> bool {
     w.chars().any(|c| ('\u{400}'..='\u{52f}').contains(&c))
 }
 
-/// Основа без падежного окончания: до трёх последних букв, но не короче трёх.
+/// The stem without a case ending: up to three last letters off, but no shorter than three.
 pub(crate) fn stem(word: &str) -> String {
     let w: String = word.to_lowercase().replace('ё', "е");
     if !is_cyrillic(&w) {
@@ -569,7 +619,7 @@ pub(crate) fn stem(word: &str) -> String {
         if let Some(s) = w.strip_suffix(e)
             && s.chars().count() >= 3
         {
-            // «Ковалёв» — это основа, а не «Ковал» с окончанием «-ов».
+            // «Ковалёв» is a stem, not «Ковал» with the ending «-ов».
             if e == "ов" || e == "ом" && s.chars().count() < 4 {
                 continue;
             }
@@ -587,7 +637,7 @@ fn name_stems(quotes: &BTreeMap<String, Kind>) -> BTreeMap<String, Kind> {
         }
         for w in words(q) {
             let w = &q[w];
-            // Короткие латинские части («Dal Pozzo») не склоняются, ложных совпадений почти нет.
+            // Short Latin parts ("Dal Pozzo") are not declined, and there are almost no false matches.
             let shortest = if is_cyrillic(w) { 4 } else { 3 };
             if is_capitalised(w) && w.chars().count() >= shortest {
                 out.entry(stem(w)).or_insert(*kind);
@@ -601,7 +651,7 @@ fn same_name(word: &str, stems: &BTreeMap<String, Kind>) -> Option<Kind> {
     (is_capitalised(word) && word.chars().count() >= 3).then(|| stems.get(&stem(word)).copied()).flatten()
 }
 
-/// Склеивает правила и модель. Точный тип из правил важнее, но скрытое место только растёт.
+/// Merges rules and model. The exact type from the rules wins, but the hidden span only grows.
 fn merge(text: &str, rules: Vec<Finding>, model: Vec<Finding>) -> Vec<Finding> {
     let mut all: Vec<Finding> = rules.into_iter().chain(model).collect();
     all.sort_by_key(|f| (f.range.start, std::cmp::Reverse(f.range.end)));
@@ -615,7 +665,7 @@ fn merge(text: &str, rules: Vec<Finding>, model: Vec<Finding>) -> Vec<Finding> {
                 }
                 last.range.end = last.range.end.max(f.range.end);
             }
-            // Части одного имени или адреса рядом: «Ковалевич» «Игорь».
+            // Parts of one name or address side by side: «Ковалевич» «Игорь».
             Some(last)
                 if last.kind == f.kind
                     && matches!(f.kind, Kind::Person | Kind::Address)
@@ -629,7 +679,7 @@ fn merge(text: &str, rules: Vec<Finding>, model: Vec<Finding>) -> Vec<Finding> {
     out
 }
 
-/// Слова с большой буквы в середине предложения, которые никто не отметил.
+/// Capitalised words in the middle of a sentence that nobody marked.
 fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<(usize, Range<usize>)> {
     let mut lower = BTreeSet::new();
     for p in ps {
@@ -644,7 +694,7 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<(usize, Range<usiz
     for (i, p) in ps.iter().enumerate() {
         let laws = rules::laws(&p.text);
         let public = rules::public(&p.text);
-        // Заголовок заглавными буквами — не имя собственное.
+        // A heading in capitals is not a proper name.
         let shouting = !p.text.chars().any(char::is_lowercase);
         for w in words(&p.text) {
             let word = &p.text[w.clone()];
@@ -707,15 +757,17 @@ mod tests {
             let d = detect(&ps, &mut Fake(vec![(Kind::Person, q)]), |_, _| ());
             d.unchecked_pages.len()
         };
-        assert_eq!(unchecked("Свиридова Ольга"), 1, "одно имя нашлось, второго нет");
-        assert_eq!(unchecked("Свиридова, Республика Беларусь"), 1, "страна ничего не доказывает");
+        assert_eq!(unchecked("Свиридова Ольга"), 1, "one name was found, the other was not");
+        assert_eq!(unchecked("Свиридова, Республика Беларусь"), 1, "a country proves nothing");
         let d = detect(&ps, &mut Fake(vec![(Kind::Person, "Мельничкова")]), |_, _| ());
         let shown: Vec<&str> = d.doubts.iter().map(|(i, r)| &ps[*i].text[r.clone()]).collect();
-        assert!(d.unchecked_pages.is_empty() && shown.contains(&"Мельникова"), "показано похожее место: {shown:?}");
+        assert!(d.unchecked_pages.is_empty() && shown.contains(&"Мельникова"), "a similar place is shown: {shown:?}");
         let d = detect(&[para("Иск подал Сторонов")], &mut Fake(vec![(Kind::Person, "Сторонов")]), |_, _| ());
-        assert!(!d.findings[0].is_empty() || !d.doubts.is_empty(), "фамилия, похожая на роль, не теряется");
+        assert!(!d.findings[0].is_empty() || !d.doubts.is_empty(), "a surname resembling a role is not lost");
         assert!(!is_data("Покупателя") && !is_data("Продавцу") && is_data("Покупайло"));
-        assert_eq!(unchecked("Ольга, Заря"), 0, "все слова на странице есть");
+        assert!(!is_data("Представник позивачки") && !is_data("Відповідач") && !is_data("истца"));
+        assert!(is_data("Позивачка Гнатюк") && is_data("адвокат"));
+        assert_eq!(unchecked("Ольга, Заря"), 0, "all the words are on the page");
     }
 
     #[test]
@@ -753,7 +805,7 @@ mod tests {
         assert_eq!(got[5], ["Bank of Italy", "Ministry of Sound Ltd"]);
         assert_eq!((got[6].clone(), got[7].clone()), (vec!["Farnley Holdings"], vec!["Limited"]));
         assert_eq!(got[8], ["Rossi legal studio"]);
-        assert!(d.unchecked_pages.is_empty(), "разорванное на две строки название найдено");
+        assert!(d.unchecked_pages.is_empty(), "a name broken over two lines is found");
         assert!(d.doubts.iter().any(|(i, r)| &texts[*i][r.clone()] == "Earned income tax"));
     }
 

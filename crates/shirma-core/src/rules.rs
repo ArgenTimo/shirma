@@ -1,4 +1,4 @@
-//! Поиск данных по правилам. Главное свойство: ни одна цифра не проходит незамеченной.
+//! Finds data by rules. The key property: not a single digit goes unnoticed.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,10 @@ pub struct Finding {
 }
 
 fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("правило записано с ошибкой")
+    Regex::new(pattern).expect("the rule is written incorrectly")
 }
 
-/// Корни названий месяцев на пяти языках. Длинные раньше коротких.
+/// Roots of month names in five languages. Longer ones before shorter ones.
 const MONTHS: &str = r"(?:январ|феврал|март|апрел|ма[йяе]|июн|июл|август|сентябр|октябр|ноябр|декабр|студзен|лют|сакавік|красавік|траўн|чэрвен|чэрвен|ліпен|жнів|верас|кастрычнік|лістапад|снежн|снежан|січ|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec|gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre)\p{L}*\.?";
 
 static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
@@ -41,7 +41,7 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Email, re(r"[\p{L}\d._%+-]+@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+")),
         (Kind::Url, re(r"(?i)\b(?:https?://|www\.)[^\s<>«»“”]+[^\s<>«»“”.,;:)]")),
         (Kind::Account, re(r"\b[A-Z]{2}\d{2}(?:[ \u{a0}]?[A-Z0-9]{4}){2,7}(?:[ \u{a0}]?[A-Z0-9]{1,3})?\b")),
-        // BIC: восемь или одиннадцать знаков рядом с меткой, иначе это обычное слово заглавными.
+        // BIC: eight or eleven characters next to a label; otherwise it is an ordinary word in capitals.
         (Kind::Account, re(r"(?i)\b(?:BIC|SWIFT|БИК|БІК)(?:/SWIFT|/BIC)?[ :№-]*(?P<v>[A-Z0-9]{8,11})\b")),
         (
             Kind::Date,
@@ -53,8 +53,11 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Date, re(&format!(r"(?i)\b{MONTHS}\s+\d{{4}}(?:\s*(?:года|году|год|року|г\.|р\.))?"))),
         (Kind::Date, re(r"\b(?:\d{1,2}[./-]\d{1,2}[./-](?:\d{4}|\d{2})|\d{4}-\d{2}-\d{2})\b")),
         (Kind::Phone, re(r"(?:\+|\b00)\d{1,3}(?:[ \u{a0}().-]*\d){6,13}\b")),
+        // Ukrainian numbers without the country code: «067 000 88 03», «(0352) 00-04-17».
+        (Kind::Phone, re(r"\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
         (Kind::Phone, re(r"\b8[ \u{a0}-]?\(?\d{2,4}\)?(?:[ \u{a0}-]?\d){5,8}\b")),
-        // Codice fiscale, личный номер РБ, паспорт из двух букв и цифр.
+        // Codice fiscale, Belarusian personal number, a passport of two letters and digits.
         (Kind::DocNumber, re(r"\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b")),
         (Kind::DocNumber, re(r"\b\d{7}[A-ZА-Я]\d{3}[A-ZА-Я]{2}\d\b")),
         (Kind::DocNumber, re(r"\b[A-ZА-ЯІ]{2}[ \u{a0}№]{0,3}\d{6,7}\b")),
@@ -64,10 +67,10 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
     ]
 });
 
-/// Любое слово с цифрой. Последний рубеж.
+/// Any word with a digit. The last line of defence.
 static ANY_DIGIT: LazyLock<Regex> = LazyLock::new(|| re(r"[\p{L}\d]*\d(?:[\p{L}\d]|[./\\:_-][\p{L}\d]|,\d)*"));
 
-/// Организации с формой собственности или в кавычках и ведомства с названием места.
+/// Organisations with a legal form or in quotes, and agencies with a place name.
 static ORGS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let forms =
         r"(?:ОАО|ООО|ЗАО|ПАО|АО|ОДО|ЧУП|ЧТУП|УП|РУП|КУП|ЧП|ТАА|ААТ|ЗАТ|ТДА|ПУП|РУП|КУП|АТ|ТОВ|ПАТ|ПрАТ|ПП|ДП|КП)";
@@ -102,14 +105,14 @@ pub fn addresses(text: &str) -> Vec<Range<usize>> {
     ADDRESSES.iter().flat_map(|r| r.find_iter(text).map(|m| m.range())).collect()
 }
 
-/// Числительные: be/ru/uk, en, it.
+/// Numerals: be/ru/uk, en, it.
 const NUMERAL: [&str; 3] = [
     r"(?:ноль|один|одна|одну|одного|одной|два|две|двух|три|трех|трёх|четыр|пят|шест|сем|восем|восьм|девят|десят|одиннадцат|двенадцат|\p{L}+надцат|двадцат|тридцат|сорок|девяност|сто|ста|двест|трист|\p{L}+сот|тысяч|миллион|адзін|адна|дзве|тры|чатыр|пяц|шэсц|сем|восем|дзевяц|дзесяц|\p{L}+наццац|дваццац|трыццац|саракав?|дзвесц|тысяч|мільён|одна|дві|чотир|п['’ʼ]ят|шіст|сім|вісім|вісьм|дев['’ʼ]ят|\p{L}+надцят|двадцят|тридцят|двіст|тисяч|мільйон)\p{L}*",
     r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million)s?",
     r"(?:\p{L}*(?:mila|cento|venti|trenta|quaranta|cinquanta|sessanta|settanta|ottanta|novanta|milion[ei])\p{L}*)",
 ];
 
-/// Числа прописью: не меньше двух числительных подряд («сто двадцать восемь»).
+/// Numbers in words: at least two numerals in a row («сто двадцать восемь»).
 static NUMERALS: LazyLock<Regex> = LazyLock::new(|| {
     let [w, en, it] = NUMERAL;
     re(&format!(
@@ -118,7 +121,7 @@ static NUMERALS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn numerals(text: &str) -> Vec<Range<usize>> {
-    // «Сто рублей»: одно числительное, но рядом деньги.
+    // «Сто рублей»: one numeral, but money is next to it.
     static MONEY: LazyLock<Regex> = LazyLock::new(|| {
         let [w, en, it] = NUMERAL;
         re(&format!(
@@ -129,7 +132,7 @@ pub fn numerals(text: &str) -> Vec<Range<usize>> {
     NUMERALS.find_iter(text).map(|m| m.range()).chain(money).collect()
 }
 
-/// Даты прописью: «двадцать шестого апреля две тысячи двадцать четвёртого года».
+/// Dates in words: «двадцать шестого апреля две тысячи двадцать четвёртого года».
 pub fn written_dates(text: &str) -> Vec<Range<usize>> {
     static DATES: LazyLock<Regex> = LazyLock::new(|| {
         let [w, en, it] = NUMERAL;
@@ -146,16 +149,16 @@ pub fn written_dates(text: &str) -> Vec<Range<usize>> {
     DATES.find_iter(text).map(|m| m.range()).collect()
 }
 
-/// Кандидаты в организации; роли в кавычках («Продавец») отсеивает вызывающий.
+/// Candidates for organisations; the caller filters out roles in quotes («Продавец»).
 pub fn organisations(text: &str) -> Vec<Range<usize>> {
     ORGS.iter().flat_map(|r| r.find_iter(text).map(|m| m.range())).collect()
 }
 
-/// Нормативные акты: их номер и дата открыты и помогают переводу.
+/// Legal acts: their number and date are public and help the translation.
 ///
-/// Вид акта должен быть однозначно государственным: «постановление» суда или пристава, «приказ» по
-/// фирме сюда не попадают.
-/// Чем ведают министерства: en, ru, be, uk, it.
+/// The kind of act must be clearly a state one: a «постановление» of a court or bailiff, or a company
+/// «приказ» does not belong here.
+/// What ministries are in charge of: en, ru, be, uk, it.
 const SUBJECTS: [&str; 5] = [
     r"(?:Tax(?:es|ation)|Duties|Finance|Justice|Health|Education|Labou?r|Defen[cs]e|Interior|Economy|Foreign|Internal|Social|Affairs|Protection|Policy|Transport|Agriculture|Culture|Trade|Industry|Communications?)",
     r"(?:налогам|сборам|финансов|юстиции|здравоохранения|образования|науки|труда|социальной|защиты|обороны|внутренних|иностранных|дел|экономики|транспорта|коммуникаций|связи|информатизации|культуры|сельского|хозяйства|продовольствия|торговли|промышленности|архитектуры|строительства|энергетики|спорта|туризма|природных|ресурсов|охраны|окружающей|среды|антимонопольного|регулирования)",
@@ -164,7 +167,7 @@ const SUBJECTS: [&str; 5] = [
     r"(?:Finanze|Giustizia|Salute|Istruzione|Lavoro|Difesa|Interno|Economia|Affari|Esteri)",
 ];
 
-/// «Companies Act 2006». Слова перед Act любые, поэтому среди них может оказаться и чужое имя.
+/// "Companies Act 2006". Any words may precede Act, so someone's name may be among them.
 static ACT: LazyLock<Regex> =
     LazyLock::new(|| re(r"\b(?:[A-Z][\p{L}’'()-]+\s+(?:(?:of|and|the|in|for)\s+)*){1,8}Act\s+\d{4}\b"));
 
@@ -176,15 +179,15 @@ static LAWS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let num = r"(?:(?:№|N[o°.]?\.?|n\.|nr\.?)\s*\d[\p{L}\d/-]*)";
     let date =
         format!(r"(?:\d{{1,2}}[./]\d{{1,2}}[./]\d{{2,4}}|\d{{1,2}}\s+{MONTHS}\s+\d{{4}})(?:\s*(?:года|року|г\.|р\.))?");
-    // Между видом акта и номером допускаются только слова о государстве: иначе под исключение попал
-    // бы любой текст.
+    // Only words about the state are allowed between the kind of act and the number: otherwise any text
+    // would fall under the exception.
     let country = r"(?:\s+(?:Республик[иі]|Рэспублік[іа]|Беларусь|Российской|Федерации|РФ|РБ|України|Украины|Итальянской|Президента|Прэзідэнта|о|об|аб|про|и|і|та|в|у|\(|\)|браке|семье|шлюбе|сям'і|Гражданск\p{L}{2,3}|Трудов\p{L}{2,3}|Налогов\p{L}{2,3}))*";
     let ending = format!(
         r"\s*,?\s*(?:{num}(?:\s*[-,(]?\s*(?:от|dated|of|del|від|ад|з|dd\.?)?\s*{date})?|(?:от|dated|of|del|від|ад|dd\.?)\s*{date}(?:\s*,?\s*{num})?|{date}\s*,?\s*{num})"
     );
     let tail = format!(r"\b{country}{ending}");
-    // Между органом и номером — только слова из списка. Любое другое слово обрывает исключение,
-    // и номер скрывается: иначе открытым остался бы номер паспорта или договора из той же фразы.
+    // Only words from the list may stand between the body and the number. Any other word ends the exception
+    // and the number is hidden: otherwise a passport or contract number from the same phrase would stay visible.
     let [en, ru, be, uk, it] = SUBJECTS;
     let body = format!(
         r"(?:\s+(?:{ru}|{be}|{uk}|по|па|и|і|й|та|Республик[иі]|Рэспублік[іа]|Беларусь|Российской|Федерации|РФ|РБ|України|Украины|СССР|БССР|Суда|Верховного|Министров|Міністраў|Міністрів)){{0,12}}{ending}"
@@ -213,7 +216,7 @@ static LAWS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
-/// Номера пунктов и ссылки на статьи.
+/// Clause numbers and references to articles.
 static CLAUSE_START: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"^\s*(?i:(?:статья|артыкул|стаття|article|articolo|art\.|section|clause|раздел|раздзел|розділ|пункт|п\.|§)\s*)?(?P<n>\d{1,2}(?:\.\d{1,2}){0,3})(?:[.)]|\s*[.)]?\s+\p{Lu}|\s*$)",
@@ -225,17 +228,17 @@ static CLAUSE_REF: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// Что внутри ссылки на закон можно не скрывать. Имена, счета и документы скрываются и там.
+/// What may stay visible inside a reference to a law. Names, accounts and documents are hidden there too.
 pub fn law_covers(kind: Kind) -> bool {
     matches!(kind, Kind::Date | Kind::Number | Kind::Amount)
 }
 
-/// Места, которые остаются как есть: ссылки на законы.
+/// Places that stay as they are: references to laws.
 pub fn laws(text: &str) -> Vec<Range<usize>> {
     LAWS.iter().flat_map(|r| r.find_iter(text)).map(|m| m.range()).collect()
 }
 
-/// Только номера и даты законов: их не считаем утечкой, а слова вокруг проверяем как обычно.
+/// Only numbers and dates of laws: they do not count as a leak, but the words around them are checked as usual.
 pub fn law_numbers(text: &str) -> Vec<Range<usize>> {
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"\d[\p{L}\d./-]*"));
     let mut out: Vec<Range<usize>> = Vec::new();
@@ -253,7 +256,7 @@ pub fn law_numbers(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-/// Общеизвестное: страны и министерства. Скрывать нечего, а замена путает переводчика.
+/// Common knowledge: countries and ministries. There is nothing to hide, and a replacement confuses the translator.
 pub struct Public {
     pub range: Range<usize>,
     pub ministry: bool,
@@ -270,7 +273,7 @@ pub fn public(text: &str) -> Vec<Public> {
             |Repubblica\s+(?:di\s+)?(?:Belarus|Bielorussia)|Bielorussia|Repubblica\s+Italiana|Italia|Ucraina|Federazione\s+Russa
         )\b")
     });
-    // Только известные ведомства: «Ministry of Sound Ltd» — это уже фирма.
+    // Only known agencies: "Ministry of Sound Ltd" is already a company.
     static MINISTRY: LazyLock<Regex> = LazyLock::new(|| {
         let [en, ru, be, uk, it] = SUBJECTS;
         re(&format!(
@@ -284,8 +287,8 @@ pub fn public(text: &str) -> Vec<Public> {
 fn structure(text: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     if let Some(c) = CLAUSE_START.captures(text) {
-        let n = c.name("n").expect("группа есть в правиле").range();
-        // Абзац или ячейка из одного числа — это данные, а не номер пункта.
+        let n = c.name("n").expect("the group is in the rule").range();
+        // A paragraph or cell with a single number is data, not a clause number.
         let rest = text[n.end..].trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ')'));
         if !rest.is_empty() {
             out.push(n);
@@ -299,13 +302,13 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-/// Находки в одном абзаце, по порядку и без пересечений.
+/// Findings in one paragraph, in order and without overlaps.
 pub fn find(text: &str) -> Vec<Finding> {
     let laws = laws(text);
     let mut out: Vec<Finding> = Vec::new();
     for (kind, rule) in RULES.iter() {
         for c in rule.captures_iter(text) {
-            let range = c.name("v").or(c.get(0)).expect("совпадение есть").range();
+            let range = c.name("v").or(c.get(0)).expect("there is a match").range();
             let in_law = law_covers(*kind) && laws.iter().any(|l| overlaps(l, &range));
             if !in_law && !out.iter().any(|f| overlaps(&f.range, &range)) {
                 out.push(Finding { range, kind: *kind });
@@ -315,15 +318,15 @@ pub fn find(text: &str) -> Vec<Finding> {
     let structure = structure(text);
     for m in ANY_DIGIT.find_iter(text) {
         let range = m.range();
-        // Номер пункта снимает только сеть безопасности и только целиком.
+        // Only the safety net lets a clause number go, and only as a whole.
         let skip = structure.iter().any(|s| s.start <= range.start && range.end <= s.end)
             || laws.iter().any(|l| l.start <= range.start && range.end <= l.end);
         if skip {
             continue;
         }
-        // Уже найденное не трогаем, но хвосты вокруг него закрываем.
+        // What is already found is left alone, but the tails around it are covered.
         let mut pos = range.start;
-        // Закон вычитаем из числа, а не пропускаем число целиком: «Закон № 14,40817».
+        // The law is subtracted from the number instead of skipping the whole number: «Закон № 14,40817».
         let known = out.iter().map(|f| f.range.clone()).chain(laws.iter().cloned());
         let mut inside: Vec<_> = known.filter(|r| overlaps(r, &range)).collect();
         inside.sort_by_key(|r| r.start);
@@ -338,7 +341,7 @@ pub fn find(text: &str) -> Vec<Finding> {
     out
 }
 
-/// Строка с номерами граф («1 2 3 … 9»): номера абзацев, которые не надо скрывать.
+/// A row of column numbers ("1 2 3 … 9"): indexes of paragraphs that need not be hidden.
 pub fn column_numbers(cells: &[(bool, &str)]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut i = 0;
