@@ -233,3 +233,27 @@ fn a_reference_cleaned_for_the_translator_comes_back_as_it_was() {
     let expected = body.replace("Страница", "Page").replace("договора", "of the agreement");
     assert!(doc(&back).contains(&expected), "{}", doc(&back));
 }
+
+#[test]
+fn codes_cut_for_the_translator_come_back_as_they_were() {
+    let run = |x: &str| format!("<w:r>{x}</w:r>");
+    let mark = |k: &str| run(&format!("<w:fldChar w:fldCharType=\"{k}\"/>"));
+    let code = |t: &str| run(&format!("<w:instrText xml:space=\"preserve\">{t}</w:instrText>"));
+    let body = format!(
+        "<w:p>{}{}</w:p><w:p>{}</w:p><w:p>{}{}</w:p>",
+        mark("begin"),
+        code(" INCLUDETEXT Ivanov "),
+        code(" Ivanov \\Ivanov "),
+        mark("end"),
+        run("<w:t>да</w:t>")
+    );
+    let p = package(&body);
+    let ps = p.paragraphs().unwrap();
+    let h = hide::hide(&p, &ps, &vec![vec![]; ps.len()], 1).unwrap();
+    let sent = Package::read(&h.file).unwrap();
+    assert!(!doc(&sent).contains("Ivanov"), "{}", doc(&sent));
+    let source = Source { package: &p, paragraphs: &ps, replacements: &[], lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::Ru, &[]).unwrap();
+    assert_eq!(r.mode, restore::Mode::Frame);
+    assert_eq!(doc(&Package::read(&r.file).unwrap()), doc(&p));
+}

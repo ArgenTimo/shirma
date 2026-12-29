@@ -310,13 +310,23 @@ pub struct Segment {
     text_tag: Option<String>,
 }
 
+/// A field inside a field, or the end of a paragraph, cuts a field code into pieces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Piece {
+    First,
+    /// The rest of a field that may keep its text.
+    Rest,
+    /// The rest of a field that keeps only its command.
+    Cut,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Plain,
-    /// A field code such as `PAGE`: not visible on the page. `first`: the code of this field starts here.
+    /// A field code such as `PAGE`: not visible on the page.
     Code {
         field: usize,
-        first: bool,
+        piece: Piece,
     },
     /// Inserted or deleted with tracked changes.
     Tracked,
@@ -354,16 +364,16 @@ type Edits = Vec<(Range<usize>, String)>;
 impl Paragraph {
     /// Where the field codes are in the text, and whether the code starts there: a field inside a field cuts the
     /// outer code. Word may also cut one code into several runs.
-    pub(crate) fn codes(&self) -> Vec<(Range<usize>, bool)> {
-        let mut out: Vec<(Range<usize>, bool, usize)> = Vec::new();
+    pub(crate) fn codes(&self) -> Vec<(Range<usize>, Piece)> {
+        let mut out: Vec<(Range<usize>, Piece, usize)> = Vec::new();
         for s in &self.segments {
-            let Role::Code { field, first } = s.role else { continue };
+            let Role::Code { field, piece } = s.role else { continue };
             match out.last_mut() {
                 Some((last, _, f)) if last.end == s.text.start && *f == field => last.end = s.text.end,
-                _ => out.push((s.text.clone(), first, field)),
+                _ => out.push((s.text.clone(), piece, field)),
             }
         }
-        out.into_iter().map(|(r, first, _)| (r, first)).collect()
+        out.into_iter().map(|(r, piece, _)| (r, piece)).collect()
     }
 
     /// The whole text is new, run by run, as after the translation. A place to hide never ends so evenly: it holds
@@ -391,15 +401,12 @@ impl Paragraph {
         for s in self.segments.iter().filter(|s| !s.text.is_empty() && !s.is_code()) {
             visible[codes.iter().filter(|(c, _)| c.end <= s.text.start).count()].push(s);
         }
-        if visible.iter().flatten().all(|s| s.is_fixed()) {
-            return None;
-        }
         let mut chunks: Vec<String> = Vec::new();
         let mut pos = 0;
         let mut lost = false;
-        for (r, first) in &codes {
+        for (r, piece) in &codes {
             let code = &self.text[r.clone()];
-            let clean = names.map_or_else(String::new, |n| n.clean_code(code, *first));
+            let clean = names.map_or_else(String::new, |n| n.clean_code(code, *piece));
             match find_code(&text[pos..], code, &clean) {
                 Some(r) => {
                     chunks.push(text[pos..pos + r.start].to_string());
@@ -409,6 +416,11 @@ impl Paragraph {
             }
         }
         chunks.push(text[pos..].to_string());
+        if visible.iter().flatten().all(|s| s.is_fixed()) {
+            // Only codes. If they are all known, the original ones stay.
+            let same = !lost && chunks.iter().all(|c| c.trim().is_empty());
+            return same.then(Vec::new);
+        }
         if lost {
             // The translation came without some of the fields: only the visible text is spread.
             return Some(share(&self.text, &visible.concat(), &chunks.concat()));
@@ -759,8 +771,11 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
             | (TokenKind::Close, 'c', "v") => {
                 let role = match local.as_str() {
                     "instrText" | "delInstrText" => match fields.last_mut() {
-                        Some((field, begun)) => Role::Code { field: *field, first: !std::mem::replace(begun, true) },
-                        None => Role::Code { field: 0, first: true },
+                        Some((field, begun)) => {
+                            let piece = if std::mem::replace(begun, true) { Piece::Rest } else { Piece::First };
+                            Role::Code { field: *field, piece }
+                        }
+                        None => Role::Code { field: 0, piece: Piece::First },
                     },
                     _ if tracked > 0 => Role::Tracked,
                     _ => Role::Plain,
@@ -827,5 +842,28 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
         return Err(bad(src.len()));
     }
     done.sort_by_key(|(i, _)| *i);
+    cut_rests(&mut done);
     Ok(done.into_iter().map(|(_, p)| p).collect())
+}
+
+/// The command at the start of a field decides about the rest of its code, in the next paragraphs too.
+fn cut_rests(paragraphs: &mut [(usize, Paragraph)]) {
+    let mut whole: std::collections::BTreeMap<usize, String> = Default::default();
+    for (_, p) in paragraphs.iter() {
+        for s in &p.segments {
+            if let Role::Code { field, .. } = s.role {
+                whole.entry(field).or_default().push_str(&p.text[s.text.clone()]);
+            }
+        }
+    }
+    let kept: std::collections::BTreeMap<usize, bool> =
+        whole.into_iter().map(|(field, code)| (field, crate::sanitize::keeps_text(&code))).collect();
+    for s in paragraphs.iter_mut().flat_map(|(_, p)| &mut p.segments) {
+        if let Role::Code { field, piece } = &mut s.role
+            && *piece == Piece::Rest
+            && !kept[field]
+        {
+            *piece = Piece::Cut;
+        }
+    }
 }
