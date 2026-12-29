@@ -304,7 +304,7 @@ impl Desk {
         if case.review != before {
             // The file with mocks no longer matches the marks.
             case.masked = None;
-            case.replacements.clear();
+            case.replace(vec![]);
             self.update(id, &case)?;
             lock(&self.shared.history).push((id.to_string(), before));
             self.forget_translation(id);
@@ -319,7 +319,7 @@ impl Desk {
             let mut case = self.case(id)?;
             case.review = review;
             case.masked = None;
-            case.replacements.clear();
+            case.replace(vec![]);
             self.update(id, &case)?;
             // Only now: a step that was not saved can be tried again.
             let mut history = lock(&self.shared.history);
@@ -370,7 +370,7 @@ impl Desk {
             return Ok(json!({ "leaks": places, "asked": asked.len(), "hidden": h.leaks.contains(&usize::MAX) }));
         }
         case.lang = h.lang;
-        case.replacements = h.replacements;
+        case.replace(h.replacements);
         // The case first, then the file: a file without a case could never be restored.
         self.update(id, &case)?;
         let path = self.write(texts::MASKED_NAME, &h.file)?;
@@ -499,17 +499,17 @@ impl Desk {
             let _ = std::fs::remove_file(&path);
             return Err(message);
         }
-        let missing: Vec<Value> = r
-            .missing
-            .iter()
+        let places = |of: &[usize]| -> Vec<Value> {
+            of.iter()
             .map(|i| {
                 let x = &case.replacements[*i];
                 let text = list.iter().find(|s| s.kind == x.kind && s.original == x.original).map_or(&x.original, |s| &s.text);
                 json!({"kind": name(x.kind), "text": text, "mock": x.mock, "near": near(&ps[x.paragraph].text, &x.range)})
             })
-            .collect();
+            .collect()
+        };
         Ok(
-            json!({"path": path, "missing": missing, "leftovers": r.leftovers, "frame": r.mode == Mode::Frame, "count": case.replacements.len()}),
+            json!({"path": path, "missing": places(&r.missing), "guessed": places(&r.guessed), "real": places(&r.real), "leftovers": r.leftovers, "frame": r.mode == Mode::Frame, "count": case.replacements.len()}),
         )
     }
 }
@@ -535,7 +535,11 @@ fn fits(case: &Case, ps: &[Paragraph]) -> bool {
     // The command line makes cases without marks.
     (r.findings.is_empty() || r.findings.len() == ps.len())
         && (case.reading.is_empty() || case.reading == reading(ps))
-        && case.replacements.iter().all(|x| place(x.paragraph, &x.range) == Some(x.original.as_str()))
+        && case
+            .replacements
+            .iter()
+            .chain(case.earlier.iter().flatten())
+            .all(|x| place(x.paragraph, &x.range) == Some(x.original.as_str()))
         && r.findings.iter().enumerate().all(|(i, list)| list.iter().all(|f| place(i, &f.range).is_some()))
         && r.doubts.iter().all(|(i, d)| place(*i, d).is_some())
         && r.unchecked.iter().all(|u| u.end <= ps.len())
@@ -996,6 +1000,7 @@ impl Worker {
             },
             seen,
             replacements: vec![],
+            earlier: vec![],
             spellings: None,
             masked: None,
             finished: None,
@@ -1073,13 +1078,21 @@ impl Worker {
         let to = restore::translation_language(&sent).map_err(not_word)?;
         let mut best: Option<(f32, String, Case)> = None;
         for (id, case) in self.vault.list().map_err(|_| texts::GONE.to_string())? {
-            if case.replacements.is_empty() || chosen.as_ref().is_some_and(|c| *c != id) {
+            if chosen.as_ref().is_some_and(|c| *c != id) {
                 continue;
             }
-            let source = Source { package: &sent, paragraphs: &[], replacements: &case.replacements, lang: case.lang };
-            let score = restore::likeness(&source, &sent).unwrap_or(0.0);
-            if best.as_ref().is_none_or(|(b, ..)| score > *b) {
-                best = Some((score, id, case));
+            // The newest file first: an earlier one must fit better to be taken.
+            for list in std::iter::once(&case.replacements).chain(case.earlier.iter().rev()) {
+                if list.is_empty() {
+                    continue;
+                }
+                let source = Source { package: &sent, paragraphs: &[], replacements: list, lang: case.lang };
+                let score = restore::likeness(&source, &sent).unwrap_or(0.0);
+                if best.as_ref().is_none_or(|(b, ..)| score > *b) {
+                    let mut fitting = case.clone();
+                    fitting.replace(list.clone());
+                    best = Some((score, id.clone(), fitting));
+                }
             }
         }
         let Some((_, id, case)) = best.filter(|(score, ..)| *score >= 0.3) else {
@@ -1091,7 +1104,9 @@ impl Worker {
             .as_ref()
             .is_some_and(|(l, list)| *l == to && list.iter().all(|s| known.contains(&(s.kind, s.original.clone()))));
         // The person has already edited the table for this language: keep the edits.
-        if !same {
+        let list = if same {
+            case.spellings.as_ref().map(|(_, list)| list.clone()).unwrap_or_default()
+        } else {
             let phrases = case.replacements.iter().any(|r| {
                 r.kind == Kind::Position
                     || !r.original.chars().any(|c| c.is_ascii_digit())
@@ -1108,13 +1123,19 @@ impl Worker {
                 // A table made in haste would look like the person's own next time.
                 return Err(String::new());
             }
+            list
+        };
+        {
             let _guard = lock(&self.shared.edit);
             let mut fresh = self.vault.case(&id).map_err(|_| texts::GONE.to_string())?;
-            if fresh.replacements != case.replacements {
+            if fresh.replacements != case.replacements && !fresh.earlier.contains(&case.replacements) {
                 return Err(texts::REVIEW_CHANGED.into());
             }
-            fresh.spellings = Some((to, list));
-            self.vault.update(&id, &fresh).map_err(|_| texts::NOT_SAVED.to_string())?;
+            if !same || fresh.replacements != case.replacements {
+                fresh.replace(case.replacements.clone());
+                fresh.spellings = Some((to, list));
+                self.vault.update(&id, &fresh).map_err(|_| texts::NOT_SAVED.to_string())?;
+            }
         }
         if !self.shared.cancelled() {
             *lock(&self.shared.translated) = Some((id.clone(), data));
@@ -1463,6 +1484,37 @@ mod tests {
         let clouds = [PathBuf::from("/D/Cloud")];
         assert_eq!(folders(p("/d/cloud/Documents"), p("/u"), data, &clouds), end(&["/u", "/u/data"]));
         assert_eq!(folders(p("/d/cloudless"), p("/u"), data, &clouds)[0], end(&["/d/cloudless"])[0]);
+    }
+
+    /// The marks may change after a file was sent: its translation must still get everything back.
+    #[test]
+    fn a_translation_of_a_file_saved_earlier_gets_its_data_back() {
+        let t = table("earlier");
+        let text = [
+            "Паспорт МР 2847561, тел. +375 29 184-73-52, палата 7B, койка 12",
+            "Поступил в 21:52, боль с 20:47, аллергия с 1988, страниц 62",
+        ];
+        let id = t.open(&text);
+        t.ok("keep_all", json!({ "id": id }));
+        let first = lines(&t.ok("save", json!({ "id": id }))["path"]).join("\n");
+        for word in ["Паспорт", "палата"] {
+            let from = text[0].find(word).unwrap();
+            t.ok("hide", json!({"id": id, "paragraph": 0, "from": from, "to": from + word.len()}));
+        }
+        let second = lines(&t.ok("save", json!({ "id": id }))["path"]).join("\n");
+        assert_ne!(first, second);
+        for sent in [&first, &second, &first] {
+            t.ok("pasted", json!({"text": sent, "id": id}));
+            t.wait();
+            let done = t.ok("finish", json!({ "id": id }));
+            assert_eq!((&done["missing"], &done["guessed"], &done["real"]), (&json!([]), &json!([]), &json!([])));
+            assert_eq!(lines(&done["path"]), text);
+        }
+        // Marks changed and not saved again: the file already sent still counts.
+        t.ok("hide", json!({"id": id, "paragraph": 1, "from": 0, "to": "Поступил".len()}));
+        t.ok("pasted", json!({"text": first, "id": id}));
+        t.wait();
+        assert_eq!(lines(&t.ok("finish", json!({ "id": id }))["path"]), text);
     }
 
     #[test]

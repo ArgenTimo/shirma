@@ -132,6 +132,7 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
         title,
         lang: h.lang,
         replacements: h.replacements,
+        earlier: vec![],
         seen: vec![],
         spellings: None,
         review: Review::default(),

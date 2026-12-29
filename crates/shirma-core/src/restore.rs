@@ -43,6 +43,10 @@ pub struct Restored {
     pub mode: Mode,
     /// What was not found in the translation: replacement numbers.
     pub missing: Vec<usize>,
+    /// The mock was not found, so the original was put by its place in the paragraph: a person has to look at it.
+    pub guessed: Vec<usize>,
+    /// The real data already stood in the translation: it was made from the original, not from the file with mocks.
+    pub real: Vec<usize>,
     /// Paragraphs of the finished file that still have words resembling mocks.
     pub leftovers: Vec<String>,
 }
@@ -74,6 +78,10 @@ pub fn spellings(replacements: &[Replacement], from: Lang, to: Lang, phrases: &m
             _ if from == to => (r.original.clone(), false),
             Kind::Position | Kind::Date | Kind::Amount | Kind::Number => {
                 match phrases.translate(&r.original, from, to) {
+                    // The model likes small letters: a capital of the original stays.
+                    Some(t) if r.original.chars().find(|c| c.is_alphabetic()).is_some_and(char::is_uppercase) => {
+                        (like_case(&r.original, &t), true)
+                    }
                     Some(t) => (t, true),
                     None => (r.original.clone(), true),
                 }
@@ -1468,6 +1476,8 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
     }
     undo_mixtures(source, &mut searches, &mut placed, &mut missing);
     missing.sort_unstable();
+    let real = already_real(source, &mut searches, &place, &mut missing);
+    let guessed = if complete { by_place(source, &mut searches, &place, &mut missing) } else { vec![] };
 
     let finals: Vec<String> = searches.iter().map(|s| splice(s.text, s.edits.clone())).collect();
     let mut leftovers = leftovers(source.replacements, &finals);
@@ -1508,7 +1518,100 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
         Lang::En => "en-GB",
         Lang::It => "it-IT",
     })?;
-    Ok(Restored { file: out.write()?, mode, missing, leftovers })
+    Ok(Restored { file: out.write()?, mode, missing, guessed, real, leftovers })
+}
+
+/// Real data that stands in the translation although it was hidden: nothing to put there.
+fn already_real(
+    source: &Source,
+    searches: &mut [Search],
+    place: &BTreeMap<usize, usize>,
+    missing: &mut Vec<usize>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    missing.retain(|&i| {
+        let r = &source.replacements[i];
+        let Some(&t) = place.get(&r.paragraph) else { return true };
+        let s = &mut searches[t];
+        let edge = |c: Option<char>| !c.is_some_and(char::is_alphanumeric);
+        let hit = s.text.match_indices(r.original.as_str()).map(|(at, w)| at..at + w.len()).find(|at| {
+            let (before, after) = (s.text[..at.start].chars().next_back(), s.text[at.end..].chars().next());
+            edge(before) && edge(after) && s.free(at) && s.alone(at) && !s.visible.contains(&plain(&r.original))
+        });
+        let Some(at) = hit else { return true };
+        s.put(at, r.original.clone());
+        out.push(i);
+        false
+    });
+    out
+}
+
+/// The last resort, paragraph by paragraph: as many unexplained numbers of the same look as there are hidden ones
+/// that were not found. They are put in order of appearance and shown to a person.
+fn by_place(
+    source: &Source,
+    searches: &mut [Search],
+    place: &BTreeMap<usize, usize>,
+    missing: &mut Vec<usize>,
+) -> Vec<usize> {
+    let mut groups: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
+    for &i in missing.iter() {
+        let r = &source.replacements[i];
+        let numeric = matches!(r.kind, Kind::Amount | Kind::Number | Kind::Account | Kind::DocNumber | Kind::Phone);
+        if let (true, Some(t), Some(look)) = (numeric, place.get(&r.paragraph), look(&r.mock)) {
+            groups.entry((*t, look)).or_default().push(i);
+        }
+    }
+    let mut out = Vec::new();
+    for ((t, look), mut list) in groups {
+        list.sort_by_key(|i| source.replacements[*i].range.start);
+        let s = &mut searches[t];
+        let Ok(look) = Regex::new(&look) else { continue };
+        let dates: Vec<Range<usize>> = dates_in(s.text, false).into_iter().map(|d| d.range).collect();
+        let hits: Vec<Range<usize>> = look
+            .find_iter(s.text)
+            .map(|m| m.range())
+            .filter(|at| {
+                s.free(at)
+                    && s.alone(at)
+                    && !dates.iter().any(|d| d.start < at.end && at.start < d.end)
+                    && !number_tokens(&s.text[at.clone()]).iter().all(|n| s.visible.contains(n))
+            })
+            .collect();
+        // A mock that is there but not certain was refused on purpose.
+        let refused = hits
+            .iter()
+            .any(|at| list.iter().any(|i| plain(&source.replacements[*i].mock) == plain(&s.text[at.clone()])));
+        if hits.len() != list.len() || refused {
+            continue;
+        }
+        for (at, i) in hits.into_iter().zip(list) {
+            s.put(at, source.replacements[i].original.clone());
+            out.push(i);
+        }
+    }
+    missing.retain(|i| !out.contains(i));
+    out.sort_unstable();
+    out
+}
+
+/// How a number looks, whatever its digits and letters are: «E/32/977555» is a letter, two digits, six digits.
+fn look(mock: &str) -> Option<String> {
+    let mut out = String::from(r"\b");
+    let mut gap = false;
+    for c in mock.trim().chars() {
+        if c.is_ascii_digit() || c.is_alphabetic() {
+            if gap {
+                out.push_str(r"[\s\-–./:()№]{1,3}");
+            }
+            out.push_str(if c.is_ascii_digit() { r"\d" } else { r"\p{L}" });
+            gap = false;
+        } else {
+            gap = out.len() > 2;
+        }
+    }
+    out.push_str(r"\b");
+    out.contains(r"\d").then_some(out)
 }
 
 /// A name comes back whole or not at all. A real surname next to an invented first name looks right and is the most
@@ -2196,6 +2299,52 @@ mod tests {
         assert_eq!((got[0].as_str(), r.missing), ("Buyers: Dashkevich agrees", vec![0]));
         let (got, r) = back(&["Мать [[Person|Инна|Нонна]] согласна"], &["No objections"], Lang::En);
         assert_eq!((got[0].as_str(), r.missing), ("No objections", vec![0]));
+    }
+
+    #[test]
+    fn a_post_keeps_its_capital_letter() {
+        struct Small;
+        impl Phrases for Small {
+            fn translate(&mut self, _: &str, _: Lang, _: Lang) -> Option<String> {
+                Some("агульны лячэбнік".into())
+            }
+        }
+        let texts = |line: &str| {
+            let r = Replacement {
+                paragraph: 0,
+                range: 0..line.len(),
+                kind: Kind::Position,
+                original: line.into(),
+                mock: "Manager".into(),
+            };
+            spellings(&[r], Lang::En, Lang::Be, &mut Small)[0].text.clone()
+        };
+        assert_eq!(texts("General Practitioner"), "Агульны лячэбнік");
+        assert_eq!(texts("GENERAL PRACTITIONER"), "АГУЛЬНЫ ЛЯЧЭБНІК");
+        assert_eq!(texts("general practitioner"), "агульны лячэбнік");
+    }
+
+    #[test]
+    fn numbers_changed_by_the_translator_come_back_by_their_place() {
+        let line = "Tel. [[Phone|07700 900418|03182 512366]] Ward [[DocNumber|7B|2P]], bed [[Number|12|77]], episode [[DocNumber|E/26/118874|E/32/977555]]";
+        // Other digits in the translation, the same places.
+        let (got, r) = back(&[line], &["Тэл. 02289 921650, палата 1B, ложак 24, эпізод K/90/153920"], Lang::Be);
+        assert_eq!(got, ["Тэл. 07700 900418, палата 7B, ложак 12, эпізод E/26/118874"]);
+        assert_eq!((r.missing.len(), r.guessed.len(), r.real.len()), (0, 4, 0));
+        // One number too many: nobody can tell which one is hidden.
+        let (_, r) = back(&["bed [[Number|12|77]]"], &["ложак 24 або 25"], Lang::Be);
+        assert_eq!((r.missing.len(), r.guessed.len()), (1, 0));
+        // A date and a number that is visible in the original are not taken.
+        let (got, r) = back(&["section 45, bed [[Number|12|77]]"], &["раздзел 45, ложак, 13.05.2026"], Lang::Be);
+        assert_eq!((got[0].as_str(), r.missing.len()), ("раздзел 45, ложак, 13.05.2026", 1));
+    }
+
+    #[test]
+    fn real_data_in_the_translation_is_named_so() {
+        let line = "NHS no. [[DocNumber|948 512 3078|582 888 5297]], bed [[Number|12|77]], [[Person|Alwyn Hallowby|Howard Dunwell]]";
+        let (got, r) = back(&[line], &["NHS № 948 512 3078, ложак 12, Howard Dunwell"], Lang::Be);
+        assert!(got[0].starts_with("NHS № 948 512 3078, ложак 12, ") && !got[0].contains("Dunwell"), "{got:?}");
+        assert_eq!((r.missing.len(), r.guessed.len(), r.real.len()), (0, 0, 2));
     }
 
     #[test]

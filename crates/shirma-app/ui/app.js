@@ -530,11 +530,14 @@ function drawSpellings(s) {
 }
 function done(r) {
   const list = (title, help, items) => el("div", { className: "box" }, el("h2", { textContent: title }), el("p", { textContent: help }), el("ul", {}, ...items));
+  const place = m => el("li", {}, el("b", { textContent: m.text }), ` (${T.mockWas} «${m.mock}»). ${T.near}: «…${m.near}…»`);
   show(3, el("div", { className: "page" },
     el("h1", { textContent: T.doneTitle }), el("p", { textContent: T.doneText }),
     el("div", { className: "path", textContent: r.path }),
     r.frame ? null : el("p", { className: "soft", textContent: T.notFrame }),
-    r.missing.length ? list(T.missingTitle(r.missing.length), T.missingHelp, r.missing.map(m => el("li", {}, el("b", { textContent: m.text }), ` (${T.mockWas} «${m.mock}»). ${T.near}: «…${m.near}…»`))) : null,
+    r.real.length ? list(T.realTitle(r.real.length), T.realHelp, r.real.map(place)) : null,
+    r.missing.length ? list(T.missingTitle(r.missing.length), T.missingHelp, r.missing.map(place)) : null,
+    r.guessed.length ? list(T.guessedTitle(r.guessed.length), T.guessedHelp, r.guessed.map(place)) : null,
     r.leftovers.length ? list(T.leftTitle, T.leftHelp, r.leftovers.map(w => el("li", { textContent: w }))) : null,
     el("div", { className: "row stick" }, button(T.openWord, "big", () => send("open_file", { path: r.path })), button(T.showFile, "plain", () => send("reveal", { path: r.path })), button(T.again, "link", home))));
   dropped = null;

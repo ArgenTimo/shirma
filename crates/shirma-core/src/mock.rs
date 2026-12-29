@@ -501,6 +501,7 @@ pub fn translations(mock: &str) -> Vec<&'static str> {
 pub struct Mocker {
     lang: Lang,
     rng: Rng,
+    seed: u64,
     days: i64,
     /// Ready replacements: one original, one mock.
     done: BTreeMap<(Kind, String), String>,
@@ -540,6 +541,7 @@ impl Mocker {
         Self {
             lang,
             rng,
+            seed,
             days,
             done: BTreeMap::new(),
             stems: BTreeMap::new(),
@@ -586,6 +588,14 @@ impl Mocker {
             }
             last = Some(day);
         }
+    }
+
+    /// Every mock has its own start of the generator, so a mark added elsewhere does not change the other mocks:
+    /// a translation of a file saved earlier still fits.
+    fn start(&mut self, original: &str) {
+        let hash =
+            original.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+        self.rng = Rng::new(self.seed ^ hash);
     }
 
     /// Whether a mock with numbers can be told from everything else in the document.
@@ -645,6 +655,7 @@ impl Mocker {
                 }
             }
             if *kind == Kind::Person && s.split_whitespace().count() > 1 {
+                self.start(s);
                 self.person(s);
             }
         }
@@ -655,6 +666,7 @@ impl Mocker {
         if let Some(m) = self.done.get(&key) {
             return m.clone();
         }
+        self.start(&key.1);
         let mut mock = original.to_string();
         let numeric = original.contains(|c: char| c.is_ascii_digit())
             && matches!(
