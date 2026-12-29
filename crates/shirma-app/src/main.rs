@@ -143,7 +143,7 @@ fn main() {
             let pdfium = programs.join(if cfg!(windows) { "pdfium.dll" } else { "libpdfium.so" });
             let model = data.join("models").join("Qwen3.5-4B-Q4_K_M.gguf");
             let missing = !binary.is_file() || !pdfium.is_file() || !model.is_file();
-            match Desk::new(&data, &documents, &pdfium, desk::wake(binary, model, None)) {
+            match Desk::new(&data, &documents, &pdfium, desk::wake(binary, model, std::env::var("SHIRMA_DEVICE").ok())) {
                 Ok(desk) if !missing => {
                     app.manage(Office { desk, documents });
                     let current = env!("CARGO_PKG_VERSION").to_string();
