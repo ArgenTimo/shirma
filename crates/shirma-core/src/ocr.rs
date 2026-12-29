@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 pub const SCALE: f32 = 200.0 / 72.0;
 /// Below this confidence a person should reread the page.
 pub const CLEAR: f32 = 0.9;
+/// A letter of a name or a digit read with less confidence makes the whole page unclear.
+const SHAKY: f32 = 0.5;
 
 /// The page image, three bytes per pixel: blue, green, red.
 #[derive(Clone)]
@@ -88,6 +90,22 @@ impl Picture {
         out
     }
 
+    /// Straightens lines whose slant changes over the sheet, as in a photo taken at an angle.
+    fn unbend(&self, bend: Bend) -> Self {
+        let (cx, cy) = (self.width as f32 / 2.0, self.height as f32 / 2.0);
+        let mut out = Self::blank(self.width, self.height);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let dx = x as f32 - cx;
+                let down = (bend.all + bend.by_y * (y as f32 - cy)) * dx + bend.by_x * dx * dx / 2.0;
+                let c = self.at(x as f32, y as f32 + down);
+                let i = (y * self.width + x) * 3;
+                (0..3).for_each(|k| out.data[i + k] = c[k].round() as u8);
+            }
+        }
+        out
+    }
+
     /// Straightens lines slanted by `slope` (pixels down per pixel to the right).
     fn level(&self, slope: f32) -> Self {
         let (sin, cos) = slope.atan().sin_cos();
@@ -105,12 +123,64 @@ impl Picture {
     }
 }
 
+/// What is ink and what is paper: a photo has shadows, and old print is pale.
+struct Light {
+    /// Brightness of the paper in squares of the sheet.
+    paper: Vec<f32>,
+    across: usize,
+    /// Anything darker than this share of the paper is ink.
+    ink: f32,
+}
+
+impl Light {
+    const SQUARE: usize = 48;
+
+    fn of(picture: &Picture) -> Self {
+        let across = picture.width.div_ceil(Self::SQUARE);
+        let mut paper = Vec::new();
+        for top in (0..picture.height).step_by(Self::SQUARE) {
+            for left in (0..picture.width).step_by(Self::SQUARE) {
+                let mut greys = Vec::new();
+                for y in (top..(top + Self::SQUARE).min(picture.height)).step_by(3) {
+                    for x in (left..(left + Self::SQUARE).min(picture.width)).step_by(3) {
+                        greys.push(picture.grey(x, y));
+                    }
+                }
+                greys.sort_unstable();
+                paper.push(f32::from(greys[greys.len() * 4 / 5]).max(1.0));
+            }
+        }
+        let mut light = Self { paper, across, ink: 0.0 };
+        let mut shares = Vec::new();
+        for y in (0..picture.height).step_by(3) {
+            shares.extend((0..picture.width).step_by(3).map(|x| light.share(picture, x, y)));
+        }
+        let place = shares.len() / 200;
+        let black = if shares.is_empty() { 0.0 } else { *shares.select_nth_unstable_by(place, f32::total_cmp).1 };
+        light.ink = (1.0 - (1.0 - black) * 0.45).clamp(0.5, 0.88);
+        light
+    }
+
+    fn paper(&self, x: usize, y: usize) -> f32 {
+        self.paper[y / Self::SQUARE * self.across + x / Self::SQUARE]
+    }
+
+    fn share(&self, picture: &Picture, x: usize, y: usize) -> f32 {
+        f32::from(picture.grey(x, y)) / self.paper(x, y)
+    }
+
+    fn dark(&self, picture: &Picture, x: usize, y: usize) -> bool {
+        self.share(picture, x, y) < self.ink
+    }
+}
+
 /// The slant of the sheet. When it is guessed right, text and table lines gather into the sharpest bands.
 fn tilt(picture: &Picture) -> f32 {
+    let light = Light::of(picture);
     let mut points = Vec::new();
     for y in 0..picture.height {
         for x in (y % 3..picture.width).step_by(3) {
-            if picture.grey(x, y) < 130 {
+            if light.dark(picture, x, y) {
                 points.push((x as f32, y as f32));
             }
         }
@@ -140,27 +210,135 @@ fn tilt(picture: &Picture) -> f32 {
     best.1
 }
 
+/// The slant of a text line depending on its place, counted from the middle of the sheet in pixels.
+#[derive(Clone, Copy, Debug)]
+struct Bend {
+    all: f32,
+    by_x: f32,
+    by_y: f32,
+}
+
+/// Found from the lines themselves: `(x, y, slope, weight)`. `None` when the sheet is flat enough.
+fn bend(lines: &[(f32, f32, f32, f32)], width: f32, height: f32) -> Option<Bend> {
+    let mut own = lines.to_vec();
+    let mut best = Bend { all: 0.0, by_x: 0.0, by_y: 0.0 };
+    for _ in 0..3 {
+        if own.len() < 6 {
+            return None;
+        }
+        // Least squares with a slight pull to a flat sheet.
+        let mut m = [[0f32; 4]; 3];
+        for (x, y, slope, weight) in &own {
+            let v = [1.0, x / width, y / height];
+            for i in 0..3 {
+                (0..3).for_each(|j| m[i][j] += weight * v[i] * v[j]);
+                m[i][3] += weight * v[i] * slope;
+            }
+        }
+        let pull = own.iter().map(|l| l.3).sum::<f32>() * 0.002;
+        (0..3).for_each(|i| m[i][i] += pull);
+        for i in 0..3 {
+            let pivot = m[i];
+            for (j, row) in m.iter_mut().enumerate() {
+                if i != j {
+                    let k = row[i] / pivot[i];
+                    (0..4).for_each(|c| row[c] -= k * pivot[c]);
+                }
+            }
+        }
+        best = Bend { all: m[0][3] / m[0][0], by_x: m[1][3] / m[1][1] / width, by_y: m[2][3] / m[2][2] / height };
+        let off = |l: &(f32, f32, f32, f32)| (best.all + best.by_x * l.0 + best.by_y * l.1 - l.2).abs();
+        let mut errors: Vec<f32> = own.iter().map(off).collect();
+        errors.sort_by(f32::total_cmp);
+        let limit = (errors[errors.len() / 2] * 3.0).max(0.004);
+        own.retain(|l| off(l) <= limit);
+    }
+    // The steepest line on the sheet: a few pixels over its width do no harm.
+    let steep = best.all.abs() + best.by_x.abs() * width / 2.0 + best.by_y.abs() * height / 2.0;
+    (steep > 0.006 && steep < 0.25).then_some(best)
+}
+
 /// A line that was read. The model sometimes writes a lone surname in Latin, so there is also a reading without it.
 struct Line {
     letters: Vec<Letter>,
     trust: f32,
     cyrillic: Vec<Letter>,
+    /// Some words here are Latin for certain: the second model read them better.
+    foreign: bool,
 }
 
 fn cyrillic(c: char) -> bool {
     ('\u{400}'..='\u{52F}').contains(&c)
 }
 
+#[derive(Clone)]
 struct Letter {
     ch: char,
+    /// How sure the model is, from 0 to 1.
+    sure: f32,
     /// The middle of the letter, as a share of the box width.
     at: f32,
+}
+
+/// «БІК» and «Він» are read as "BIK" and "Bih" without a doubt, so confidence alone proves nothing. The first model must
+/// have seen a letter that Cyrillic lacks, or a long word in capitals must consist of such letters in part.
+fn surely_latin(own: &[Letter], other: &[Letter]) -> bool {
+    let strange = |l: &Letter| l.ch.is_ascii_alphabetic() && twin(l.ch, false).is_none_or(|c| "ЈЅјѕ".contains(c));
+    own.iter().any(strange)
+        || other.len() >= 5 && other.iter().all(|l| l.ch.is_ascii_uppercase()) && other.iter().any(strange)
+}
+
+/// A name or a number with a letter that the model all but guessed.
+fn shaky(word: &[Letter]) -> bool {
+    let important = word.iter().any(|l| l.ch.is_ascii_digit())
+        || word.iter().filter(|l| l.ch.is_alphabetic()).count() > 1 && word.iter().any(|l| l.ch.is_uppercase());
+    important && word.iter().any(|l| l.ch.is_alphanumeric() && l.sure < SHAKY)
+}
+
+/// An account number with a wrong checksum, or a date like «01,12.2024».
+fn suspicious(glyphs: &[Glyph]) -> bool {
+    let words: Vec<String> = glyphs
+        .chunk_by(|_, next| !next.gap)
+        .map(|w| w.iter().map(|g| g.ch).collect::<String>().trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .collect();
+    let date = |w: &String| {
+        let signs: Vec<char> = w.chars().filter(|c| !c.is_ascii_digit()).collect();
+        let sizes: Vec<usize> = w.split(|c: char| !c.is_ascii_digit()).map(str::len).collect();
+        matches!(sizes[..], [1 | 2, 2, 4]) && signs[0] != signs[1]
+    };
+    let account = |from: usize| {
+        let start = words[from].as_bytes();
+        if start.len() < 4
+            || !start[..2].iter().all(u8::is_ascii_uppercase)
+            || !start[2..4].iter().all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        // The number may be printed in groups of four.
+        let mut whole = String::new();
+        for word in &words[from..] {
+            if !word.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) || whole.len() + word.len() > 34 {
+                break;
+            }
+            whole.push_str(word);
+            if is_account(&whole.chars().collect::<Vec<_>>()) {
+                return false;
+            }
+        }
+        whole.len() >= 15
+    };
+    // The bottom lines of a passport have a fixed length: a lost sign shows.
+    let all: Vec<char> = glyphs.iter().map(|g| g.ch).collect();
+    let machine = all.windows(3).any(|w| w == ['<'; 3]) && !matches!(all.len(), 30 | 36 | 44);
+    machine || words.iter().any(date) || (0..words.len()).any(account)
 }
 
 /// A line reading model and its characters.
 struct Reader {
     model: Session,
     signs: Vec<char>,
+    /// The same shape in the other alphabet.
+    twins: Vec<Option<usize>>,
 }
 
 pub struct Eyes {
@@ -201,7 +379,10 @@ impl Eyes {
             // The zeroth character is "nothing", the last one is a space.
             let list = std::fs::read_to_string(folder.join(format!("{name}.txt"))).ok()?;
             let signs = std::iter::once('\0').chain(list.lines().map(|l| l.chars().next().unwrap_or(' '))).chain([' ']);
-            Some(Reader { model: session(&format!("{name}.onnx"))?, signs: signs.collect() })
+            let signs: Vec<char> = signs.collect();
+            let twins =
+                signs.iter().map(|&c| twin(c, cyrillic(c)).and_then(|t| signs.iter().position(|&s| s == t))).collect();
+            Some(Reader { model: session(&format!("{name}.onnx"))?, signs, twins })
         };
         Some(Self { lines: session("lines.onnx")?, letters: reader("letters")?, latin: reader("latin")? })
     }
@@ -209,13 +390,23 @@ impl Eyes {
     /// Reads the image and puts letters and lines into `page`. Returns confidence from 0 to 1.
     pub fn read(&mut self, picture: &Picture, page: &mut Page) -> Option<f32> {
         let mut picture = self.upright(picture)?;
-        let slope = tilt(&picture);
-        if slope.abs() > 0.0005 {
-            picture = picture.level(slope);
+        let mut found = self.find(&picture)?;
+        let (cx, cy) = (picture.width as f32 / 2.0, picture.height as f32 / 2.0);
+        let slopes: Vec<_> = found
+            .iter()
+            .filter(|(a, _)| a.right - a.left > 6.0 * (a.bottom - a.top) || a.right - a.left > cx / 2.0)
+            .map(|(a, slope)| (a.left.midpoint(a.right) - cx, a.top.midpoint(a.bottom) - cy, *slope, a.right - a.left))
+            .collect();
+        let bent = bend(&slopes, cx * 2.0, cy * 2.0);
+        if let Some(bend) = bent {
+            picture = picture.unbend(bend);
         }
         let ruled = rulings(&mut picture);
+        if bent.is_some() || !ruled.is_empty() {
+            found = self.find(&picture)?;
+        }
         let mut read = Vec::new();
-        for area in self.find(&picture)? {
+        for (area, _) in found {
             read.push((area, self.row(&picture, &area)?));
         }
         // Confidently read lines decide which alphabet the page is in.
@@ -224,17 +415,20 @@ impl Eyes {
         };
         let russian = firm(cyrillic) > 3 * firm(|c| c.is_ascii_alphabetic());
         let mut rows = Vec::new();
-        let (mut sure, mut count) = (0.0, 0usize);
+        let (mut sure, mut count, mut doubt) = (0.0, 0usize, false);
         for (area, mut line) in read {
             let latin = line.letters.iter().any(|l| l.ch.is_ascii_alphabetic());
-            if russian && latin && line.trust < CLEAR {
+            if russian && latin && line.trust < CLEAR && !line.foreign {
                 line.letters = line.cyrillic;
             }
             let shown = line.letters.iter().filter(|l| l.ch != ' ').count();
             sure += line.trust * shown as f32;
             count += shown;
             if shown > 0 {
-                rows.push(place(&picture, &area, line.letters));
+                doubt |= line.letters.split(|l| l.ch == ' ').any(shaky);
+                let row = place(&picture, &area, line.letters);
+                doubt |= suspicious(&row.glyphs);
+                rows.push(row);
             }
         }
         page.width = picture.width as f32 / SCALE;
@@ -244,23 +438,32 @@ impl Eyes {
         page.turned.clear();
         page.images.clear();
         page.quality = Quality::Seen;
-        Some(if count == 0 { 0.0 } else { sure / count as f32 })
+        let mean = if count == 0 { 0.0 } else { sure / count as f32 };
+        // One wrong digit does not lower the average of a page, yet a person must hear about it.
+        Some(if doubt { mean.min(CLEAR - 0.01) } else { mean })
     }
 
     /// The sheet may have been placed sideways or upside down.
     fn upright(&mut self, picture: &Picture) -> Option<Picture> {
-        let first = self.legible(picture)?;
+        // Slanted lines are illegible too, so every position is judged after levelling.
+        let level = |p: &Picture| {
+            let slope = tilt(p);
+            if slope.abs() > 0.0005 { p.level(slope) } else { p.clone() }
+        };
+        let straight = level(picture);
+        let first = self.legible(&straight)?;
         if first > 0.85 {
-            return Some(picture.clone());
+            return Some(straight);
         }
-        let mut best = (first, picture.clone());
+        let mut best = (first, straight);
         let mut turned = picture.clone();
         for _ in 0..3 {
             turned = turned.quarter();
-            let score = self.legible(&turned)?;
+            let straight = level(&turned);
+            let score = self.legible(&straight)?;
             // A sheet without legible text is left as is.
             if score > best.0 + 0.1 {
-                best = (score, turned.clone());
+                best = (score, straight);
             }
         }
         Some(best.1)
@@ -268,7 +471,7 @@ impl Eyes {
 
     /// How confidently the longest lines are read.
     fn legible(&mut self, picture: &Picture) -> Option<f32> {
-        let mut found = self.find(picture)?;
+        let mut found: Vec<Rect> = self.find(picture)?.into_iter().map(|f| f.0).collect();
         found.sort_by(|a, b| (b.right - b.left).total_cmp(&(a.right - a.left)));
         // Text lying on its side gives tall narrow boxes.
         let tall = found.iter().filter(|f| f.bottom - f.top > 1.5 * (f.right - f.left)).count();
@@ -283,7 +486,8 @@ impl Eyes {
         Some(if found.is_empty() { 1.0 } else { sum / found.len() as f32 })
     }
 
-    fn find(&mut self, picture: &Picture) -> Option<Vec<Rect>> {
+    /// Boxes of the lines and the slant of each.
+    fn find(&mut self, picture: &Picture) -> Option<Vec<(Rect, f32)>> {
         let long = picture.width.max(picture.height) as f32;
         let k = (1600.0 / long).min(1.0);
         let side = |v: usize| ((v as f32 * k / 32.0).round().max(1.0) * 32.0) as usize;
@@ -301,7 +505,7 @@ impl Eyes {
             return None;
         }
         let (kx, ky) = (picture.width as f32 / w as f32, picture.height as f32 / h as f32);
-        Some(blobs(map, w, h).into_iter().map(|b| b.scaled(kx, ky, &whole)).collect())
+        Some(blobs(map, w, h).into_iter().map(|b| (b.scaled(kx, ky, &whole), b.slope * ky / kx)).collect())
     }
 
     /// A whole line: the second model reads Latin and long numbers.
@@ -315,8 +519,9 @@ impl Eyes {
             let (other, sure) = self.latin.spell(picture, area)?;
             let whole = other.len() * 10 >= letters.len() * 8;
             let (letters, trust) = if whole && sure > trust - 0.05 { (other, sure) } else { (letters, trust) };
-            return Some(Line { letters, trust, cyrillic: own });
+            return Some(Line { letters, trust, cyrillic: own, foreign: false });
         }
+        let mut foreign = false;
         let width = area.right - area.left;
         let mut to = letters.len();
         while to > 0 {
@@ -333,7 +538,7 @@ impl Eyes {
                 let mut best: Option<Vec<Letter>> = None;
                 for stretch in [1.25, 1.0, 1.5] {
                     let (other, sure) = self.latin.stretched(picture, &part, stretch)?;
-                    let account = is_account(&other);
+                    let account = is_account(&other.iter().map(|l| l.ch).collect::<Vec<_>>());
                     if account || best.is_none() && sure > 0.8 && other.len().abs_diff(word.len()) <= 3 {
                         best = Some(other);
                     }
@@ -342,13 +547,36 @@ impl Eyes {
                     }
                 }
                 if let Some(other) = best {
-                    let other = other.into_iter().map(|l| Letter { ch: l.ch, at: start + l.at * (end - start) });
+                    let other = other.into_iter().map(|l| Letter { at: start + l.at * (end - start), ..l });
                     letters.splice(from..to, other.collect::<Vec<_>>());
+                }
+            } else if word.len() >= 3 && word.iter().all(|l| l.ch.is_alphabetic()) {
+                // «АГЛАЯ / AHLAYA»: the first model may spell a Latin word with similar Cyrillic letters.
+                let mean = |w: &[Letter]| w.iter().map(|l| l.sure).sum::<f32>() / w.len().max(1) as f32;
+                let known = mean(word);
+                if known < 0.9 || word.iter().any(|l| !cyrillic(l.ch)) {
+                    let edge = |i: usize| letters.get(i).map(|l| l.at);
+                    let start = from.checked_sub(1).and_then(edge).map_or(0.0, |p| p.midpoint(word[0].at));
+                    let end = edge(to).map_or(1.0, |n| n.midpoint(word[word.len() - 1].at));
+                    let part = Rect { left: area.left + start * width, right: area.left + end * width, ..*area };
+                    let (mut other, _) = self.latin.spell(picture, &part)?;
+                    while other.last().is_some_and(|l| !l.ch.is_alphanumeric()) {
+                        other.pop();
+                    }
+                    let skip = other.iter().take_while(|l| !l.ch.is_alphanumeric()).count();
+                    other.drain(..skip);
+                    let latin =
+                        other.iter().all(|l| l.ch.is_ascii_alphabetic()) && surely_latin(&letters[from..to], &other);
+                    if latin && other.len().abs_diff(word.len()) <= 1 && mean(&other) > known.max(0.985) {
+                        foreign = true;
+                        let other = other.into_iter().map(|l| Letter { at: start + l.at * (end - start), ..l });
+                        letters.splice(from..to, other.collect::<Vec<_>>());
+                    }
                 }
             }
             to = from.saturating_sub(1);
         }
-        Some(Line { letters, trust, cyrillic: own })
+        Some(Line { letters, trust, cyrillic: own, foreign })
     }
 }
 
@@ -383,8 +611,10 @@ impl Reader {
         for (i, row) in odds.chunks_exact(signs).enumerate() {
             let (best, p) = row.iter().enumerate().filter(|(n, _)| open[*n]).max_by(|a, b| a.1.total_cmp(b.1))?;
             if best != 0 && best != last {
+                // Choosing between «А» and "A" is not a doubt about what is written.
+                let sure_of = p + self.twins[best].map_or(0.0, |t| row[t]);
                 sure += p;
-                letters.push(Letter { ch: self.signs[best], at: (i as f32 + 0.5) / steps as f32 });
+                letters.push(Letter { ch: self.signs[best], sure: sure_of, at: (i as f32 + 0.5) / steps as f32 });
             }
             last = best;
         }
@@ -394,8 +624,7 @@ impl Reader {
 }
 
 /// Checksum of an account number (IBAN).
-fn is_account(letters: &[Letter]) -> bool {
-    let text: Vec<char> = letters.iter().map(|l| l.ch).collect();
+fn is_account(text: &[char]) -> bool {
     if !(15..=34).contains(&text.len()) || !text[..2].iter().all(char::is_ascii_uppercase) {
         return false;
     }
@@ -411,6 +640,7 @@ struct Blob {
     right: usize,
     top: usize,
     bottom: usize,
+    slope: f32,
 }
 
 impl Blob {
@@ -459,7 +689,14 @@ fn blobs(map: &[f32], w: usize, h: usize) -> Vec<Blob> {
         if right - left < 2 || bottom - top < 2 {
             continue;
         }
-        out.push(Blob { left, right, top, bottom });
+        let (mx, my) = (xs().sum::<usize>() as f32 / n, ys().sum::<usize>() as f32 / n);
+        let (mut along, mut both) = (0.0, 0.0);
+        for i in &queue {
+            let (dx, dy) = ((i % w) as f32 - mx, (i / w) as f32 - my);
+            along += dx * dx;
+            both += dx * dy;
+        }
+        out.push(Blob { left, right, top, bottom, slope: both / along.max(1.0) });
     }
     out
 }
@@ -467,7 +704,8 @@ fn blobs(map: &[f32], w: usize, h: usize) -> Vec<Blob> {
 /// Finds the lines of tables and forms and erases them from the image so they are not read as letters.
 fn rulings(picture: &mut Picture) -> Vec<Rect> {
     let (w, h) = (picture.width, picture.height);
-    let dark: Vec<bool> = (0..w * h).map(|i| picture.grey(i % w, i / w) < 150).collect();
+    let light = Light::of(picture);
+    let dark: Vec<bool> = (0..w * h).map(|i| light.dark(picture, i % w, i / w)).collect();
     let across = runs(w, h, 80, |x, y| dark[y * w + x]);
     let down: Vec<[usize; 4]> = runs(h, w, 45, |y, x| dark[y * w + x])
         .into_iter()
@@ -480,7 +718,7 @@ fn rulings(picture: &mut Picture) -> Vec<Rect> {
         for &[left, right, top, bottom] in list {
             for y in top.saturating_sub(1)..=(bottom + 1).min(h - 1) {
                 for x in left.saturating_sub(1)..=(right + 1).min(w - 1) {
-                    picture.data[(y * w + x) * 3..][..3].fill(255);
+                    picture.data[(y * w + x) * 3..][..3].fill(light.paper(x, y) as u8);
                 }
             }
             let (x, y) = (left.midpoint(right) as f32 / SCALE, top.midpoint(bottom) as f32 / SCALE);
@@ -606,6 +844,7 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
             gap: std::mem::take(&mut gap),
         });
     }
+    one_mark(&mut glyphs);
     one_alphabet(&mut glyphs);
     Row { glyphs, size: size / SCALE }
 }
@@ -635,6 +874,20 @@ fn twin(ch: char, to_latin: bool) -> Option<char> {
     })
 }
 
+/// «Соф’'я»: the model sometimes sees one apostrophe twice.
+fn one_mark(glyphs: &mut Vec<Glyph>) {
+    let mark = |c: char| "'’ʼ‘".contains(c);
+    let mut i = 1;
+    while i + 1 < glyphs.len() {
+        let inside = i > 1 && glyphs[i - 2].ch.is_alphabetic() && glyphs[i + 1].ch.is_alphabetic();
+        if inside && mark(glyphs[i - 1].ch) && mark(glyphs[i].ch) && !glyphs[i].gap && !glyphs[i + 1].gap {
+            glyphs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// «MИНCК»: one word never mixes two alphabets, yet their letters look the same.
 fn one_alphabet(glyphs: &mut [Glyph]) {
     let latin = |c: char| c.is_alphabetic() && !cyrillic(c);
@@ -646,6 +899,37 @@ fn one_alphabet(glyphs: &mut [Glyph]) {
         {
             glyphs[i..i + 3].iter_mut().for_each(|g| g.ch = 'О');
         }
+    }
+    let own = glyphs.iter().filter(|g| cyrillic(g.ch)).count();
+    let russian = own > glyphs.iter().filter(|g| latin(g.ch)).count();
+    for i in 0..glyphs.len() {
+        let before = i.checked_sub(1).filter(|_| !glyphs[i].gap).map(|p| glyphs[p].ch);
+        let after = glyphs.get(i + 1).filter(|g| !g.gap).map(|g| g.ch);
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let small = |c: Option<char>| c.is_some_and(char::is_lowercase);
+        let letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+        glyphs[i].ch = match glyphs[i].ch {
+            // «2200з0», «З4А»: the digit three looks like a letter.
+            'з' | 'З' if digit(after) && !letter(before) || digit(before) && digit(after) => '3',
+            'о' | 'О' | 'o' | 'O' if digit(after) && (digit(before) || matches!(before, Some('/' | '.'))) => '0',
+            // "Telefon0", "c0de".
+            '0' if small(before) && !digit(after) => {
+                if russian {
+                    'о'
+                } else {
+                    'o'
+                }
+            }
+            // The initial in «Міхневіч Ў. І.» is Cyrillic next to such letters.
+            c if russian && latin(c) && before.is_none() && matches!(after, Some('.' | '-')) => {
+                let near = |g: Option<&Glyph>| g.is_some_and(|g| cyrillic(g.ch));
+                let name = i >= 2 && glyphs[i - 1].ch == '.' && near(glyphs.get(i - 2))
+                    || glyphs.get(i + 2).is_some_and(|g| cyrillic(g.ch) && (after == Some('-') || g.gap && i > 0));
+                // A birth certificate has a Roman numeral in its series: «I-АР».
+                twin(c, false).filter(|_| name && !(c == 'I' && after == Some('-'))).unwrap_or(c)
+            }
+            c => c,
+        };
     }
     let mut from = 0;
     while from < glyphs.len() {
@@ -690,10 +974,14 @@ fn one_alphabet(glyphs: &mut [Glyph]) {
 mod tests {
     use super::*;
 
-    fn fixed(word: &str) -> String {
-        let mut glyphs: Vec<Glyph> = word
-            .chars()
-            .map(|ch| Glyph {
+    fn row(word: &str) -> Vec<Glyph> {
+        let mut gap = false;
+        word.chars()
+            .filter_map(|ch| {
+                let before = std::mem::replace(&mut gap, ch == ' ');
+                (ch != ' ').then_some((ch, before))
+            })
+            .map(|(ch, gap)| Glyph {
                 ch,
                 left: 0.0,
                 right: 1.0,
@@ -702,9 +990,14 @@ mod tests {
                 bold: false,
                 italic: false,
                 font: "",
-                gap: false,
+                gap,
             })
-            .collect();
+            .collect()
+    }
+
+    fn fixed(word: &str) -> String {
+        let mut glyphs = row(word);
+        one_mark(&mut glyphs);
         one_alphabet(&mut glyphs);
         glyphs.iter().map(|g| g.ch).collect()
     }
@@ -715,6 +1008,9 @@ mod tests {
         assert_eq!(fixed("L\u{43E}renz\u{43E}"), "Lorenzo");
         assert_eq!(fixed("Стankevич"), "Станкевич");
         assert_eq!((fixed("000«Вереск»"), fixed("100000,50")), ("ООО«Вереск»".into(), "100000,50".into()));
+        assert_eq!((fixed("2200з0"), fixed("З4А")), ("220030".into(), "34А".into()));
+        assert_eq!((fixed("09/о3/1968"), fixed("Telefon0")), ("09/03/1968".into(), "Telefono".into()));
+        assert_eq!((fixed("З.П."), fixed("D704X"), fixed("100")), ("З.П.".into(), "D704X".into(), "100".into()));
         // An account number read as Cyrillic.
         assert_eq!(fixed("\u{412}Y86\u{410}\u{41A}\u{412}\u{412}30120000751930000000"), "BY86AKBB30120000751930000000");
         assert_eq!(fixed("АКВВВУ2Х"), "AKBBBY2X");
@@ -725,8 +1021,61 @@ mod tests {
     }
 
     #[test]
+    fn doubtful_names_and_numbers_are_noticed() {
+        let word = |s: &str, sure: f32| s.chars().map(|ch| Letter { ch, sure, at: 0.0 }).collect::<Vec<_>>();
+        assert!(shaky(&word("1985", 0.4)) && shaky(&word("Лапшина", 0.4)));
+        assert!(!shaky(&word("договор", 0.4)) && !shaky(&word("1985", 0.8)));
+        assert!(suspicious(&row("от 01,12.2024")) && !suspicious(&row("от 01.12.2024 на 1,275.50")));
+        assert!(
+            !suspicious(&row("счёт GB29NWBK60161331926819, банк")) && !suspicious(&row("GB29 NWBK 6016 1331 9268 19"))
+        );
+        let bottom = format!("P<BLRSURNAME<<NAME{}", "<".repeat(26));
+        assert!(!suspicious(&row(&bottom)) && suspicious(&row(&bottom[1..])));
+        assert!(suspicious(&row("счёт GB29NWBK60161331926818")) && suspicious(&row("GB29 NWBK 6016 1331 9268 18")));
+    }
+
+    #[test]
+    fn an_initial_is_cyrillic_and_an_apostrophe_is_single() {
+        assert_eq!(fixed("Міхневіч Ў. I."), "МіхневічЎ.\u{406}.");
+        assert_eq!(fixed("Соф’'я"), "Соф’я");
+        assert_eq!(fixed("I-АР"), "I-АР");
+    }
+
+    #[test]
+    fn a_photo_at_an_angle_is_flattened() {
+        // Slopes grow from top to bottom, one line is measured wrong.
+        let mut lines: Vec<_> = (-5..=5).map(|i| (0.0, i as f32 * 100.0, 0.02 + i as f32 * 0.006, 900.0)).collect();
+        lines.push((0.0, 50.0, -0.2, 900.0));
+        let b = bend(&lines, 1600.0, 2300.0).unwrap();
+        assert!((b.all - 0.02).abs() < 0.002 && (b.by_y - 0.000_06).abs() < 0.000_01, "{b:?}");
+        let flat: Vec<_> = (0..9).map(|i| (0.0, i as f32 * 100.0, 0.0005, 900.0)).collect();
+        assert!(bend(&flat, 1600.0, 2300.0).is_none());
+    }
+
+    #[test]
+    fn pale_lines_in_a_shadow_are_found() {
+        let mut p = Picture::blank(400, 300);
+        for y in 0..300 {
+            for x in 0..400 {
+                let paper = 130.0 + 100.0 * x as f32 / 400.0;
+                let ink = (100..102).contains(&y) && (50..350).contains(&x);
+                p.data[(y * 400 + x) * 3..][..3].fill((paper * if ink { 0.7 } else { 1.0 }) as u8);
+            }
+        }
+        assert_eq!(rulings(&mut p).len(), 1);
+    }
+
+    #[test]
+    fn a_latin_word_needs_proof() {
+        let word = |s: &str| s.chars().map(|ch| Letter { ch, sure: 1.0, at: 0.0 }).collect::<Vec<_>>();
+        assert!(surely_latin(&word("АНЛАУА"), &word("AHLAYA")) && surely_latin(&word("Persоnаl"), &word("Personal")));
+        assert!(!surely_latin(&word("Вiн"), &word("Bih")) && !surely_latin(&word("Серія"), &word("Cepis")));
+        assert!(!surely_latin(&word("БIК"), &word("BIK")));
+    }
+
+    #[test]
     fn an_account_checks_itself() {
-        let check = |s: &str| is_account(&s.chars().map(|ch| Letter { ch, at: 0.0 }).collect::<Vec<_>>());
+        let check = |s: &str| is_account(&s.chars().collect::<Vec<_>>());
         assert!(check("GB29NWBK60161331926819"));
         assert!(!check("GB29NWBK6016131926819") && !check("GB29NWBK60161331926818") && !check("МР2847561"));
     }

@@ -185,6 +185,12 @@ fn join(to: &mut Vec<Run>, from: Vec<Run>) {
         let hyphen = last.text.ends_with('-');
         if last.text.ends_with('\u{AD}') {
             last.text.pop();
+            // PDFium marks every hyphen at the end of a line this way: «Римская-/Корсакова», «63-19-/85».
+            if !(before.is_some_and(char::is_lowercase) && next.is_some_and(char::is_lowercase)) {
+                last.text.push('-');
+            }
+        } else if hyphen && before.is_some_and(|c| c.is_ascii_digit()) && next.is_some_and(|c| c.is_ascii_digit()) {
+            // A phone number goes on: no space inside.
         } else if hyphen
             && before.is_some_and(char::is_alphabetic)
             && next.is_some_and(|c| c.is_alphabetic() || c.is_ascii_digit())
@@ -333,6 +339,13 @@ fn fill_blanks(glyphs: &mut Vec<Glyph>, lines: &[Rect]) {
         let same = glyphs.iter().find(|g| (l.top - g.base).abs() < 5.0).cloned();
         let (base, size) = same.map_or((l.top, 11.0), |g| (g.base, g.size));
         let step = size / 2.0;
+        // Everything that will share a line with the underscores keeps its place, or they get between its letters.
+        taken.extend(
+            glyphs
+                .iter()
+                .filter(|g| (g.base - base).abs() < 0.4 * size.max(g.size))
+                .map(|g| (g.left - 0.2 * g.size, g.right + 0.2 * g.size)),
+        );
         taken.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut x = l.left;
         let mut fresh = true;
@@ -1013,6 +1026,31 @@ mod tests {
         put(&mut p, 50.0, 100.0, "далее  Продавец");
         put(&mut p, 80.0, 100.0, "«");
         assert_eq!(texts(&[p]), ["далее «Продавец"]);
+    }
+
+    #[test]
+    fn a_name_and_a_number_keep_their_hyphen_at_the_end_of_a_line() {
+        let mut p = sheet();
+        put(&mut p, 50.0, 100.0, "Договор подписала гражданка Римская\u{AD}");
+        put(&mut p, 50.0, 112.0, "Корсакова, телефон для связи 63-19\u{AD}");
+        put(&mut p, 50.0, 124.0, "85, другой номер для связи 63-19-");
+        put(&mut p, 50.0, 136.0, "86, живёт в городе Витебске, дого\u{AD}");
+        put(&mut p, 50.0, 148.0, "вор прочла");
+        assert_eq!(
+            texts(&[p]),
+            [
+                "Договор подписала гражданка Римская-Корсакова, телефон для связи 63-19-85, другой номер для связи 63-19-86, живёт в городе Витебске, договор прочла"
+            ]
+        );
+    }
+
+    #[test]
+    fn blanks_do_not_split_a_word() {
+        let mut p = sheet();
+        put(&mut p, 50.0, 100.0, "Г а р а ч а я");
+        p.lines.push(Rect { left: 40.0, right: 400.0, top: 106.0, bottom: 106.0 });
+        put(&mut p, 300.0, 103.0, "м");
+        assert!(!texts(&[p]).concat().contains("Г_"));
     }
 
     #[test]
