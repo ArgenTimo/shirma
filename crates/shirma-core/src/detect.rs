@@ -1056,9 +1056,7 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<(usize, Range<usiz
                 continue;
             }
             let word = &p.text[w.clone()];
-            let ask = if shouting {
-                !is_common(word)
-            } else if before_word(&p.text, w.start).ends_with(':') {
+            let ask = if shouting || before_word(&p.text, w.start).ends_with(':') {
                 !is_common(word)
             } else if starts_sentence(&p.text, w.start) {
                 // «Гринчук Пётр»: an ordinary sentence rarely begins with two capitalised words.
