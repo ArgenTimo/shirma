@@ -1,6 +1,7 @@
 //! For the program's owner: the release key and signature.
 //!
 //! shirma-release key <key file>                                         create a key, show the public part
+//! shirma-release public <key file>                                      show the public part of a key
 //! shirma-release sign <key file> <installer.exe> <version> <what's new>   latest.json and its signature alongside
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -30,6 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             options.open(path)?.write_all(hex(&raw).as_bytes())?;
             println!("{}", hex(SigningKey::from_bytes(&raw).verifying_key().as_bytes()));
         }
+        ["public", key] => println!("{}", hex(load(key)?.verifying_key().as_bytes())),
         ["sign", key, installer, version, notes] => {
             let key = load(key)?;
             let installer = Path::new(installer);
@@ -49,7 +51,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join("latest.json"), about)?;
             std::fs::write(folder.join("latest.json.sig"), signature)?;
         }
-        _ => return Err("shirma-release key <file> | sign <key> <installer> <version> <what's new>".into()),
+        _ => {
+            return Err(
+                "shirma-release key <file> | public <key> | sign <key> <installer> <version> <what's new>".into()
+            );
+        }
     }
     Ok(())
 }
