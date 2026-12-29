@@ -41,7 +41,8 @@ def check(name, action):
     """One scenario: a failure is recorded and the next one still runs."""
     try:
         result = action()
-        say("OK  ", name, "" if result is None else f"| {result}")
+        skipped = isinstance(result, str) and result.startswith("not checked")
+        say("SKIP" if skipped else "OK  ", name, "" if result is None else f"| {result}")
     except BaseException as e:
         failures.append(name)
         say("FAIL", name, "|", type(e).__name__, str(e)[:700])
