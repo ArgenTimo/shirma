@@ -7,6 +7,7 @@ use crate::rules::Finding;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -45,6 +46,9 @@ pub struct Review {
     pub findings: Vec<Vec<Finding>>,
     pub doubts: Vec<(usize, Range<usize>)>,
     pub unchecked: Vec<Range<usize>>,
+    /// What the person decided to leave visible, in the form of [`crate::hide::forms`].
+    #[serde(default)]
+    pub allowed: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

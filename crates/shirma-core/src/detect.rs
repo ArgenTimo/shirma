@@ -215,6 +215,10 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
         }
     }
     d.doubts.sort_by_key(|(i, r)| (*i, r.start));
+    // "0,00" gives nobody away, and reports have hundreds of such cells. Marked by hand, it is hidden like the rest.
+    for (p, list) in ps.iter().zip(&mut d.findings) {
+        list.retain(|f| p.text[f.range.clone()].chars().any(|c| c.is_alphanumeric() && c != '0'));
+    }
     d
 }
 

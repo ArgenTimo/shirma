@@ -29,7 +29,8 @@ type Answer = Result<Value, String>;
 /// The model: finds data and translates short words such as job titles.
 pub trait Mind: Finder + Phrases + Send {}
 impl<T: Finder + Phrases + Send> Mind for T {}
-pub type Wake = Box<dyn Fn() -> Result<Box<dyn Mind>, FindError> + Send>;
+/// Starts the model. `true` means without the graphics card, which is slower but depends on no driver.
+pub type Wake = Box<dyn Fn(&Arc<AtomicBool>, bool) -> Result<Box<dyn Mind>, FindError> + Send>;
 
 /// How long an idle model stays in memory.
 const IDLE: Duration = Duration::from_secs(300);
@@ -44,7 +45,7 @@ pub struct Desk {
 #[derive(Default)]
 struct Shared {
     status: Mutex<Status>,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     /// A case is read, changed and written under this lock; otherwise a late write would bring old marks back.
     edit: Mutex<()>,
     /// Edits that can be undone, and a translation waiting for review.
@@ -111,7 +112,11 @@ impl Desk {
             "hide" => self.change(&text("id"), |ps, r| mark(ps, r, number("paragraph"), number("from"), number("to"))),
             "keep" => self.change(&text("id"), |ps, r| keep(ps, r, number("paragraph"), number("from"))),
             "hide_all" => self.change(&text("id"), hide_all),
-            "keep_all" => self.change(&text("id"), |_, r| r.doubts.clear()),
+            "keep_all" => self.change(&text("id"), |ps, r| {
+                for (i, d) in std::mem::take(&mut r.doubts) {
+                    r.allowed.extend(hide::forms(&ps[i].text[d]));
+                }
+            }),
             "checked" => self.change(&text("id"), |_, r| r.unchecked.clear()),
             "undo" => self.undo(&text("id")),
             "save" => self.save(&text("id")),
@@ -286,10 +291,15 @@ impl Desk {
         }
         let (package, ps) = self.document(id)?;
         let seed = u64::from_str_radix(id, 16).unwrap_or(0);
-        let h = hide::hide(&package, &ps, &case.review.findings, seed).map_err(|_| texts::NOT_SAVED.to_string())?;
+        let h = hide::hide_allowing(&package, &ps, &case.review.findings, seed, &case.review.allowed)
+            .map_err(|_| texts::NOT_SAVED.to_string())?;
         if !h.leaks.is_empty() {
             let places: Vec<usize> = h.leaks.iter().copied().filter(|i| *i < ps.len()).collect();
-            return Ok(json!({ "leaks": places, "hidden": h.leaks.contains(&usize::MAX) }));
+            // Point at the very words and ask: hidden data repeats there, but it may be an ordinary word.
+            let asked = hide::exposed(&ps, &case.review.findings, &case.review.allowed);
+            case.review.doubts.extend(asked.iter().cloned());
+            self.update(id, &case)?;
+            return Ok(json!({ "leaks": places, "asked": asked.len(), "hidden": h.leaks.contains(&usize::MAX) }));
         }
         case.lang = h.lang;
         case.replacements = h.replacements;
@@ -454,6 +464,9 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
     if value.is_empty() {
         return;
     }
+    // The person has changed their mind about words left visible earlier.
+    let forms = hide::forms(value);
+    r.allowed.retain(|a| !forms.contains(a));
     let capital = |w: &Range<usize>| value[w.clone()].starts_with(char::is_uppercase);
     let kind = match (value.chars().any(|c| c.is_ascii_digit()), words(value)) {
         (true, w) if w.is_empty() => Kind::Number,
@@ -538,6 +551,7 @@ fn keep(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize) {
     let Some(at) = ps.get(paragraph).and_then(|p| byte(&p.text, from)) else { return };
     let Some((_, d)) = r.doubts.iter().find(|(n, d)| *n == paragraph && d.start == at) else { return };
     let value = ps[paragraph].text[d.clone()].to_lowercase();
+    r.allowed.extend(hide::forms(&value));
     r.doubts.retain(|(n, d)| ps[*n].text[d.clone()].to_lowercase() != value);
 }
 
@@ -551,15 +565,29 @@ struct Worker {
     mind: Option<Box<dyn Mind>>,
 }
 
-/// Stops detection once the person presses Cancel.
-struct Cancellable<'a> {
-    mind: &'a mut (dyn Mind + 'static),
-    cancel: &'a AtomicBool,
+/// Stops detection once the person presses Cancel, and starts the model afresh if it has crashed.
+struct Steady<'a> {
+    mind: &'a mut Option<Box<dyn Mind>>,
+    wake: &'a Wake,
+    cancel: &'a Arc<AtomicBool>,
+    restarts: u8,
 }
 
-impl Finder for Cancellable<'_> {
+impl Finder for Steady<'_> {
     fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError> {
-        if self.cancel.load(Ordering::Relaxed) { Err(FindError::Unavailable) } else { self.mind.find(page) }
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(FindError::Unavailable);
+            }
+            let found = self.mind.as_deref_mut().map_or(Err(FindError::Unavailable), |m| m.find(page));
+            let crashed = matches!(found, Err(FindError::Unavailable)) && !self.cancel.load(Ordering::Relaxed);
+            if !crashed || self.restarts == 0 {
+                return found;
+            }
+            self.restarts -= 1;
+            *self.mind = None;
+            *self.mind = Some((self.wake)(self.cancel, self.restarts == 0)?);
+        }
     }
 }
 
@@ -627,7 +655,7 @@ impl Worker {
     fn awake(&mut self) -> Result<(), String> {
         if self.mind.is_none() {
             self.step("waking", 0, 0);
-            self.mind = Some((self.wake)().map_err(|_| texts::NO_MODEL.to_string())?);
+            self.mind = Some((self.wake)(&self.shared.cancel, false).map_err(|_| texts::NO_MODEL.to_string())?);
         }
         Ok(())
     }
@@ -644,8 +672,7 @@ impl Worker {
         }
         self.awake()?;
         let shared = Arc::clone(&self.shared);
-        let mind = self.mind.as_deref_mut().ok_or(texts::NO_MODEL)?;
-        let mut finder = Cancellable { mind, cancel: &shared.cancel };
+        let mut finder = Steady { mind: &mut self.mind, wake: &self.wake, cancel: &shared.cancel, restarts: 2 };
         let d = detect::detect(&ps, &mut finder, |page, pages| {
             *lock(&shared.status) = Status::Working { step: "reading", page, pages };
         });
@@ -664,7 +691,12 @@ impl Worker {
             title: path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             lang: Lang::detect(&whole),
             // A poorly read page is not checked until a person has read it: saving waits for that.
-            review: Review { findings: d.findings, doubts: d.doubts, unchecked: [d.unchecked_pages, unclear].concat() },
+            review: Review {
+                findings: d.findings,
+                doubts: d.doubts,
+                unchecked: [d.unchecked_pages, unclear].concat(),
+                allowed: BTreeSet::new(),
+            },
             seen,
             replacements: vec![],
             spellings: None,
@@ -691,7 +723,7 @@ impl Worker {
             clear.push(if page.glyphs.is_empty() { !ink } else { sure >= ocr::CLEAR });
         };
         let pages = pdf::read(&self.pdfium, data, see, |page, pages| {
-            self.step("reading", page, pages);
+            self.step("pages", page, pages);
             !self.shared.cancel.load(Ordering::Relaxed)
         })
         .map_err(|e| match e {
@@ -794,13 +826,13 @@ impl Phrases for Through<'_> {
 
 /// Starts the real model: on the GPU first, on the CPU if that fails.
 pub fn wake(binary: PathBuf, model: PathBuf, device: Option<String>) -> Wake {
-    Box::new(move || {
+    Box::new(move |stop, plain| {
         let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8));
         let start = |gpu: bool| {
             let device = if gpu { device.as_deref() } else { Some("none") };
-            Server::start(&Options { binary: &binary, model: &model, device, gpu, threads })
+            Server::start(&Options { binary: &binary, model: &model, device, gpu, threads, stop: Arc::clone(stop) })
         };
-        let server = start(true).or_else(|_| start(false))?;
+        let server = if plain { start(false)? } else { start(true).or_else(|_| start(false))? };
         Ok(Box::new(server) as Box<dyn Mind>)
     })
 }
@@ -836,9 +868,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shirma-desk-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let desk =
-            Desk::new(&dir.join("data"), &dir.join("Ширма"), Path::new("missing.so"), Box::new(|| Ok(Box::new(Fake))))
-                .unwrap();
+        let desk = Desk::new(
+            &dir.join("data"),
+            &dir.join("Ширма"),
+            Path::new("missing.so"),
+            Box::new(|_, _| Ok(Box::new(Fake))),
+        )
+        .unwrap();
         Table { desk, dir }
     }
 
@@ -886,14 +922,59 @@ mod tests {
     ];
 
     #[test]
+    fn a_crashed_model_is_started_again_and_the_document_is_read() {
+        struct Dead;
+        impl Finder for Dead {
+            fn find(&mut self, _: &str) -> Result<Vec<(Kind, String)>, FindError> {
+                Err(FindError::Unavailable)
+            }
+        }
+        impl Phrases for Dead {
+            fn translate(&mut self, _: &str, _: Lang, _: Lang) -> Option<String> {
+                None
+            }
+        }
+        // Crashes every time on the graphics card, works without it.
+        let wake: Wake = Box::new(|_, plain| Ok(if plain { Box::new(Fake) as Box<dyn Mind> } else { Box::new(Dead) }));
+        let cancel = Arc::default();
+        let mut mind = None;
+        let mut finder = Steady { mind: &mut mind, wake: &wake, cancel: &cancel, restarts: 2 };
+        assert_eq!(finder.find("Минск").unwrap(), [(Kind::City, "Минск".to_string())]);
+        cancel.store(true, Ordering::Relaxed);
+        let mut finder = Steady { mind: &mut mind, wake: &wake, cancel: &cancel, restarts: 2 };
+        assert!(finder.find("Минск").is_err(), "Cancel stops the work");
+    }
+
+    #[test]
+    fn a_word_shared_with_hidden_data_is_asked_about_once() {
+        let t = table("asked");
+        let id = t.open(&["Ціна позову: 500 грн", "Оцінювач ПП «Точна Ціна», Мінськ", "Ціна договору та ціна послуг"]);
+        t.ok("keep_all", json!({ "id": id }));
+        let first = t.ok("save", json!({ "id": id }));
+        assert_eq!((&first["asked"], &first["leaks"]), (&json!(2), &json!([0, 2])), "{first}");
+        let review = t.ok("review", json!({ "id": id }));
+        assert_eq!(pieces(&review, "Doubt").iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Ціна", "Ціна"]);
+        // Left as it is: the program does not ask again.
+        t.ok("keep", json!({"id": id, "paragraph": 0, "from": 0}));
+        let out = lines(&t.ok("save", json!({ "id": id }))["path"]);
+        assert!(out[0].starts_with("Ціна позову") && !out[1].contains("Точна"), "{out:?}");
+        // Changed their mind: hidden everywhere.
+        t.ok("hide", json!({"id": id, "paragraph": 0, "from": 0, "to": 4}));
+        let out = lines(&t.ok("save", json!({ "id": id }))["path"]);
+        assert!(!out.concat().contains("Ціна"), "{out:?}");
+    }
+
+    #[test]
     fn hiding_all_leaves_no_part_of_a_doubt() {
         let ps = Package::plain(&["Банк Лесной Двор и Двор"]).paragraphs().unwrap();
         let at = |w: &str| ps[0].text.find(w).map(|i| i..i + w.len()).unwrap();
         // The short word is marked first and touches the long doubt.
-        let mut r =
-            Review {
-                findings: vec![vec![]], doubts: vec![(0, at("Двор")), (0, at("Лесной Двор"))], unchecked: vec![]
-            };
+        let mut r = Review {
+            findings: vec![vec![]],
+            doubts: vec![(0, at("Двор")), (0, at("Лесной Двор"))],
+            unchecked: vec![],
+            allowed: BTreeSet::new(),
+        };
         hide_all(&ps, &mut r);
         let long = at("Лесной Двор");
         assert!(r.doubts.is_empty());

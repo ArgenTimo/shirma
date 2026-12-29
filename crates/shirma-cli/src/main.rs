@@ -95,6 +95,7 @@ pub fn server() -> Result<llm::Server> {
         device: if cpu { Some("none") } else { device.as_deref() },
         gpu: !cpu,
         threads: std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8)),
+        stop: std::sync::Arc::default(),
     })
     .map_err(|_| "the model did not start")?;
     println!("model ready in {:.1} s", started.elapsed().as_secs_f32());

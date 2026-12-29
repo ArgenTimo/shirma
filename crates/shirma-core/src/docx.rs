@@ -16,8 +16,13 @@ pub enum DocxError {
     NotDocx,
     Encrypted,
     TooLarge,
-    BadXml { part: String, offset: usize },
+    BadXml {
+        part: String,
+        offset: usize,
+    },
     Io(std::io::ErrorKind),
+    /// A hidden place has no exact record, so the data could not be put back.
+    Unrecorded,
 }
 
 impl fmt::Display for DocxError {
@@ -26,6 +31,7 @@ impl fmt::Display for DocxError {
             Self::NotDocx => write!(f, "not a Word document (.docx)"),
             Self::Encrypted => write!(f, "the document is password protected"),
             Self::TooLarge => write!(f, "the document is too large"),
+            Self::Unrecorded => write!(f, "a hidden place has no record"),
             Self::BadXml { part, offset } => write!(f, "part {part} is damaged (at {offset})"),
             Self::Io(k) => write!(f, "read or write error: {k}"),
         }

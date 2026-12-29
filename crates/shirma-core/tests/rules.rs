@@ -117,6 +117,9 @@ fn clause_numbers_stay_and_lonely_numbers_go() {
 fn ukrainian_phones_are_one_piece() {
     assert_eq!(hits("тел. 067 000 88 03, є"), [(Kind::Phone, "067 000 88 03")]);
     assert_eq!(hits("тел. (0352) 00-04-17"), [(Kind::Phone, "(0352) 00-04-17")]);
+    for whole in ["+38 (067) 000-17-42", "+38 067 000 17 42", "+380 50 000 64 29", "38 (067) 000-17-42"] {
+        assert_eq!(hits(&format!("тел. {whole}, є")), [(Kind::Phone, whole)]);
+    }
     assert_eq!(hits("від 05-04-17"), [(Kind::Date, "05-04-17")]);
 }
 

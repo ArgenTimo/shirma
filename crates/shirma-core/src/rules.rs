@@ -41,8 +41,8 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Email, re(r"[\p{L}\d._%+-]+@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+")),
         (Kind::Url, re(r"(?i)\b(?:https?://|www\.)[^\s<>«»“”]+[^\s<>«»“”.,;:)]")),
         // Ukrainian numbers without the country code: «067 000 88 03», «(0352) 00-04-17» (before dates, which look alike).
-        (Kind::Phone, re(r"\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
-        (Kind::Phone, re(r"\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"(?:\+?\b38[ \u{a0}-]?)?\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"(?:\+?\b38[ \u{a0}-]?)?\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
         (Kind::Account, re(r"\b[A-Z]{2}\d{2}(?:[ \u{a0}]?[A-Z0-9]{4}){2,7}(?:[ \u{a0}]?[A-Z0-9]{1,3})?\b")),
         // BIC: eight or eleven characters next to a label; otherwise it is an ordinary word in capitals.
         (Kind::Account, re(r"(?i)\b(?:BIC|SWIFT|БИК|БІК)(?:/SWIFT|/BIC)?[ :№-]*(?P<v>[A-Z0-9]{8,11})\b")),

@@ -14,6 +14,10 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - Amounts get a new value of the same length. The link between "in digits" and "in words" is preserved. Table totals do not add up after replacement; the request for the AI says so.
 - Short numbers (`3`, `30`) are never unique, so their place is remembered together with the neighbouring text.
 
+## The record
+
+Every hidden place has a record: the original, the mock, the paragraph and the exact position in it. Before a file is saved the program checks that each place has a record and that the document holds exactly these mocks in these positions; otherwise no file is made. If no plausible mock can be made, a numbered key like `X0001` takes its place. Data whose mock is not found in the translation is listed for the person together with its place in the original.
+
 ## Request for the AI
 
 Copied with a button: translate into the chosen language, return a Word file with the same order of paragraphs and tables, do not change names, numbers and amounts, do not correct totals, do not skip anything and do not add explanations.

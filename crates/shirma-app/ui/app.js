@@ -107,11 +107,35 @@ function paste(id) {
 
 // ---------------------------------------------------------------- waiting
 
+const clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+const roughly = s => s < 60 ? T.seconds(Math.ceil(s / 10) * 10) : T.minutes(Math.ceil(s / 60));
+
+/* How far the work is and how long it will take: from the pages already read, before that from the last time. */
+class Pace {
+  constructor() { this.step = ""; try { this.known = JSON.parse(localStorage.getItem("pace")) || {}; } catch { this.known = {}; } }
+  see(s, now = performance.now() / 1000) {
+    if (s.step !== this.step) Object.assign(this, { step: s.step, page: s.page, start: now, turned: now, first: s.page });
+    if (!s.pages) { this.start = this.turned = now; return { done: 0, left: null }; }
+    if (s.page !== this.page) {
+      Object.assign(this, { page: s.page, turned: now });
+      this.known[s.step] = (now - this.start) / (s.page - this.first);
+      try { localStorage.setItem("pace", JSON.stringify(this.known)); } catch { /* only the next first guess is lost */ }
+    }
+    const inPage = now - this.turned;
+    if (!this.known[s.step]) return { done: s.page / s.pages, left: null };
+    // A page that takes longer than usual moves the estimate, so the time left never stands at zero.
+    const rate = Math.max(this.known[s.step], inPage / 0.95);
+    const pages = Math.min(s.pages, s.page + (s.page < s.pages ? inPage / rate : 0));
+    const later = s.step === "pages" ? this.known.reading && this.known.reading * s.pages : 0;
+    return { done: pages / s.pages, left: later === undefined ? null : (s.pages - pages) * rate + later };
+  }
+}
+
 async function progress(step, then) {
-  const title = el("h1"), line = el("p", { "aria-live": "polite" }), fill = el("i"), bar = el("div", { className: "bar wait" }, fill);
-  show(step, el("div", { className: "page" }, title, bar, line, el("p", { className: "soft", textContent: T.long }), button(T.cancel, "plain", async () => { await core("cancel"); line.textContent = "…"; })));
+  const title = el("h1"), line = el("p", { "aria-live": "polite" }), time = el("p", { className: "time" }), fill = el("i"), bar = el("div", { className: "bar wait" }, fill);
+  show(step, el("div", { className: "page" }, title, bar, line, time, el("p", { className: "soft", textContent: T.long }), button(T.cancel, "plain", async () => { await core("cancel"); line.textContent = "…"; })));
   dropped = null;
-  const mine = screen;
+  const mine = screen, began = performance.now(), pace = new Pace();
   while (mine === screen) {
     const s = await core("status");
     if (mine !== screen) return;
@@ -121,7 +145,9 @@ async function progress(step, then) {
     if (title.textContent !== T[s.step]) title.textContent = T[s.step];
     const known = s.pages > 0;
     bar.classList.toggle("wait", !known);
-    fill.style.width = known ? `${Math.max(3, 100 * s.page / s.pages)}%` : "";
+    const { done, left } = pace.see(s);
+    fill.style.width = known ? `${Math.max(3, 100 * done)}%` : "";
+    time.textContent = `${T.passed(clock((performance.now() - began) / 1000))} · ${left === null ? T.counting : left < 5 ? T.almost : T.left(roughly(left))}`;
     const text = known ? T.page(Math.min(s.page + 1, s.pages), s.pages) : "";
     if (line.textContent !== text && line.textContent !== "…") line.textContent = text;
     await new Promise(r => setTimeout(r, 300));
@@ -174,16 +200,17 @@ function drawReview(r, fresh) {
   const save = button(T.save, "big", async () => {
     if (r.unchecked) return notice(T.uncheckedAsk, [T.uncheckedShow, "big", nextUnchecked]);
     if (r.doubts) {
-      const all = command => async () => { r = await core(command, { id: r.id }); drawReview(r); document.querySelector(".end .big").click(); };
-      return notice(T.doubtsAsk(r.doubts), [T.hideAll, "big", all("hide_all")], [T.keepAll, "plain", all("keep_all")], [T.next, "link", nextDoubt]);
+      return askDoubts(T.doubtsAsk(r.doubts), r.id);
     }
     const s = await core("save", { id: r.id });
     if (s.leaks) {
       leaks = new Set(s.leaks);
       drawReview(await core("review", { id: r.id }));
+      if (s.asked) return askDoubts(T.leaksAsk(s.asked), r.id);
       const first = document.querySelector(".leak");
       if (first) first.scrollIntoView({ block: "center" });
-      return notice(s.hidden && !s.leaks.length ? T.leaksHidden : T.leaks);
+      if (!s.leaks.length) return notice(T.leaksHidden);
+      return notice(T.leaks, [T.show, "big", () => document.querySelector("p.leak")?.scrollIntoView({ block: "center" })]);
     }
     await saved({ id: r.id, masked: s.path, from: s.lang });
   });
@@ -196,6 +223,14 @@ function drawReview(r, fresh) {
   dropped = null;
 }
 
+/* Decide about all marked places at once and go on saving. */
+function askDoubts(text, id) {
+  const all = command => async () => { leaks = new Set(); drawReview(await core(command, { id })); document.querySelector(".end .big").click(); };
+  notice(text, [T.show, "plain", nextDoubt], [T.hideAll, "big", all("hide_all")], [T.keepAll, "plain", all("keep_all")]);
+  const list = doubtWords(document.querySelector(".sheet"));
+  list.querySelectorAll("button").forEach(b => b.addEventListener("click", () => { $("notice").hidden = true; }));
+  $("notice").querySelector("p").after(list);
+}
 /* The words in doubt in one list, so that a glance is enough. A click shows the place. */
 function doubtWords(sheet) {
   const words = new Map();

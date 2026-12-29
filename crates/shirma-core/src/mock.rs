@@ -551,6 +551,14 @@ impl Mocker {
                 break;
             }
         }
+        // Nothing plausible came out: a plain numbered key hides the data just as well and is found again.
+        while mock == original || mock.trim().is_empty() {
+            self.counter += 1;
+            let key = format!("X{:04}", self.counter);
+            if key != original && !self.taken.contains(&key.to_lowercase()) && self.used.insert(key.clone()) {
+                mock = key;
+            }
+        }
         self.done.insert(key, mock.clone());
         mock
     }
