@@ -8,6 +8,7 @@ use crate::lang::{Date, Lang, date_in_words, dates, distance, is_cyrillic, like_
 use crate::rules::{Kind, numerals, written_dates};
 use crate::xml::splice;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -593,9 +594,9 @@ impl Mocker {
     /// Every mock has its own start of the generator, so a mark added elsewhere does not change the other mocks:
     /// a translation of a file saved earlier still fits.
     fn start(&mut self, original: &str) {
-        let hash =
-            original.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        self.rng = Rng::new(self.seed ^ hash);
+        // One-way: whoever knows one hidden word and its mock learns neither the seed nor the other words.
+        let digest = Sha256::new().chain_update(self.seed.to_le_bytes()).chain_update(original).finalize();
+        self.rng = Rng::new(digest.iter().take(8).fold(0, |n, b| n << 8 | u64::from(*b)));
     }
 
     /// Whether a mock with numbers can be told from everything else in the document.

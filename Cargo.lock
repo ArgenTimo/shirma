@@ -3340,6 +3340,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "windows-sys 0.101.0",
  "zip",
 ]
