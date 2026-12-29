@@ -10,9 +10,9 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - Names and cities come from a hand-made dictionary with ready case forms and expected spellings in other languages.
 - Numbers keep their shape (letters, digits, spaces). The checksum is deliberately wrong so that the number does not turn out to be someone's.
 - Email at `example.org`. Phones from ranges reserved for examples, where they exist.
-- Dates are shifted by one random number of days for the whole document: the order of events and the time spans are preserved. The year stays plausible.
+- Dates are shifted by a random number of days: the order of events is preserved and the year stays plausible. Dates separated by five years or more (a birth, an old passport) get different shifts, so a period that is easy to guess does not reveal them; time spans are exact only between close dates.
 - Amounts get a new value of the same length. The link between "in digits" and "in words" is preserved. Table totals do not add up after replacement; the request for the AI says so.
-- Short numbers (`3`, `30`) are never unique, so their place is remembered together with the neighbouring text.
+- Short numbers (`3`, `30`) are never unique, so their mocks differ from each other and from the numbers left visible, growing by one digit when one-digit ones run out. In the translation such a number is replaced only if the paragraph has no more of them than there were mocks; otherwise the place is listed for the person.
 
 ## The record
 

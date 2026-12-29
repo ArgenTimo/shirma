@@ -172,6 +172,11 @@ pub struct Date {
 }
 
 impl Date {
+    /// Days from a fixed point; the middle of what is not known.
+    pub(crate) fn number(self) -> Option<i64> {
+        Some(days_from_civil(self.year?, self.month, self.day.unwrap_or(15)))
+    }
+
     /// Shifts by a number of days. Unknown parts stay unknown.
     pub fn shift(self, days: i64) -> Self {
         let n = days_from_civil(self.year.unwrap_or(2023), self.month, self.day.unwrap_or(15)) + days;
@@ -184,7 +189,7 @@ impl Date {
     }
 }
 
-fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -203,6 +208,242 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     ((yoe + era * 400 + i64::from(m <= 2)) as i32, m, d)
+}
+
+/// A date written with words only: «двадцать шестого апреля две тысячи двадцать четвёртого года».
+pub fn date_in_words(text: &str) -> Option<Date> {
+    let lower = text.to_lowercase().replace(['’', 'ʼ'], "'").replace('ё', "е").replace('-', " ");
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let (at, month) = words.iter().enumerate().find_map(|(i, w)| month_word(w).map(|m| (i, m.2)))?;
+    let number = |list: &[&str]| -> Option<u32> {
+        let (mut total, mut last, mut any) = (0, 0, false);
+        for w in list {
+            if let Ok(n) = w.parse::<u32>() {
+                return Some(n);
+            }
+            let Some(n) = numeral(w) else { continue };
+            any = true;
+            match n {
+                1000 => total += last.max(1) * 1000,
+                100 => total += last.max(1) * 100,
+                n => total += n,
+            }
+            if n >= 100 && last > 0 {
+                total -= last;
+            }
+            last = if n < 100 { n } else { 0 };
+        }
+        any.then_some(total)
+    };
+    // «26 апреля» has the day before the month, "April the third" after it.
+    let (day, rest) = match number(&words[..at]) {
+        Some(d) => (d, &words[at + 1..]),
+        None => {
+            let size = words[at + 1..].iter().take_while(|w| numeral(w).is_none_or(|n| n < 100)).count().min(2);
+            (number(&words[at + 1..at + 1 + size])?, &words[at + 1 + size..])
+        }
+    };
+    let year = number(rest).map(|y| y as i32);
+    let date = Date { year, month, day: Some(day) };
+    (date.valid() && day > 0 && year.is_none_or(|y| (1800..2200).contains(&y))).then_some(date)
+}
+
+/// The value of one numeral in any case and any of the five languages. Hundreds and thousands stand alone: 100, 1000.
+fn numeral(word: &str) -> Option<u32> {
+    // Italian writes the whole number as one word.
+    if let Some(rest) = word.strip_prefix("duemila") {
+        return Some(2000 + if rest.is_empty() { 0 } else { numeral(rest)? });
+    }
+    if let Some(rest) = word.strip_prefix("millenovecento") {
+        return Some(1900 + if rest.is_empty() { 0 } else { numeral(rest)? });
+    }
+    const ITALIAN: [(&str, u32); 8] = [
+        ("vent", 20),
+        ("trent", 30),
+        ("quarant", 40),
+        ("cinquant", 50),
+        ("sessant", 60),
+        ("settant", 70),
+        ("ottant", 80),
+        ("novant", 90),
+    ];
+    const ITALIAN_UNITS: [&str; 20] = [
+        "zero",
+        "uno",
+        "due",
+        "tre",
+        "quattro",
+        "cinque",
+        "sei",
+        "sette",
+        "otto",
+        "nove",
+        "dieci",
+        "undici",
+        "dodici",
+        "tredici",
+        "quattordici",
+        "quindici",
+        "sedici",
+        "diciassette",
+        "diciotto",
+        "diciannove",
+    ];
+    if word == "primo" {
+        return Some(1);
+    }
+    if let Some(i) = ITALIAN_UNITS.iter().position(|u| *u == word) {
+        return Some(i as u32);
+    }
+    for (tens, value) in ITALIAN {
+        if let Some(rest) = word.strip_prefix(tens) {
+            let rest = rest.strip_prefix(['i', 'a']).unwrap_or(rest).replace('é', "e");
+            if rest.is_empty() {
+                return Some(value);
+            }
+            if let Some(i) = ITALIAN_UNITS[1..10].iter().position(|u| *u == rest) {
+                return Some(value + i as u32 + 1);
+            }
+        }
+    }
+    // Beginnings of words, longer ones first.
+    const STEMS: &[(&str, u32)] = &[
+        ("одиннадцат", 11),
+        ("одинадцят", 11),
+        ("адзінаццат", 11),
+        ("двенадцат", 12),
+        ("дванадцят", 12),
+        ("дванаццат", 12),
+        ("тринадцат", 13),
+        ("тринадцят", 13),
+        ("трынаццат", 13),
+        ("четырнадцат", 14),
+        ("чотирнадцят", 14),
+        ("чатырнаццат", 14),
+        ("пятнадцат", 15),
+        ("п'ятнадцят", 15),
+        ("пятнаццат", 15),
+        ("шестнадцат", 16),
+        ("шістнадцят", 16),
+        ("шаснаццат", 16),
+        ("семнадцат", 17),
+        ("сімнадцят", 17),
+        ("сямнаццат", 17),
+        ("восемнадцат", 18),
+        ("вісімнадцят", 18),
+        ("васямнаццат", 18),
+        ("девятнадцат", 19),
+        ("дев'ятнадцят", 19),
+        ("дзевятнаццат", 19),
+        ("двадцат", 20),
+        ("двадцят", 20),
+        ("дваццат", 20),
+        ("дваццац", 20),
+        ("тридцат", 30),
+        ("тридцят", 30),
+        ("трыццат", 30),
+        ("трыццац", 30),
+        ("сорок", 40),
+        ("сарак", 40),
+        ("пятьдесят", 50),
+        ("пятидесят", 50),
+        ("п'ятдесят", 50),
+        ("пяцьдзесят", 50),
+        ("пяцідзясят", 50),
+        ("шестьдесят", 60),
+        ("шестидесят", 60),
+        ("шістдесят", 60),
+        ("шэсцьдзесят", 60),
+        ("семьдесят", 70),
+        ("семидесят", 70),
+        ("сімдесят", 70),
+        ("семдзесят", 70),
+        ("восемьдесят", 80),
+        ("восьмидесят", 80),
+        ("вісімдесят", 80),
+        ("восемдзесят", 80),
+        ("девяност", 90),
+        ("дев'яност", 90),
+        ("дзевяност", 90),
+        ("девятьсот", 900),
+        ("дев'ятсот", 900),
+        ("дзевяцьсот", 900),
+        ("тысяч", 1000),
+        ("тисяч", 1000),
+        ("перв", 1),
+        ("перш", 1),
+        ("втор", 2),
+        ("друг", 2),
+        ("трет", 3),
+        ("трэц", 3),
+        ("четверт", 4),
+        ("чацверт", 4),
+        ("чацвёрт", 4),
+        ("пят", 5),
+        ("п'ят", 5),
+        ("шест", 6),
+        ("шост", 6),
+        ("седьм", 7),
+        ("сьом", 7),
+        ("сем", 7),
+        ("сём", 7),
+        ("восьм", 8),
+        ("дев'ят", 9),
+        ("девят", 9),
+        ("дзявят", 9),
+        ("дзевят", 9),
+        ("десят", 10),
+        ("дзясят", 10),
+        ("дзесят", 10),
+        ("две", 2),
+        ("дві", 2),
+        ("дзве", 2),
+        ("двух", 2),
+        ("одна", 1),
+        ("eleven", 11),
+        ("twel", 12),
+        ("thirteen", 13),
+        ("fourteen", 14),
+        ("fifteen", 15),
+        ("sixteen", 16),
+        ("seventeen", 17),
+        ("eighteen", 18),
+        ("nineteen", 19),
+        ("twent", 20),
+        ("thirt", 30),
+        ("fort", 40),
+        ("fift", 5),
+        ("sixt", 6),
+        ("sevent", 7),
+        ("eight", 8),
+        ("ninet", 90),
+        ("first", 1),
+        ("second", 2),
+        ("third", 3),
+        ("four", 4),
+        ("nin", 9),
+        ("ten", 10),
+        ("hundred", 100),
+        ("thousand", 1000),
+    ];
+    const ENGLISH: &[(&str, u32)] = &[
+        ("one", 1),
+        ("two", 2),
+        ("three", 3),
+        ("five", 5),
+        ("six", 6),
+        ("seven", 7),
+        ("fifty", 50),
+        ("sixty", 60),
+        ("seventy", 70),
+        ("eighty", 80),
+        ("fiftieth", 50),
+        ("sixtieth", 60),
+        ("seventieth", 70),
+        ("eightieth", 80),
+    ];
+    let exact = ENGLISH.iter().find(|(w, _)| *w == word);
+    exact.or_else(|| STEMS.iter().find(|(s, _)| word.starts_with(s))).map(|(_, n)| *n)
 }
 
 /// The word «года» at the end, with the space before it.
@@ -234,7 +475,7 @@ pub struct DateSpot {
     word: Option<(Lang, bool)>,
 }
 
-static DATE_WORDS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
+static DATE_WORDS: LazyLock<(Regex, Regex, Regex, Regex)> = LazyLock::new(|| {
     let mut names: Vec<&str> = MONTHS.iter().flat_map(|(_, m)| m.iter().flat_map(|(a, b)| [*a, *b])).collect();
     names.extend(SHORT_MONTHS);
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
@@ -247,6 +488,10 @@ static DATE_WORDS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
         )),
         re(format!(r"(?i)\b(?P<m>{m})\.?\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>\d{{4}}))\b")),
         re(format!(r"(?i)\b(?P<m>{m})\s+(?P<y>\d{{4}})\b")),
+        // «2016 года сентября месяца 14 числа» in certificates.
+        re(format!(
+            r"(?i)\b(?P<y>\d{{4}})\s+(?:года|году|г\.|року|рік|р\.|годзе)\s+(?P<m>{m})\s+(?:(?:месяца|місяця)\s+)?(?P<d>\d{{1,2}})\b"
+        )),
     )
 });
 /// English months cut to three letters: "25 Nov 2023".
@@ -266,7 +511,7 @@ pub fn dates(text: &str) -> Vec<DateSpot> {
 pub fn dates_in(text: &str, american: bool) -> Vec<DateSpot> {
     let numeric = if american { &*DATE_MDY } else { &*DATE_DMY };
     let mut out: Vec<DateSpot> = Vec::new();
-    for rule in [&DATE_WORDS.0, &DATE_WORDS.1, &DATE_WORDS.2, &*DATE_YMD, numeric, &*DATE_DMY] {
+    for rule in [&DATE_WORDS.3, &DATE_WORDS.0, &DATE_WORDS.1, &DATE_WORDS.2, &*DATE_YMD, numeric, &*DATE_DMY] {
         for c in rule.captures_iter(text) {
             let range = c.get(0).expect("there is a match").range();
             if out.iter().any(|o| o.range.start < range.end && range.start < o.range.end) {
@@ -348,10 +593,7 @@ impl DateSpot {
                 (None, _) => "",
                 (Some("º" | "°"), 1) => "º",
                 (Some("º" | "°"), _) => "",
-                (_, 1 | 21 | 31) => "st",
-                (_, 2 | 22) => "nd",
-                (_, 3 | 23) => "rd",
-                _ => "th",
+                _ => ordinal(d),
             };
             out.push((r.start..r.end + old.map_or(0, str::len), same_width(r, d) + suffix));
         }
@@ -379,6 +621,17 @@ impl DateSpot {
             out.push((r.clone(), if r.len() == 2 { format!("{:02}", y.rem_euclid(100)) } else { y.to_string() }));
         }
         out
+    }
+}
+
+/// The English ending of an ordinal number.
+pub fn ordinal(n: u32) -> &'static str {
+    match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
     }
 }
 
@@ -569,7 +822,7 @@ fn split_words(text: &str) -> Vec<&str> {
     out
 }
 
-fn plain_latin(c: char) -> char {
+pub(crate) fn plain_latin(c: char) -> char {
     match c {
         'à' | 'á' | 'â' | 'ä' | 'ą' => 'a',
         'è' | 'é' | 'ê' | 'ë' | 'ė' | 'ę' => 'e',
@@ -588,6 +841,8 @@ fn plain_latin(c: char) -> char {
 /// The consonant skeleton of a word: the same for «Ковалёвой», "Kovaleva", "Kavaliova".
 pub fn skeleton(word: &str) -> String {
     let lower: String = word.to_lowercase();
+    // «Кавалёў» is «Кавалёва» without the ending.
+    let lower = lower.replace('ў', "в").replace('ŭ', "v");
     let latin = if lower.chars().any(is_cyrillic) { to_latin(&lower, Lang::Ru) } else { lower };
     let latin = latin.replace('š', "sh").replace('č', "ch").replace('ž', "zh");
     let latin: String = latin.chars().map(plain_latin).collect();

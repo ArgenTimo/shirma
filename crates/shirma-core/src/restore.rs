@@ -7,7 +7,8 @@ use crate::detect::words;
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
 use crate::hide::{Replacement, masked_text};
 use crate::lang::{
-    Date, DateSpot, Lang, dates, dates_in, distance, is_cyrillic, like_case, skeleton, to_cyrillic, to_latin, year_word,
+    Date, DateSpot, Lang, dates, dates_in, distance, is_cyrillic, like_case, ordinal, skeleton, to_cyrillic, to_latin,
+    year_word,
 };
 use crate::mock::{Class, is_wordy, join, keeps, known_name, name_words, split, translations};
 use crate::rules::{Kind, written_dates};
@@ -62,7 +63,7 @@ impl Phrases for NoPhrases {
 
 /// Suggests how to write each piece of data in the target language.
 pub fn spellings(replacements: &[Replacement], from: Lang, to: Lang, phrases: &mut dyn Phrases) -> Vec<Spelling> {
-    let women = genders(replacements);
+    let people = People::new(replacements);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for r in replacements {
@@ -77,8 +78,8 @@ pub fn spellings(replacements: &[Replacement], from: Lang, to: Lang, phrases: &m
                     None => (r.original.clone(), true),
                 }
             }
-            Kind::Address | Kind::City => (place(&r.original, from, to, &women), true),
-            _ => (respell(&r.original, from, to, &women), true),
+            Kind::Address | Kind::City => (place(&r.original, from, to, &people), true),
+            _ => (respell(&r.original, from, to, &people), true),
         };
         out.push(Spelling { kind: r.kind, original: r.original.clone(), text, check });
     }
@@ -115,51 +116,88 @@ pub fn correct(list: &mut [Spelling], index: usize, text: &str) {
     }
 }
 
-/// Stems of surnames borne by women. Needed to get the nominative case.
-fn genders(replacements: &[Replacement]) -> BTreeMap<String, bool> {
-    let mut out = BTreeMap::new();
-    for r in replacements.iter().filter(|r| r.kind == Kind::Person) {
-        let list = name_words(&r.original);
-        let mut female = None;
-        for (i, w) in list.iter().enumerate() {
-            match split(w, i > 0 || known_name(w).is_some()).0 {
-                Class::PatronymicF => female = Some(true),
-                Class::PatronymicM => female = Some(false),
-                _ => {}
+/// Who is a man and who is a woman. Needed to get the nominative case: a husband and a wife share the stem.
+#[derive(Default)]
+struct People {
+    /// Stem of a surname → whether it is borne by a woman, by a man, or by both.
+    stems: BTreeMap<String, BTreeSet<bool>>,
+    /// The same for a surname with initials: «Зорькина П.О.» is Pavel.
+    initials: BTreeMap<(String, String), bool>,
+    /// Surnames ending in -а: «Шульгу» → «Шульга».
+    in_a: BTreeSet<String>,
+}
+
+impl People {
+    fn new(replacements: &[Replacement]) -> Self {
+        let mut out = Self::default();
+        for r in replacements.iter().filter(|r| r.kind == Kind::Person) {
+            let list = name_words(&r.original);
+            let female = Self::by_name(&r.original);
+            for (i, w) in list.iter().enumerate() {
+                let (class, stem, ending) = split(w, false);
+                if class == Class::A {
+                    out.in_a.insert(stem.clone());
+                }
+                if let Some(f) = female.or(by_ending(class, &ending)) {
+                    out.stems.entry(stem.clone()).or_default().insert(f);
+                }
+                if let (0, Some(f)) = (i, female) {
+                    let letters: String = list[1..].iter().filter_map(|w| w.chars().next()).collect();
+                    out.initials.insert((stem, letters), f);
+                }
             }
         }
-        if female.is_none() {
-            female = list.iter().find_map(|w| known_name(w)).map(|(male, _)| !male);
-        }
-        for w in &list {
-            let (class, stem, ending) = split(w, false);
-            let by_ending = match (class, ending.as_str()) {
-                (Class::Ov | Class::In | Class::Adjective, "ой" | "ою" | "ая" | "ую" | "ай" | "аю" | "ої") => {
-                    Some(true)
-                }
-                (Class::Ov | Class::In, "" | "ым" | "им" | "ом" | "ім") => Some(false),
-                (Class::Adjective, "ий" | "ого" | "ому" | "им" | "ага" | "аму" | "і" | "ым") => {
-                    Some(false)
-                }
-                _ => None,
-            };
-            if let Some(f) = female.or(by_ending) {
-                out.entry(stem).or_insert(f);
-            }
-        }
+        out
     }
-    out
+
+    /// The gender given by a patronymic or a first name.
+    fn by_name(text: &str) -> Option<bool> {
+        let list = name_words(text);
+        let by_patronymic =
+            list.iter().enumerate().find_map(|(i, w)| match split(w, i > 0 || known_name(w).is_some()).0 {
+                Class::PatronymicF => Some(true),
+                Class::PatronymicM => Some(false),
+                _ => None,
+            });
+        by_patronymic.or_else(|| list.iter().find_map(|w| known_name(w)).map(|(male, _)| !male))
+    }
+
+    /// The gender of the person named in this text.
+    fn gender(&self, text: &str) -> Option<bool> {
+        Self::by_name(text).or_else(|| {
+            let letters: String = INITIALS.find(text)?.as_str().chars().filter(|c| c.is_alphabetic()).collect();
+            let surname = name_words(text).into_iter().find(|w| is_capital(w))?;
+            self.initials.get(&(split(surname, false).1, letters)).copied()
+        })
+    }
+}
+
+fn by_ending(class: Class, ending: &str) -> Option<bool> {
+    match (class, ending) {
+        (Class::Ov | Class::In | Class::Adjective, "ой" | "ою" | "ая" | "ую" | "ай" | "аю" | "ої") => {
+            Some(true)
+        }
+        (Class::Ov | Class::In, "" | "ым" | "им" | "ом" | "ім") => Some(false),
+        (Class::Adjective, "ий" | "ого" | "ому" | "им" | "ага" | "аму" | "і" | "ым") => Some(false),
+        _ => None,
+    }
 }
 
 /// The nominative case of a word.
-fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool>) -> String {
+fn nominative(word: &str, given: bool, lang: Lang, own: Option<bool>, people: &People) -> String {
     if given && let Some((_, name)) = known_name(word) {
         // The dictionary has no «ё»; if the word is already in the nominative, keep it as written.
         let same = name.replace('ё', "е") == word.to_lowercase().replace('ё', "е");
         return if same { word.to_string() } else { like_case(word, name) };
     }
     let (class, stem, ending) = split(word, given);
-    let female = women.get(&stem).or_else(|| women.get(&split(word, false).1)).copied();
+    let bearers = people.stems.get(&stem).or_else(|| people.stems.get(&split(word, false).1));
+    let single = bearers.filter(|b| b.len() == 1).and_then(|b| b.first().copied());
+    let female = own.or_else(|| by_ending(class, &ending).filter(|_| !ending.is_empty())).or(single);
+    if female.is_none() && bearers.is_some_and(|b| b.len() > 1) {
+        // Both a man and a woman have this surname, and nothing tells which of them is meant.
+        return word.to_string();
+    }
     let end = match (class, female) {
         (Class::PatronymicM, _) => "",
         (Class::PatronymicF, _) => "а",
@@ -190,6 +228,7 @@ fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool
         (Class::Ko, _) => "о",
         (Class::A, _) if ending == "я" => "я",
         (Class::A, _) => "а",
+        (Class::Hard, _) if !ending.is_empty() && (own == Some(true) || people.in_a.contains(&stem)) => "а",
         // A woman's surname ending in a consonant is not declined; a man's loses its ending in oblique cases.
         (Class::Hard, _) => "",
         (Class::Soft, _) => "ь",
@@ -204,9 +243,10 @@ fn nominative(word: &str, given: bool, lang: Lang, women: &BTreeMap<String, bool
 }
 
 /// Writes a name in the letters of another language.
-fn respell(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> String {
+fn respell(text: &str, from: Lang, to: Lang, people: &People) -> String {
     let mut edits = Vec::new();
     let several = name_words(text).len() > 1;
+    let own = people.gender(text);
     let mut index = 0;
     for r in words(text) {
         let w = &text[r.clone()];
@@ -223,7 +263,7 @@ fn respell(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> 
             let base = if keeps(w) || inside_quotes || w.chars().all(char::is_uppercase) && w.chars().count() <= 4 {
                 w.to_string()
             } else {
-                nominative(w, given, from, women)
+                nominative(w, given, from, own, people)
             };
             letters(&base, from, to)
         } else {
@@ -257,7 +297,7 @@ fn city(word: &str, from: Lang, to: Lang) -> Option<&'static str> {
     CITIES.iter().find(|row| same(row[from.column()])).map(|row| row[to.column()])
 }
 
-fn place(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> String {
+fn place(text: &str, from: Lang, to: Lang, people: &People) -> String {
     if let Some(known) = city(text.trim(), from, to) {
         return known.to_string();
     }
@@ -270,7 +310,7 @@ fn place(text: &str, from: Lang, to: Lang, women: &BTreeMap<String, bool>) -> St
             s
         });
     }
-    respell(text, from, to, women)
+    respell(text, from, to, people)
 }
 
 fn letters(word: &str, from: Lang, to: Lang) -> String {
@@ -321,7 +361,7 @@ struct Context {
     numbered: BTreeSet<String>,
     /// Dates of all mocks.
     dates: BTreeSet<Date>,
-    women: BTreeMap<String, bool>,
+    people: People,
 }
 
 impl Context {
@@ -360,7 +400,7 @@ impl Context {
                 .map(|(_, n)| n.to_string())
                 .collect(),
             dates: mock_dates,
-            women: genders(&mocks),
+            people: People::new(&mocks),
         }
     }
 }
@@ -389,6 +429,11 @@ fn short_keys(r: &Replacement) -> Vec<(String, String)> {
     pairs.into_iter().filter(|(k, _)| is_short(k)).collect()
 }
 
+/// A numbered key that stands where no plausible mock could be made: "X0001".
+fn is_key(mock: &str) -> bool {
+    mock.strip_prefix('X').is_some_and(|n| n.len() >= 4 && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn is_short(key: &str) -> bool {
     key.chars().count() < 5
 }
@@ -414,6 +459,11 @@ static NUMBER: LazyLock<Regex> =
 /// A number with thousands and a fraction. A list like «7, 12» is two numbers.
 static NEAT_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\d{1,3}(?:[ \u{a0}\u{202f}]\d{3})+\b(?:[.,]\d{1,2}\b)?|\d+(?:[.,'’]\d+)*").expect("valid rule")
+});
+static ORDINAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+)(?:st|nd|rd|th)\b").expect("valid rule"));
+/// A series and a number: «АВ № 343027».
+static SERIES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<s>\p{Lu}{2,3})[ \u{a0}]*(?:№|[Nn][ºo°r]?\.?)?[ \u{a0}]*(?P<n>\d{5,})").expect("valid rule")
 });
 static INITIALS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\p{Lu}[\p{Ll}]?\.[\s\u{a0}]*){1,3}").expect("valid rule"));
@@ -478,8 +528,16 @@ impl<'a> Search<'a> {
 
     /// The same, but the parts that were found stay even when the rest was not. The place is then reported.
     fn apply_partly(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
+        if is_key(&r.mock) {
+            let hit = self.text.match_indices(r.mock.as_str()).map(|(i, k)| i..i + k.len()).find(|at| {
+                let next = self.text[at.end..].chars().next();
+                self.free(at) && !next.is_some_and(char::is_alphanumeric)
+            });
+            return hit.is_some_and(|at| self.put(at, spelling.unwrap_or(&r.original).to_string()));
+        }
         match r.kind {
-            Kind::Date => self.date(r, spelling) || self.phrase(r, spelling) || self.code(r),
+            Kind::Date if r.mock.contains(|c: char| c.is_ascii_digit()) => self.date(r, spelling) || self.code(r),
+            Kind::Date => self.phrase(r, spelling),
             Kind::Amount | Kind::Number if r.mock.chars().any(|c| c.is_ascii_digit()) => self.number(r) || self.code(r),
             Kind::Amount | Kind::Number | Kind::Position => self.phrase(r, spelling),
             Kind::Account | Kind::DocNumber | Kind::Phone | Kind::Email | Kind::Url => self.code(r),
@@ -552,6 +610,20 @@ impl<'a> Search<'a> {
         if found.is_empty() {
             found = search(&NUMBER, &|s| digits(s) == key && separators(s) == separators(&r.mock));
         }
+        if found.is_empty() && self.to == Lang::En {
+            // «на 6 этаже» → "on the 6th floor"
+            let all: Vec<Range<usize>> = ORDINAL
+                .captures_iter(self.text)
+                .filter(|c| c[1] == *key)
+                .filter_map(|c| c.get(0).map(|m| m.range()))
+                .filter(|m| self.free(m))
+                .collect();
+            let number = r.original.trim();
+            if all.is_empty() || !self.certain(&key, all.len()) || !number.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            return self.put(all[0].clone(), format!("{number}{}", ordinal(number.parse().unwrap_or(0))));
+        }
         if !self.certain(&key, found.len()) {
             return false;
         }
@@ -597,11 +669,28 @@ impl<'a> Search<'a> {
         if !self.certain(&key, hits.len()) {
             return false;
         }
-        let Some(at) = hits.into_iter().next() else { return false };
+        let Some(at) = hits.into_iter().next() else { return self.series(r) };
         let latin = !self.to.is_slavic() && matches!(r.kind, Kind::DocNumber | Kind::Number);
         let new = if latin { to_latin(&r.original, self.from) } else { r.original.clone() };
         let new = if c_is_plus(self.text, at.start) { new } else { new.trim_start_matches('+').to_string() };
         self.put(at, new)
+    }
+
+    /// «АВ № 343027» → "AV No. 343027": the letters and the digits change separately, the sign between them stays.
+    fn series(&mut self, r: &Replacement) -> bool {
+        let parts = |s: &str| {
+            let c = SERIES.captures(s).filter(|c| c[0].len() == s.trim().len())?;
+            Some((c["s"].to_string(), c["n"].to_string()))
+        };
+        let (Some((ours, mock)), Some((letters, number))) = (parts(&r.mock), parts(&r.original)) else { return false };
+        let same = [plain(&ours), plain(&to_latin(&ours, self.from))];
+        let hit = SERIES.captures_iter(self.text).find_map(|c| {
+            let (s, n) = (c.name("s")?.range(), c.name("n")?.range());
+            (c["n"] == mock && same.contains(&plain(&c["s"])) && self.free(&(s.start..n.end))).then_some((s, n))
+        });
+        let Some((s, n)) = hit else { return false };
+        let letters = if self.to.is_slavic() { letters } else { to_latin(&letters, self.from) };
+        self.put(s, letters) && self.put(n, number)
     }
 
     /// Titles and positions from the mock dictionary: look for any of the known translations as a whole.
@@ -707,8 +796,7 @@ impl<'a> Search<'a> {
             return self.whole(r, spelling);
         }
         if mocks.is_empty() {
-            // «кв. 7» has no names at all, only a number.
-            return r.kind == Kind::Address;
+            return self.lower_case(r, spelling);
         }
         let place = self.cluster(r, &mocks);
         let mut all = true;
@@ -737,16 +825,40 @@ impl<'a> Search<'a> {
         self.initials(r, spelling, near) && all
     }
 
+    /// A name written without capital letters: each changed word is looked for on its own.
+    fn lower_case(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
+        let (mocks, originals) = (name_words(&r.mock), name_words(&r.original));
+        let target = spelling.map_or_else(Vec::new, name_words);
+        let changed: Vec<usize> = (0..mocks.len()).filter(|i| originals.get(*i) != mocks.get(*i)).collect();
+        if mocks.len() != originals.len() {
+            return self.whole(r, spelling);
+        }
+        // «кв. 7» has no names at all, only a number.
+        let mut all = r.kind == Kind::Address || !changed.is_empty();
+        for i in changed {
+            all &= match self.find_phrase(mocks[i]) {
+                Some(at) => {
+                    let new = target.get(i).filter(|_| target.len() == originals.len()).unwrap_or(&originals[i]);
+                    let new = like_case(&self.text[at.clone()], new);
+                    self.put(at, new)
+                }
+                None => false,
+            };
+        }
+        all
+    }
+
     /// The best place for each word of a name. The words of one name stand together, so all of them are chosen at
     /// once: otherwise a husband could get the surname of his wife.
     fn cluster(&self, r: &Replacement, mocks: &[String]) -> Vec<Option<Range<usize>>> {
         const ABSENT: usize = 60;
+        let own = self.context.people.gender(&r.mock);
         let options: Vec<Vec<(usize, usize)>> = mocks
             .iter()
             .enumerate()
             .map(|(i, mock)| {
                 let given = i > 0 || known_name(mock).is_some();
-                let cost = |w: &Range<usize>| self.unlikeness(mock, &self.text[w.clone()], given);
+                let cost = |w: &Range<usize>| self.unlikeness(mock, &self.text[w.clone()], given, own);
                 let words = self.words.iter().enumerate().filter(|(_, w)| self.free(w));
                 words.filter_map(|(n, w)| cost(w).map(|c| (n, c))).collect()
             })
@@ -776,7 +888,7 @@ impl<'a> Search<'a> {
     }
 
     /// How far a word of the translation is from a word of a mock; nothing when it is another word.
-    fn unlikeness(&self, mock: &str, found: &str, given: bool) -> Option<usize> {
+    fn unlikeness(&self, mock: &str, found: &str, given: bool, own: Option<bool>) -> Option<usize> {
         if mock.to_lowercase() == found.to_lowercase() {
             return is_capital(found).then_some(0);
         }
@@ -786,7 +898,8 @@ impl<'a> Search<'a> {
         let cyrillic = mock.chars().any(is_cyrillic);
         let stem = if cyrillic { split(mock, given).1 } else { mock.to_lowercase() };
         let (ours, theirs) = (skeleton(&stem), skeleton(found));
-        let base = if cyrillic { nominative(mock, given, self.from, &self.context.women) } else { mock.to_string() };
+        let base =
+            if cyrillic { nominative(mock, given, self.from, own, &self.context.people) } else { mock.to_string() };
         let sound = |w: &str| to_latin(&w.to_lowercase(), self.from);
         let far = distance(&sound(&base), &sound(found)).min(distance(&sound(mock), &sound(found)));
         if ours != theirs {
@@ -815,7 +928,8 @@ impl<'a> Search<'a> {
             .min_by_key(|m| (!self.same_initials(mock, &self.text[m.clone()]), gap(m)))
     }
 
-    fn same_initials(&self, mock: &str, found: &str) -> bool {
+    /// How many initials are the same: «О.» may become «А.» in Belarusian, but not all the letters at once.
+    fn alike_initials(&self, mock: &str, found: &str) -> usize {
         // Consonants are compared as in names; "Ye", "E" and «Е» are one letter, and "Y" may begin any soft vowel.
         let sound = |p: &str| -> String {
             let latin = to_latin(&p.trim().to_lowercase(), self.from).replace(['y', 'j'], "i");
@@ -827,7 +941,14 @@ impl<'a> Search<'a> {
         let sounds = |s: &str| s.split('.').filter(|p| !p.trim().is_empty()).map(sound).collect::<Vec<_>>();
         let soft = |a: &str, b: &str| a == "i" && (b.starts_with('i') || b == "e");
         let (a, b) = (sounds(mock), sounds(found));
-        a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a == b || soft(a, b) || soft(b, a))
+        if a.len() != b.len() {
+            return 0;
+        }
+        a.iter().zip(&b).filter(|(a, b)| a == b || soft(a, b) || soft(b, a)).count()
+    }
+
+    fn same_initials(&self, mock: &str, found: &str) -> bool {
+        self.alike_initials(mock, found) == mock.matches('.').count()
     }
 
     fn initials(&mut self, r: &Replacement, spelling: Option<&str>, near: Option<Range<usize>>) -> bool {
@@ -836,7 +957,7 @@ impl<'a> Search<'a> {
         let (Some(new), Some(near)) = (INITIALS.find(source), near) else { return false };
         match self.initials_near(mock.as_str(), &near) {
             // Another person's initials are not touched.
-            Some(at) if self.same_initials(mock.as_str(), &self.text[at.clone()]) => {
+            Some(at) if self.alike_initials(mock.as_str(), &self.text[at.clone()]) > 0 => {
                 self.put(at, new.as_str().trim_end().to_string())
             }
             _ => false,
@@ -912,12 +1033,14 @@ impl<'a> Search<'a> {
             _ => {}
         }
         if matches!(r.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other | Kind::Org) {
-            let own = name_words(&r.mock).into_iter().filter(|w| !keeps(w) && is_capital(w));
-            for (i, mock) in own.enumerate() {
+            let own = self.context.people.gender(&r.mock);
+            let coded = |w: &str| r.kind == Kind::Address && !w.contains(char::is_lowercase);
+            let list = name_words(&r.mock).into_iter().filter(|w| !keeps(w) && is_capital(w) && !coded(w));
+            for (i, mock) in list.filter(|w| w.chars().count() > 2).enumerate() {
                 let given = i > 0 || known_name(mock).is_some();
                 let same = |w: &&Range<usize>| {
                     let found = &self.text[(*w).clone()];
-                    self.free(w) && !keeps(found) && self.unlikeness(mock, found, given).is_some_and(|c| c <= 3)
+                    self.free(w) && !keeps(found) && self.unlikeness(mock, found, given, own).is_some_and(|c| c <= 3)
                 };
                 out.extend(self.words.iter().filter(same).cloned());
             }
@@ -1082,13 +1205,22 @@ fn same_word(mock: &str, found: &str, given: bool) -> bool {
         }
     }
     let (a, b) = (skeleton(&stem), skeleton(found));
-    if a.chars().count() < 2 {
-        return a == b;
+    let size = a.chars().count();
+    if a == b {
+        return true;
+    }
+    if size < 3 {
+        return false;
+    }
+    // «Захар» may be written "Zachar"; «Тимофеевич» is «Цімафеевіч» in Belarusian.
+    let soft = |s: &str| s.replace('c', "t");
+    let only_one = mock.to_lowercase().contains('і') != found.to_lowercase().contains('і');
+    if a == skeleton(&found.to_lowercase().replace("ch", "kh")) || only_one && soft(&a) == soft(&b) {
+        return true;
     }
     let extra = b.chars().count().saturating_sub(a.chars().count());
     // Italian and English write «Лазарь» as Lazzaro and «Нестор» as Nestore: the skeleton is the same.
-    b == a
-        || b.starts_with(&a) && extra <= 2
+    b.starts_with(&a) && extra <= if size < 5 { 1 } else { 2 }
         || a.chars().count() >= 4 && distance(&a, &b) <= 1 && a.chars().next() == b.chars().next()
 }
 
@@ -1879,5 +2011,142 @@ mod tests {
         let mut list = [s("Мельникова Ольга", "Melnikova Olga"), s("Мельниковой О.", "Melnikova O.")];
         correct(&mut list, 0, "Melnikava Volha");
         assert_eq!(list[1].text, "Melnikava O.");
+    }
+
+    /// Lines with `[[TYPE|original|mock]]` and the translation of the text with mocks.
+    fn back(lines: &[&str], sent: &[&str], to: Lang) -> (Vec<String>, Restored) {
+        let mut mocks = Vec::new();
+        let marks = Regex::new(r"\[\[(\w+)\|([^|\]]+)\|([^\]]+)\]\]").unwrap();
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                mocks.extend(marks.captures_iter(l).map(|c| c[3].to_string()));
+                marks.replace_all(l, "[[$1|$2]]").into_owned()
+            })
+            .collect();
+        let (p, ps, found) = marked(&plain.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut mocks = mocks.into_iter();
+        let mut replacements = Vec::new();
+        for (paragraph, list) in found.iter().enumerate() {
+            for f in list {
+                replacements.push(Replacement {
+                    paragraph,
+                    range: f.range.clone(),
+                    kind: f.kind,
+                    original: ps[paragraph].text[f.range.clone()].to_string(),
+                    mock: mocks.next().unwrap(),
+                });
+            }
+        }
+        let lang = Lang::detect(&ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"));
+        let list = spellings(&replacements, lang, to, &mut NoPhrases);
+        let source = Source { package: &p, paragraphs: &ps, replacements: &replacements, lang };
+        let r = restore(&source, &Package::plain(sent), to, &list).unwrap();
+        (texts(&r.file), r)
+    }
+
+    #[test]
+    fn husband_and_wife_are_not_mixed_up_when_the_order_changes() {
+        let (got, r) = back(
+            &[
+                "Продавцы [[Person|Зорькин Павел Олегович|Вербин Макар Аркадьевич]] и [[Person|Зорькина Алла Викторовна|Вербина Эльвира Германовна]], ключи от [[Person|Зорькина П.О.|Вербина М.А.]]",
+            ],
+            &["The sellers are Elvira Germanovna Verbina and Makar Arkadyevich Verbin, the keys are from M.A. Verbin"],
+            Lang::En,
+        );
+        assert_eq!(
+            got,
+            ["The sellers are Alla Viktorovna Zorkina and Pavel Olegovich Zorkin, the keys are from P.O. Zorkin"]
+        );
+        assert!(r.missing.is_empty() && r.leftovers.is_empty(), "{:?} {:?}", r.missing, r.leftovers);
+    }
+
+    #[test]
+    fn a_name_is_not_taken_for_a_similar_one() {
+        // The first buyer is lost in the translation: the second one must not get their data.
+        let (got, r) = back(
+            &["Покупатели [[Person|Мельников|Горнов]] и [[Person|Дашкевич|Горчов]] согласны"],
+            &["Buyers: Gorchov agrees"],
+            Lang::En,
+        );
+        assert_eq!((got[0].as_str(), r.missing), ("Buyers: Dashkevich agrees", vec![0]));
+        let (got, r) = back(&["Мать [[Person|Инна|Нонна]] согласна"], &["No objections"], Lang::En);
+        assert_eq!((got[0].as_str(), r.missing), ("No objections", vec![0]));
+    }
+
+    #[test]
+    fn a_short_number_is_not_confused_with_a_clause_or_a_date() {
+        let line = "По пункту 7 срок [[Number|30|7]] дней, см. п. 7.2 от [[Date|05.04.2024|08.07.2024]]";
+        let (got, r) = back(&[line], &["Under clause 7 the term is 7 days, see 7.2 of 08.07.2024"], Lang::En);
+        assert_eq!(got, ["Under clause 7 the term is 7 days, see 7.2 of 05.04.2024"]);
+        assert_eq!(r.missing, [0], "two sevens: a person decides");
+        let (got, r) = back(
+            &["Приказ [[DocNumber|4|8]] от [[Date|05.04.2024|11.07.2023]], сумма [[Amount|721|314]]"],
+            &["Order dated 11.07.2023 No. 8, see 8.03.2020 and clause 3.1.4, amount 314"],
+            Lang::En,
+        );
+        assert_eq!(got, ["Order dated 05.04.2024 No. 4, see 8.03.2020 and clause 3.1.4, amount 721"]);
+        assert!(r.missing.is_empty());
+    }
+
+    #[test]
+    fn american_dates_come_back_the_american_way() {
+        let (got, r) = back(
+            &[
+                "Родился [[Date|03.07.1981|07.05.1982]], паспорт от [[Date|11.05.2019|14.03.2020]], брак [[Date|12.09.2001|1 ноября 2002]]",
+            ],
+            &["Born 05/07/1982, passport of 03/14/2020, married on November 1st, 2002"],
+            Lang::En,
+        );
+        assert!(r.missing.is_empty(), "{got:?}");
+        assert_eq!(got, ["Born 07/03/1981, passport of 05/11/2019, married on September 12th, 2001"]);
+    }
+
+    #[test]
+    fn a_table_pasted_from_a_chat_returns_to_its_cells() {
+        let (got, r) = back(
+            &[
+                "Выписка",
+                "Дата",
+                "Код",
+                "[[Date|02.01.2024|05.11.2024]]",
+                "[[Number|3|1]]",
+                "[[Date|03.01.2024|06.11.2024]]",
+                "[[Number|1|4]]",
+            ],
+            &[
+                "Here is your translation:",
+                "```",
+                "**Estratto conto**",
+                "| Data | Codice |",
+                "|---|:---:|",
+                "| 05.11.2024 | 1 |",
+                "| **06.11.2024** | 4 |",
+                "```",
+            ],
+            Lang::It,
+        );
+        assert_eq!(got, ["Estratto conto", "Data", "Codice", "02.01.2024", "3", "03.01.2024", "1"]);
+        assert_eq!((r.mode, r.missing.len()), (Mode::Frame, 0));
+    }
+
+    #[test]
+    fn a_repeated_mock_is_replaced_and_a_remaining_one_is_reported() {
+        let lines = ["Займодавец [[Person|Мельников Олег|Дубров Антон]], счёт [[Account|40217735|66826175]]"];
+        let sent =
+            ["Lender Anton Dubrov, account 66826175. Anton Dubrov uses 66826175 only", "Note: Dubrov is a surname"];
+        let (got, r) = back(&lines, &sent, Lang::En);
+        assert_eq!(got[0], "Lender Oleg Melnikov, account 40217735. Oleg Melnikov uses 40217735 only");
+        assert_eq!(r.leftovers, ["Dubrov"]);
+    }
+
+    #[test]
+    fn a_series_with_a_number_sign_and_a_floor_are_found() {
+        let (got, r) = back(
+            &["Книжка [[DocNumber|АВ № 736201|КМ № 343027]], квартира на [[Number|5|6]] этаже"],
+            &["Book KM No. 343027, flat on the 6th floor"],
+            Lang::En,
+        );
+        assert_eq!((got[0].as_str(), r.missing.len()), ("Book AV No. 736201, flat on the 5th floor", 0));
     }
 }
