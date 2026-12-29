@@ -34,7 +34,7 @@ The translation is accepted as a Word file or as pasted text.
 4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
 5. Real data that already stands in the translation is reported as such: the translation was probably made from the original.
 6. The last resort, only if the paragraphs match one to one: when a paragraph has exactly as many unexplained numbers of the same look as hidden ones that were not found, the originals are put there in order and listed for checking.
-5. The remainder is listed for the person. The model is not used in this search.
+7. The remainder is listed for the person. The model is not used in this search.
 
 All the places found are replaced in one pass, so that an inserted original is not taken for another mock. Words that still resemble mocks are listed too.
 
