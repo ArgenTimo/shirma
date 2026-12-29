@@ -91,9 +91,12 @@ with sync_playwright() as p:
     read(g, source, "4.png")
     if button(g, "checked").count():
         button(g, "checked").click(); time.sleep(1)
-    button(g, "save").click(); time.sleep(1)
-    if g.locator("#notice:not([hidden])").count():
-        g.locator("#notice button").first.click()
+    button(g, "save").click(); time.sleep(3)
+    for _ in range(4):
+        if not g.locator("#notice:not([hidden])").count():
+            break
+        say("asked:", g.locator("#notice p").first.inner_text()); g.screenshot(path=shots / "ask.png")
+        g.locator("#notice").get_by_role("button", name=g.evaluate("T.hideAll"), exact=True).click(); time.sleep(3)
     g.wait_for_selector(".path", timeout=60000); g.screenshot(path=shots / "5.png")
     masked = g.locator(".path").inner_text().strip()
     hidden = text(masked)
