@@ -36,14 +36,16 @@ OutputBaseFilename={#OutputName}
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl,ru.isl"
 
+; The program itself goes last. If the copying is cut short, the earlier program is still there with its own
+; version number, so it starts and the Update button offers the new version again.
 [Files]
-Source: "{#Stage}\shirma.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Stage}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Stage}\llama\*"; DestDir: "{app}\llama"; Flags: ignoreversion
+Source: "{#Stage}\llama\*"; DestDir: "{app}\llama"; Flags: ignoreversion; AfterInstall: Keep
 Source: "{#Stage}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs
 #ifdef Model
 Source: "{#Model}"; DestDir: "{localappdata}\app.shirma.desktop\models"; Flags: ignoreversion nocompression
 #endif
+Source: "{#Stage}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\shirma.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userdesktop}\{cm:App}"; Filename: "{app}\shirma.exe"
@@ -51,16 +53,47 @@ Name: "{userprograms}\{cm:App}"; Filename: "{app}\shirma.exe"
 
 [Run]
 Filename: "{app}\shirma.exe"; Description: "{cm:Open}"; Flags: nowait postinstall skipifsilent
-; The update button installs silently and opens the program again.
-Filename: "{app}\shirma.exe"; Flags: nowait; Check: Relaunch
 
-[InstallDelete]
-Type: filesandordirs; Name: "{app}\llama"
+; Only what can be made again. The person's documents in app.shirma.desktop\cases and their key stay: ru.isl says so.
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\app.shirma.desktop\EBWebView"
+Type: filesandordirs; Name: "{localappdata}\app.shirma.desktop\update"
 
 [Code]
-function Relaunch: Boolean;
+var
+  Kept: TStringList;
+  Relaunch, Installed: Boolean;
+
+procedure Keep;
 begin
-  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+  Kept.Add(Lowercase(ExtractFileName(CurrentFileName)));
+end;
+
+{ Files of earlier versions go only after all the new ones are in place. One that is in use stays: it does no harm. }
+procedure RemoveStale;
+var
+  F: TFindRec;
+  Folder: String;
+begin
+  Folder := ExpandConstant('{app}\llama\');
+  if FindFirst(Folder + '*', F) then
+  try
+    repeat
+      if (F.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0) and (Kept.IndexOf(Lowercase(F.Name)) < 0) then
+        DeleteFile(Folder + F.Name);
+    until not FindNext(F);
+  finally
+    FindClose(F);
+  end;
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+begin
+  if Step = ssPostInstall then
+  begin
+    RemoveStale;
+    Installed := True;
+  end;
 end;
 
 { The program starts the update and exits: give it time to do so. }
@@ -68,7 +101,20 @@ function InitializeSetup: Boolean;
 var
   I: Integer;
 begin
+  Kept := TStringList.Create;
+  Relaunch := ExpandConstant('{param:RELAUNCH|0}') = '1';
   for I := 1 to 100 do
     if CheckForMutexes('app.shirma.desktop-sim') then Sleep(200) else Break;
   Result := True;
+end;
+
+{ The update button installs silently. Whatever came of it, the program opens again, and only from here: exactly once. }
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if not Relaunch then Exit;
+  if not Installed then
+    MsgBox(ExpandConstant('{cm:NotUpdated}'), mbError, MB_OK);
+  Exec(ExpandConstant('{localappdata}\Programs\Shirma\shirma.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;

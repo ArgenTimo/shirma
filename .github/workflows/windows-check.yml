@@ -3,6 +3,7 @@
 #   fresh   the full installer by hand for an ordinary user who never has a network, Windows Server 2025 and Windows 11
 #   life    closing, crashes, locked files, moved folders, installing over, removal
 #   failures  an update killed half-way or met by a locked file
+#   module  the tests of the update module, built for Windows
 #   screen  sizes and scales of ordinary laptop screens
 #   trust   what Defender and SmartScreen say about the unsigned installer
 name: windows-check
@@ -269,3 +270,11 @@ jobs:
         with:
           name: shots-failures
           path: shots
+
+  module:
+    if: inputs.only == '' || contains(inputs.only, 'module')
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p shirma-update
