@@ -1,5 +1,5 @@
 """The window on the screens of ordinary laptops: does it fit, are the main buttons above the taskbar?"""
-import ctypes, struct, sys, time
+import ctypes, ctypes.wintypes, struct, sys, time
 import win32api, win32con, win32gui
 from playwright.sync_api import sync_playwright
 import window as w
@@ -43,6 +43,10 @@ def look(p, x, y, percent):
     refused = scale(100) or size(x, y) or scale(percent)
     if refused:
         return f"not checked: {refused}"
+    # The runner has no taskbar: reserve its 48 points the way the taskbar itself does.
+    bar = round(48 * percent / 100)
+    area = ctypes.wintypes.RECT(0, 0, x, y - bar)
+    assert user32.SystemParametersInfoW(0x2F, 0, ctypes.byref(area), 2), "the work area cannot be set"
     g = w.launch(p)
     time.sleep(2)
     h = w.main_window()
@@ -57,8 +61,8 @@ def look(p, x, y, percent):
     ratio = g.evaluate("devicePixelRatio")
     b = w.button(g, "save").bounding_box()
     bottom = round(origin[1] + (b["y"] + b["height"]) * ratio)
-    # Without a running desktop there is no taskbar: count the usual 48 points for it.
-    floor = min(work[3], whole[3] - round(48 * percent / 100))
+    floor = work[3]
+    assert whole[3] - floor >= bar, f"no room is reserved for the taskbar: {work} of {whole}"
     facts = f"dpi {dpi}, pixel ratio {ratio}, work area {work}, window {box}, the save button ends at {bottom}, the taskbar begins at {floor}"
     assert dpi == 96 * percent // 100, facts
     assert bottom <= floor, "the main button is under the taskbar: " + facts
