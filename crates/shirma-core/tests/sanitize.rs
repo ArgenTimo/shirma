@@ -78,3 +78,147 @@ fn links_between_parts_stay_valid() {
     );
     assert_eq!(p.paragraphs().unwrap()[0].text, "текст");
 }
+
+fn with(parts: &[(&str, String)]) -> Package {
+    let mut p = Package::plain(&["текст"]);
+    if parts.iter().any(|(name, _)| *name == "word/document2.xml") {
+        p.entries.retain(|e| e.name != "word/document.xml");
+    }
+    for (name, data) in parts {
+        p.entries.retain(|e| e.name != *name);
+        p.add(name, data.clone().into_bytes());
+    }
+    p
+}
+
+const NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"";
+
+#[test]
+fn latin_names_are_removed_from_every_attribute_too() {
+    let body = "<w:smartTag><w:smartTagPr><w:attr w:name=\"ProductID\" w:val=\"SECRET\"/></w:smartTagPr></w:smartTag><w:dropDownList w:lastValue=\"SECRET\"/><w:tblCaption w:val=\"SECRET\"/><w:tblDescription w:val=\"SECRET\"/><w:permStart w:ed=\"SECRET\"/><v:rect alt=\"SECRET\" title=\"SECRET\" href=\"file:///SECRET\"/><o:signatureline o:suggestedsigner=\"SECRET\" o:suggestedsigner2=\"SECRET\" o:suggestedsigneremail=\"SECRET\"/><a:hlinkClick tooltip=\"SECRET\"/><w:control w:name=\"SECRET\"/><w:ffData><w:name w:val=\"SECRET\"/><w:ddList><w:listEntry w:val=\"SECRET\"/></w:ddList></w:ffData><w:bookmarkStart w:name=\"SECRET\"/><w:p><w:pPr><w:pStyle w:val=\"SECRET\"/></w:pPr><w:r><w:fldChar><w:fldData>SECRET</w:fldData></w:fldChar></w:r><w:r><w:instrText> REF SEC</w:instrText></w:r><w:r><w:instrText>RET \\h </w:instrText></w:r></w:p>";
+    let mut p = with(&[
+        ("word/document2.xml", format!("<w:document {NS}><w:body>{body}</w:body></w:document>")),
+        (
+            "word/styles2.xml",
+            format!(
+                "<w:styles {NS}><w:style w:customStyle=\"1\" w:styleId=\"SECRET\"><w:name w:val=\"SECRET\"/></w:style><w:style w:styleId=\"H1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"SECRET\"/></w:style></w:styles>"
+            ),
+        ),
+        (
+            "word/numbering2.xml",
+            format!("<w:numbering {NS}><w:name w:val=\"SECRET\"/><w:pStyle w:val=\"SECRET\"/></w:numbering>"),
+        ),
+        ("word/settings2.xml", format!("<w:settings {NS}><w:attachedSchema w:val=\"SECRET\"/></w:settings>")),
+        ("word/theme/theme1.xml", "<a:theme name=\"SECRET\"><a:clrScheme name=\"SECRET\"/></a:theme>".into()),
+        ("word/activeX/activeX1.xml", "<ax:ocx ax:value=\"SECRET\"/>".into()),
+    ]);
+    sanitize(&mut p).unwrap();
+    for e in &p.entries {
+        assert!(
+            !String::from_utf8_lossy(&e.data).contains("SECRET"),
+            "{}: {}",
+            e.name,
+            String::from_utf8_lossy(&e.data)
+        );
+    }
+    let value = |part: &str, from: &str| {
+        let text = p.part_str(part).unwrap();
+        let at = text.find(from).unwrap() + from.len();
+        text[at..].split('"').next().unwrap().to_string()
+    };
+    // The paragraph still has its style, and the reference still points to its bookmark.
+    assert_eq!(value("word/document2.xml", "pStyle w:val=\""), value("word/styles2.xml", "styleId=\""));
+    let bookmark = value("word/document2.xml", "bookmarkStart w:name=\"");
+    assert!(p.paragraphs().unwrap().iter().any(|p| p.text == format!(" REF {bookmark} \\h ")));
+    assert!(p.part_str("word/styles2.xml").unwrap().contains("heading 1"));
+    assert!(!p.get("word/activeX/activeX1.xml").unwrap().is_empty());
+}
+
+#[test]
+fn the_cleaned_document_is_not_damaged() {
+    let mut p = with(&[
+        ("word/document.xml", format!("<w:document {NS}><m:chr m:val=\"∑\"/><m:begChr m:val=\"⟨\"/></w:document>")),
+        ("word/numbering.xml", format!("<w:numbering {NS}><w:lvlText w:val=\"A&amp;B %1\"/></w:numbering>")),
+        ("media/image.jpg", "x".into()),
+        ("customXml/item1.xml", "x".into()),
+        ("word/charts/chart1.xml", "<c:chart><c:userShapes r:id=\"r1\"/></c:chart>".into()),
+        (
+            "word/_rels/document.xml.rels",
+            "<Relationships><Relationship Id=\"r1\" Target=\"/media/image.jpg\"/><Relationship Id=\"r2\" Target=\"../customXml/item1.xml\"></Relationship></Relationships>".into(),
+        ),
+    ]);
+    sanitize(&mut p).unwrap();
+    let doc = p.part_str("word/document.xml").unwrap();
+    assert!(doc.contains("\"∑\"") && doc.contains("\"⟨\""));
+    assert!(p.part_str("word/numbering.xml").unwrap().contains("\"A&amp;B %1\""));
+    assert!(!p.part_str("word/charts/chart1.xml").unwrap().contains("userShapes"));
+    let rels = p.part_str("word/_rels/document.xml.rels").unwrap();
+    assert!(rels.contains("/word/media/image1.png") && !rels.contains("customXml"), "{rels}");
+    assert!(p.get("word/media/image1.png").is_some());
+}
+
+#[test]
+fn links_of_drawings_are_removed_and_relationships_stay() {
+    let body = "<v:image src=\"file:///SECRET\"/><v:imagedata r:id=\"r1\" o:href=\"file:///SECRET\" src=\"SECRET\"/><v:imagedata r:href=\"r2\"/><v:fill src=\"SECRET\" o:althref=\"SECRET\"/><v:rect id=\"SECRET\" ID=\"SECRET\" href=\"SECRET\"/><x:any href=\"SECRET\"/><o:OLEObject ShapeID=\"SECRET\"/>";
+    let mut p = with(&[("word/document.xml", format!("<w:document {NS}>{body}</w:document>"))]);
+    sanitize(&mut p).unwrap();
+    let doc = p.part_str("word/document.xml").unwrap();
+    assert!(!doc.contains("SECRET"), "{doc}");
+    assert!(doc.contains("r:id=\"r1\"") && doc.contains("r:href=\"r2\""), "{doc}");
+    let id = doc.split("<v:rect id=\"").nth(1).unwrap().split('"').next().unwrap();
+    assert!(doc.contains(&format!("ShapeID=\"{id}\"")), "{doc}");
+}
+
+fn field(code: &str) -> String {
+    format!(
+        "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText>{code}</w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>x</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>"
+    )
+}
+
+/// The names after cleaning: numbers in the order of appearance, which say nothing about the old names.
+#[test]
+fn bookmarks_change_in_every_field_code_and_other_text_is_cut() {
+    let codes = [
+        (" REF SECRET \\h ", " REF n1 \\h "),
+        (" ref secret \\h ", " ref n1 \\h "),
+        (" PAGEREF\"SECRET\" \\h ", " PAGEREF\"n1\" \\h "),
+        (" SECRET ", " n1 "),
+        (" TOC \\o \"1-3\" \\b SECRET \\t \"SECRET Style,1\" ", " TOC \\o \"1-3\" \\b n1 \\t \"n3,1\" "),
+        (" TOC \\b\"SECRET\" ", " TOC \\b\"n1\" "),
+        (" INDEX \\b SECRET ", " INDEX \\b n1 "),
+        (" =SUM(SECRET)*2 \\# \"0,00\" ", " =SUM(n1)*2 \\# \"0,00\" "),
+        (" HYPERLINK \\l \"SECRET\" ", " HYPERLINK \\l \"n1\" "),
+        (" SEQ SECRET_Table \\* ARABIC ", " SEQ n4 \\* ARABIC "),
+        (" TOC \\c \"SECRET_Table\" ", " TOC \\c \"n4\" "),
+        (" INCLUDEPICTURE \"C:\\\\SECRET\\\\a.png\" ", " INCLUDEPICTURE "),
+        (" AUTHOR SECRET ", " AUTHOR "),
+        (" NOSUCHFIELD SECRET2 ", " PAGE "),
+        (" PAGEREF _Toc12345 \\h ", " PAGEREF _Toc12345 \\h "),
+        (" TOC \\o \"1-3\" \\h \\z \\u ", " TOC \\o \"1-3\" \\h \\z \\u "),
+    ];
+    let body: String = codes.iter().map(|(code, _)| field(&code.replace('"', "&quot;"))).collect();
+    let simple = "<w:p><w:fldSimple w:instr=\" REF SECRET \\h \"/><w:fldSimple w:instr=\" TITLE SECRET \"/></w:p>";
+    let mut p = with(&[
+        (
+            "word/document.xml",
+            format!(
+                "<w:document {NS}><w:bookmarkStart w:name=\"SECRET\"/><w:bookmarkStart w:name=\"_Toc12345\"/>{body}{simple}</w:document>"
+            ),
+        ),
+        (
+            "word/styles.xml",
+            format!(
+                "<w:styles {NS}><w:style w:customStyle=\"1\" w:styleId=\"SECRETStyle\"><w:name w:val=\"SECRET Style\"/></w:style></w:styles>"
+            ),
+        ),
+    ]);
+    sanitize(&mut p).unwrap();
+    let texts: Vec<String> = p.paragraphs().unwrap().into_iter().map(|p| p.text).collect();
+    for ((_, expected), text) in codes.iter().zip(&texts) {
+        assert_eq!(text, &format!("{expected}x"));
+    }
+    let doc = p.part_str("word/document.xml").unwrap();
+    assert!(doc.contains("bookmarkStart w:name=\"n1\"") && doc.contains("bookmarkStart w:name=\"_Toc12345\""));
+    assert!(doc.contains("instr=\" REF n1 \\h \"") && doc.contains("instr=\" PAGE \""), "{doc}");
+    assert!(!doc.to_uppercase().contains("SECRET"));
+}

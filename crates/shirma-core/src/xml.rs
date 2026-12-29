@@ -139,8 +139,15 @@ pub fn attributes(src: &str, tag: Range<usize>) -> Vec<(&str, Range<usize>)> {
 }
 
 pub fn unescape(raw: &str) -> String {
-    if let Some(cdata) = raw.strip_prefix("<![CDATA[") {
-        return cdata.strip_suffix("]]>").unwrap_or(cdata).to_string();
+    // Raw blocks, comments and instructions in the middle of a text.
+    if raw.contains('<') {
+        let parts = Scanner::new(raw).flatten().filter(|t| t.kind == TokenKind::Text);
+        return parts
+            .map(|t| match raw[t.range.clone()].strip_prefix("<![CDATA[") {
+                Some(cdata) => cdata.strip_suffix("]]>").unwrap_or(cdata).to_string(),
+                None => unescape(&raw[t.range]),
+            })
+            .collect();
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
