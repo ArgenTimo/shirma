@@ -236,7 +236,8 @@ fn ask(finder: &mut dyn Finder, text: &str, splits: u8) -> Result<Vec<(Kind, Str
     }
 }
 
-const ROLES: [&str; 112] = [
+const ROLES: [&str; 113] = [
+    "рнокпп",
     "annex",
     "appendix",
     "penalty",

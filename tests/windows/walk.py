@@ -39,6 +39,14 @@ def button(g, key):
     """A button by its key in the localisation dictionary."""
     return g.get_by_role("button", name=g.evaluate(f"T.{key}"), exact=True)
 
+def offline():
+    """From here on the firewall lets nothing out of the program, the model or the window engine."""
+    llama = app.parent / "llama/llama-server.exe"
+    ask = "$e = Get-ChildItem 'C:/Program Files (x86)/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe' | % FullName;"
+    ask += f"@('{app}', '{llama}') + $e | % {{ New-NetFirewallRule -DisplayName offline -Direction Outbound -Action Block -Program $_ | Out-Null }};"
+    ask += "Set-NetFirewallProfile -All -Enabled True; (Get-NetFirewallRule -DisplayName offline).Count"
+    print("blocked programs:", subprocess.run(["pwsh", "-c", ask], capture_output=True, text=True, check=True).stdout.strip(), flush=True)
+
 def text(path):
     d = Document(path)
     cells = [c.text for t in d.tables for r in t.rows for c in r.cells]
@@ -72,6 +80,13 @@ with sync_playwright() as p:
         time.sleep(2)
     assert new != old, "the version has not changed"
     say("updated to", new); g.screenshot(path=shots / "3.png")
+
+    offline()
+    button(g, "update").click()
+    g.wait_for_selector("#notice:not([hidden])", timeout=90000); g.screenshot(path=shots / "offline.png")
+    assert not button(g, "updateGo").count(), "the firewall did not block the program"
+    say("offline, the update button says:", g.locator("#notice p").inner_text())
+    button(g, "close").click()
 
     read(g, source, "4.png")
     if button(g, "checked").count():

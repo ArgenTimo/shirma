@@ -511,11 +511,26 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
 
 /// Hides every place in doubt. Hiding a word may raise doubts about its other forms: they are hidden too.
 fn hide_all(ps: &[Paragraph], r: &mut Review) {
+    let mut asked = r.doubts.clone();
     while let Some((i, d)) = r.doubts.first().cloned() {
         let text = &ps[i].text;
+        asked.push((i, d.clone()));
         mark(ps, r, i, utf16(text, d.start), utf16(text, d.end));
         // Already inside a hidden place: nothing is left to ask about.
         r.doubts.retain(|x| *x != (i, d.clone()));
+    }
+    // Marking drops a doubt that it touches only partly. Whatever was asked about must be hidden to the last letter.
+    for (i, d) in asked {
+        let list = &mut r.findings[i];
+        let covered = |at: usize| list.iter().any(|f| f.range.contains(&at));
+        if ps[i].text[d.clone()].char_indices().all(|(n, c)| !c.is_alphanumeric() || covered(d.start + n)) {
+            continue;
+        }
+        let touching = list.iter().filter(|f| overlaps(&f.range, &d));
+        let whole = touching.fold(d.clone(), |w, f| w.start.min(f.range.start)..w.end.max(f.range.end));
+        list.retain(|f| !overlaps(&f.range, &whole));
+        list.push(Finding { range: whole, kind: Kind::Other });
+        list.sort_by_key(|f| f.range.start);
     }
 }
 
@@ -557,14 +572,15 @@ struct Converted {
     unclear: Vec<Range<usize>>,
 }
 
-/// Which paragraphs came from this page. Letters keep their order, so counting them is enough;
-/// the margin covers page numbers and placeholders that the layout adds or drops.
-fn paragraphs_of(page: usize, letters: &[usize], paragraphs: &[usize]) -> Range<usize> {
+/// Which paragraphs came from this page. Letters keep their order, so counting them is enough. `added` is
+/// an upper bound of what the layout put in by itself (blanks, picture marks, turned text); what it dropped
+/// (page numbers, headers, hyphens) follows from the totals. The range is wide enough for both.
+fn paragraphs_of(page: usize, letters: &[usize], paragraphs: &[usize], added: usize) -> Range<usize> {
     const MARGIN: usize = 100;
-    let all: usize = letters.iter().sum::<usize>().max(1);
-    let scale = |n: usize| n * paragraphs.iter().sum::<usize>() / all;
+    let (read, written) = (letters.iter().sum::<usize>(), paragraphs.iter().sum::<usize>());
+    let dropped = (read + added).saturating_sub(written);
     let start: usize = letters[..page].iter().sum();
-    let (from, to) = (scale(start).saturating_sub(MARGIN), scale(start + letters[page]) + MARGIN);
+    let (from, to) = (start.saturating_sub(dropped + MARGIN), start + letters[page] + added + MARGIN);
     let mut end = 0;
     let mut range = paragraphs.len()..0;
     for (i, n) in paragraphs.iter().enumerate() {
@@ -574,7 +590,8 @@ fn paragraphs_of(page: usize, letters: &[usize], paragraphs: &[usize]) -> Range<
             range = range.start.min(i)..i + 1;
         }
     }
-    range
+    // Counting went wrong somewhere: a person reads everything.
+    if range.is_empty() { 0..paragraphs.len() } else { range }
 }
 
 impl Worker {
@@ -703,16 +720,16 @@ impl Worker {
             return Err(texts::BLURRED.into());
         }
         let package = layout::document(&pages);
-        let lengths: Vec<usize> = package
-            .paragraphs()
-            .map_err(|_| texts::NOT_SAVED.to_string())?
-            .iter()
-            .map(|p| p.text.chars().filter(|c| !c.is_whitespace()).count())
-            .collect();
+        let paragraphs = package.paragraphs().map_err(|_| texts::NOT_SAVED.to_string())?;
+        let lengths: Vec<usize> =
+            paragraphs.iter().map(|p| p.text.chars().filter(|c| !c.is_whitespace()).count()).collect();
+        let filled = |t: &str| t.matches('_').count() + t.matches(layout::PICTURE).count() * layout::PICTURE.len();
+        let turned: usize = pages.iter().flat_map(|p| &p.turned).map(|t| t.chars().count()).sum();
+        let added = turned + paragraphs.iter().map(|p| filled(&p.text)).sum::<usize>();
         Ok(Converted {
             file: package.write().map_err(|_| texts::NOT_SAVED.to_string())?,
             seen: seen.iter().map(|i| i + 1).collect(),
-            unclear: blurred.iter().map(|&page| paragraphs_of(page, &letters, &lengths)).collect(),
+            unclear: blurred.iter().map(|&page| paragraphs_of(page, &letters, &lengths, added)).collect(),
         })
     }
 
@@ -867,13 +884,30 @@ mod tests {
     ];
 
     #[test]
+    fn hiding_all_leaves_no_part_of_a_doubt() {
+        let ps = Package::plain(&["Банк Лесной Двор и Двор"]).paragraphs().unwrap();
+        let at = |w: &str| ps[0].text.find(w).map(|i| i..i + w.len()).unwrap();
+        // The short word is marked first and touches the long doubt.
+        let mut r =
+            Review {
+                findings: vec![vec![]], doubts: vec![(0, at("Двор")), (0, at("Лесной Двор"))], unchecked: vec![]
+            };
+        hide_all(&ps, &mut r);
+        let long = at("Лесной Двор");
+        assert!(r.doubts.is_empty());
+        assert!(r.findings[0].iter().any(|f| f.range.start <= long.start && f.range.end >= long.end), "{r:?}");
+    }
+
+    #[test]
     fn a_poorly_read_page_maps_to_its_paragraphs() {
         // Three pages of 1000 letters, ten paragraphs of 100 on each.
-        assert_eq!(paragraphs_of(1, &[1000; 3], &[100; 30]), 8..22);
-        assert_eq!(paragraphs_of(0, &[1000; 3], &[100; 30]), 0..12);
-        assert_eq!(paragraphs_of(2, &[1000; 3], &[100; 30]), 18..30);
+        assert_eq!(paragraphs_of(1, &[1000; 3], &[100; 30], 0), 8..22);
+        assert_eq!(paragraphs_of(0, &[1000; 3], &[100; 30], 0), 0..12);
+        assert_eq!(paragraphs_of(2, &[1000; 3], &[100; 30], 0), 18..30);
         // Nothing was read on the middle page: the place between its neighbours is marked.
-        assert_eq!(paragraphs_of(1, &[1000, 0, 1000], &[100; 20]), 8..12);
+        assert_eq!(paragraphs_of(1, &[1000, 0, 1000], &[100; 20], 0), 8..12);
+        // 500 blanks before the page, and 300 letters dropped: the page is still inside the range.
+        assert_eq!(paragraphs_of(1, &[1000, 1000], &[100; 22], 500), 5..22);
     }
 
     #[test]

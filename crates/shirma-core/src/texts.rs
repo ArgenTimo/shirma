@@ -31,6 +31,8 @@ pub const BLURRED: &str = "На этом скане почти ничего не
 pub const STRANGER: &str = "Этот перевод не похож ни на один из ваших документов. Проверьте, тот ли файл вы выбрали.";
 pub const REVIEW_CHANGED: &str =
     "Пока программа работала, отметки в документе изменились. Сохраните его и переведите заново.";
+/// Stands in the document where the page had a picture.
+pub const PICTURE: &str = "[изображение]";
 pub const VAULT_IO: &str = "не получилось прочитать или записать файл";
 pub const VAULT_UNREADABLE: &str = "файл повреждён или создан на другом компьютере";
 pub const APP: &str = "Ширма";

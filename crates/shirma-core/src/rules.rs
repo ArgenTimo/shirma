@@ -40,6 +40,9 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
     vec![
         (Kind::Email, re(r"[\p{L}\d._%+-]+@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+")),
         (Kind::Url, re(r"(?i)\b(?:https?://|www\.)[^\s<>«»“”]+[^\s<>«»“”.,;:)]")),
+        // Ukrainian numbers without the country code: «067 000 88 03», «(0352) 00-04-17» (before dates, which look alike).
+        (Kind::Phone, re(r"\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
+        (Kind::Phone, re(r"\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
         (Kind::Account, re(r"\b[A-Z]{2}\d{2}(?:[ \u{a0}]?[A-Z0-9]{4}){2,7}(?:[ \u{a0}]?[A-Z0-9]{1,3})?\b")),
         // BIC: eight or eleven characters next to a label; otherwise it is an ordinary word in capitals.
         (Kind::Account, re(r"(?i)\b(?:BIC|SWIFT|БИК|БІК)(?:/SWIFT|/BIC)?[ :№-]*(?P<v>[A-Z0-9]{8,11})\b")),
@@ -53,9 +56,6 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Date, re(&format!(r"(?i)\b{MONTHS}\s+\d{{4}}(?:\s*(?:года|году|год|року|г\.|р\.))?"))),
         (Kind::Date, re(r"\b(?:\d{1,2}[./-]\d{1,2}[./-](?:\d{4}|\d{2})|\d{4}-\d{2}-\d{2})\b")),
         (Kind::Phone, re(r"(?:\+|\b00)\d{1,3}(?:[ \u{a0}().-]*\d){6,13}\b")),
-        // Ukrainian numbers without the country code: «067 000 88 03», «(0352) 00-04-17».
-        (Kind::Phone, re(r"\b0\d{2}[ \u{a0}-]?\d{3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
-        (Kind::Phone, re(r"\(0\d{2,4}\)[ \u{a0}]?\d{2,3}[ \u{a0}-]?\d{2}[ \u{a0}-]?\d{2}\b")),
         (Kind::Phone, re(r"\b8[ \u{a0}-]?\(?\d{2,4}\)?(?:[ \u{a0}-]?\d){5,8}\b")),
         // Codice fiscale, Belarusian personal number, a passport of two letters and digits.
         (Kind::DocNumber, re(r"\b[A-Z]{6}\d{2}[A-Z]\d{2}[A-Z]\d{3}[A-Z]\b")),

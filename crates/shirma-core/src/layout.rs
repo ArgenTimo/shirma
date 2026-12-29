@@ -59,6 +59,8 @@ enum Block {
     Table { widths: Vec<f32>, rows: Vec<Vec<Cell>>, borders: bool },
 }
 
+pub use crate::texts::PICTURE;
+
 #[derive(Debug, Clone)]
 struct Line {
     glyphs: Vec<Glyph>,
@@ -263,7 +265,7 @@ fn page_blocks(page: &Page) -> (Vec<Block>, [f32; 4], f32) {
     // Place of a picture: translators mark stamps and signatures this way.
     for r in &page.images {
         if r.right - r.left > 14.0 && r.bottom - r.top > 14.0 {
-            for (i, ch) in "[изображение]".chars().enumerate() {
+            for (i, ch) in PICTURE.chars().enumerate() {
                 let left = r.left + i as f32 * 5.0;
                 let base = r.top.midpoint(r.bottom);
                 glyphs.push(Glyph {

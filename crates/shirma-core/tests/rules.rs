@@ -114,6 +114,13 @@ fn clause_numbers_stay_and_lonely_numbers_go() {
 }
 
 #[test]
+fn ukrainian_phones_are_one_piece() {
+    assert_eq!(hits("тел. 067 000 88 03, є"), [(Kind::Phone, "067 000 88 03")]);
+    assert_eq!(hits("тел. (0352) 00-04-17"), [(Kind::Phone, "(0352) 00-04-17")]);
+    assert_eq!(hits("від 05-04-17"), [(Kind::Date, "05-04-17")]);
+}
+
+#[test]
 fn dates_and_amounts_are_whole() {
     assert_eq!(hits("от 14 марта 2024 года."), [(Kind::Date, "14 марта 2024 года")]);
     assert_eq!(hits("on March 3rd, 2021"), [(Kind::Date, "March 3rd, 2021")]);
