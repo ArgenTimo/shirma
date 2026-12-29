@@ -45,6 +45,15 @@ pub const PICTURE: &str = "[изображение]";
 pub const VAULT_IO: &str = "не получилось прочитать или записать файл";
 pub const VAULT_UNREADABLE: &str = "файл повреждён или создан на другом компьютере";
 pub const APP: &str = "Ширма";
+// Notifications. They stay in the list of the system, so they never name a document.
+pub const DOCUMENT_READ: &str = "Документ прочитан. Проверьте, всё ли скрыто.";
+pub const TRANSLATION_READ: &str = "Перевод прочитан. Проверьте, как написаны имена.";
+pub const MASKED_READY: &str = "Документ для перевода сохранён.";
+pub const ANSWER_NEEDED: &str = "Документ ещё не сохранён: нужен ваш ответ.";
+pub const TRANSLATION_READY: &str = "Готово: настоящие данные вернулись в перевод.";
+pub const STEP_FAILED: &str = "Не получилось. Откройте «Ширму», там написано, что делать.";
+pub const UPDATE_LOADED: &str = "Обновление скачано. Программа сейчас откроется снова.";
+pub const UPDATE_NOT_LOADED: &str = "Обновление не скачалось. Откройте «Ширму» и попробуйте ещё раз.";
 pub const OPEN_FILTER: &str = "Word и PDF";
 pub const UPDATE_NETWORK: &str = "Не получилось связаться с сайтом обновлений. Проверьте интернет и попробуйте ещё раз. Программой можно пользоваться дальше.";
 pub const UPDATE_UNTRUSTED: &str =

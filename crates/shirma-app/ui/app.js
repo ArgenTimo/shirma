@@ -196,6 +196,30 @@ async function progress(step, then, back) {
   }
 }
 
+/* Work that goes on over the same screen: nothing can be pressed until it ends. `percent` tells how much is done. */
+async function busy(text, work, percent) {
+  const line = el("p", { className: "time" }), fill = el("i"), bar = el("div", { className: "bar wait" }, fill);
+  const under = inert => { for (const id of ["top", "screen", "bubble"]) $(id).inert = inert; };
+  $("busy").replaceChildren(el("div", {}, el("h2", { id: "doing", textContent: text }), bar, line));
+  under(true);
+  const began = performance.now();
+  const tick = async () => {
+    const passed = (performance.now() - began) / 1000, done = percent ? await percent().catch(() => 0) : 0;
+    bar.classList.toggle("wait", !done);
+    fill.style.width = done ? `${done}%` : "";
+    // A guess from the first moments would jump about.
+    const left = done > 5 && passed > 2 ? passed * (100 - done) / done : null;
+    line.textContent = T.passed(clock(passed)) + (left === null ? "" : ` · ${left < 5 ? T.almost : T.left(roughly(left))}`);
+  };
+  // Short work ends before the eye notices it: a window that only flashes would alarm.
+  const late = setTimeout(() => { $("busy").hidden = false; tick(); }, 250), timer = setInterval(tick, 300);
+  try { return await work(); } finally {
+    clearTimeout(late); clearInterval(timer);
+    $("busy").hidden = true;
+    under(false);
+  }
+}
+
 // ---------------------------------------------------------------- review
 
 let leaks = new Set();
@@ -337,7 +361,7 @@ async function save() {
   const { id, unchecked, doubts } = current;
   if (unchecked) return notice(T.uncheckedAsk, [T.uncheckedShow, "big", nextUnchecked], [T.checked, "plain", async () => { await decide(["checked"]); await save(); }]);
   if (doubts) return askDoubts(T.doubtsAsk(doubts));
-  const s = await core("save", { id });
+  const s = await busy(T.saving, () => core("save", { id }));
   if (mine !== screen) return;
   if (!s.leaks) return saved({ id, masked: s.path, from: s.lang });
   leaks = new Set(s.leaks);
@@ -525,7 +549,7 @@ function drawSpellings(s) {
   show(3, el("div", { className: "page" },
     el("h1", { textContent: T.spellTitle }), el("p", { textContent: rows.length ? T.spellHelp : T.noRows }),
     rows.length ? el("table", {}, el("thead", {}, el("tr", {}, el("th", { textContent: T.original }), el("th", { textContent: T.inTranslation }))), el("tbody", {}, ...rows.map(r => r[1]))) : null,
-    el("div", { className: "row stick" }, button(T.finish, "big", async () => { await finishing(); const mine = screen, r = await core("finish", { id: s.id }); if (mine === screen) done(r); }), button(T.back, "plain", home))));
+    el("div", { className: "row stick" }, button(T.finish, "big", async () => { await finishing(); const mine = screen, r = await busy(T.finishing, () => core("finish", { id: s.id }), () => core("finish_percent")); if (mine === screen) done(r); }), button(T.back, "plain", home))));
   dropped = null;
 }
 function done(r) {
@@ -561,7 +585,7 @@ $("home").addEventListener("click", () => run(async () => {
 }));
 if (tauri) tauri.event.listen("tauri://drag-drop", e => {
   const paths = e.payload.paths || [];
-  if (!paths.length || !$("notice").hidden) return;
+  if (!paths.length || !$("notice").hidden || $("screen").inert) return;
   if (!dropped) return notice(T.notNow);
   if (paths.length > 1) return notice(T.oneFile);
   run(() => dropped(paths[0]));

@@ -49,7 +49,8 @@ Source: "{#Stage}\shirma.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userdesktop}\{cm:App}"; Filename: "{app}\shirma.exe"
-Name: "{userprograms}\{cm:App}"; Filename: "{app}\shirma.exe"
+; Windows shows notifications only from a program whose shortcut here has the name the program uses for them.
+Name: "{userprograms}\{cm:App}"; Filename: "{app}\shirma.exe"; AppUserModelID: "app.shirma.desktop"
 
 [Run]
 Filename: "{app}\shirma.exe"; Description: "{cm:Open}"; Flags: nowait postinstall skipifsilent

@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod notify;
+
 use serde_json::{Value, json};
 use shirma_core::desk::{self, Desk};
 use shirma_core::texts;
@@ -71,7 +73,11 @@ fn update_install(app: tauri::AppHandle, updater: State<'_, Updater>) -> Result<
         .download(&release, &updater.folder, |done, all| {
             updater.percent.store(done * 100 / all.max(1), Ordering::Relaxed);
         })
-        .map_err(explain)?;
+        .map_err(|e| {
+            notify::say(&app, texts::UPDATE_NOT_LOADED);
+            explain(e)
+        })?;
+    notify::say(&app, texts::UPDATE_LOADED);
     run_installer(&installer).map_err(|_| texts::UPDATE_NOT_STARTED.to_string())?;
     app.exit(0);
     Ok(())
@@ -88,8 +94,10 @@ fn version() -> &'static str {
 }
 
 #[tauri::command(async)]
-fn call(office: State<'_, Office>, command: String, args: Value) -> Result<Value, String> {
-    office.desk.call(&command, &args)
+fn call(app: tauri::AppHandle, office: State<'_, Office>, command: String, args: Value) -> Result<Value, String> {
+    let answer = office.desk.call(&command, &args);
+    notify::after(&app, &command, &answer);
+    answer
 }
 
 #[tauri::command(async)]
@@ -213,6 +221,7 @@ fn main() {
                     }
                     app.manage(office);
                     app.manage(updater);
+                    notify::follow(app.handle().clone());
                 }
                 Err(trouble) => {
                     if let Some(w) = app.get_webview_window("main") {

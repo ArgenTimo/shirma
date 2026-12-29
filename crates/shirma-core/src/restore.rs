@@ -15,8 +15,10 @@ use crate::rules::{Kind, written_dates};
 use crate::xml::splice;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// A row of the "How to write it in the translation" table.
@@ -381,9 +383,93 @@ struct Context {
     /// Dates of all mocks.
     dates: BTreeSet<Date>,
     people: People,
+    memo: Memo,
+}
+
+/// Answers that depend only on words. A long document asks the same thing millions of times.
+#[derive(Default)]
+struct Memo {
+    /// Numbers of the capitalised words of the translation.
+    words: Known<String, usize>,
+    /// For a word of a mock, how far each numbered word is from it; the outer `None` is not asked yet.
+    costs: Known<(String, bool, Option<bool>), Costs>,
+    genders: Known<String, Option<bool>>,
+    phrases: Known<(Kind, String), Rc<Vec<Phrase>>>,
+    dates: Known<String, Rc<Vec<DateSpot>>>,
+    first_names: Known<String, bool>,
+}
+
+type Costs = Rc<RefCell<Vec<Option<Option<usize>>>>>;
+/// Answers by question.
+type Known<K, V> = RefCell<HashMap<K, V>>;
+
+impl Memo {
+    fn word(&self, word: &str) -> usize {
+        let mut words = self.words.borrow_mut();
+        if let Some(n) = words.get(word) {
+            return *n;
+        }
+        let n = words.len();
+        words.insert(word.to_string(), n);
+        n
+    }
+}
+
+/// A title to look for: its words in lower case, each with its skeleton.
+struct Phrase {
+    text: String,
+    words: Vec<Lower>,
+}
+
+struct Lower {
+    text: String,
+    skeleton: String,
+}
+
+impl Lower {
+    fn new(word: &str) -> Self {
+        let text = word.to_lowercase();
+        Self { skeleton: skeleton(&text), text }
+    }
+}
+
+impl Phrase {
+    fn new(text: String) -> Self {
+        let words = split_articles(&text).into_iter().map(|w| Lower::new(&text[w])).filter(|w| w.text != "and");
+        Self { words: words.collect(), text }
+    }
 }
 
 impl Context {
+    /// Dates in a hidden place.
+    fn dates_of(&self, text: &str) -> Rc<Vec<DateSpot>> {
+        if let Some(known) = self.memo.dates.borrow().get(text) {
+            return Rc::clone(known);
+        }
+        let found = Rc::new(dates(text));
+        self.memo.dates.borrow_mut().insert(text.to_string(), Rc::clone(&found));
+        found
+    }
+
+    /// Whether this word of a mock is a first name from the dictionary.
+    fn is_first_name(&self, word: &str) -> bool {
+        if let Some(known) = self.memo.first_names.borrow().get(word) {
+            return *known;
+        }
+        let known = known_name(word).is_some();
+        self.memo.first_names.borrow_mut().insert(word.to_string(), known);
+        known
+    }
+
+    fn gender(&self, mock: &str) -> Option<bool> {
+        if let Some(known) = self.memo.genders.borrow().get(mock) {
+            return *known;
+        }
+        let gender = self.people.gender(mock);
+        self.memo.genders.borrow_mut().insert(mock.to_string(), gender);
+        gender
+    }
+
     fn new(replacements: &[Replacement], open: &[String], sent: &[&str], from: Lang, to: Lang) -> Self {
         let mock_dates: BTreeSet<Date> =
             replacements.iter().filter(|r| r.kind == Kind::Date).flat_map(|r| dates(&r.mock)).map(|d| d.date).collect();
@@ -420,6 +506,7 @@ impl Context {
                 .collect(),
             dates: mock_dates,
             people: People::new(&mocks),
+            memo: Memo::default(),
         }
     }
 }
@@ -460,6 +547,15 @@ fn is_short(key: &str) -> bool {
 struct Search<'a> {
     text: &'a str,
     words: Vec<Range<usize>>,
+    /// Places of capitalised words in `words` and their numbers in the memo: only these can be names.
+    names: Vec<(usize, usize)>,
+    /// All words but "and" in lower case, for titles.
+    lower: OnceCell<Vec<(Range<usize>, Lower)>>,
+    /// All letters and digits of the text in a row, and all its digits: what is not here is not in the text.
+    plain: String,
+    digits: String,
+    /// Dates read the European way and the American way.
+    dates: [OnceCell<Vec<DateSpot>>; 2],
     edits: Edits,
     from: Lang,
     to: Lang,
@@ -489,9 +585,16 @@ static INITIALS: LazyLock<Regex> =
 
 impl<'a> Search<'a> {
     fn new(text: &'a str, context: &'a Context) -> Self {
+        let words = split_articles(text);
+        let capital = words.iter().enumerate().filter(|(_, w)| is_capital(&text[(*w).clone()]));
         Self {
             text,
-            words: split_articles(text),
+            names: capital.map(|(n, w)| (n, context.memo.word(&text[w.clone()]))).collect(),
+            words,
+            lower: OnceCell::new(),
+            plain: plain(text),
+            digits: digits(text),
+            dates: Default::default(),
             edits: Vec::new(),
             from: context.from,
             to: context.to,
@@ -505,6 +608,10 @@ impl<'a> Search<'a> {
 
     /// A short number is not unique. It is taken only when the paragraph has no more of them than there were mocks;
     /// otherwise one of them is something else, and a person decides.
+    fn dates(&self, american: bool) -> &[DateSpot] {
+        self.dates[usize::from(american)].get_or_init(|| dates_in(self.text, american))
+    }
+
     fn certain(&self, key: &str, hits: usize) -> bool {
         let count = |m: &BTreeMap<String, usize>| m.get(key).copied().unwrap_or(0);
         self.rough
@@ -604,13 +711,15 @@ impl<'a> Search<'a> {
     }
 
     fn date(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
-        let (mock, original) = (dates(&r.mock), dates(&r.original));
+        let (mock, original) = (self.context.dates_of(&r.mock), self.context.dates_of(&r.original));
         let Some(mock) = mock.first() else { return false };
         let mock = mock.date;
         let same = |d: &Date| d.month == mock.month && d.day == mock.day;
-        let options: Vec<DateSpot> = dates_in(self.text, self.context.american)
-            .into_iter()
+        let options: Vec<DateSpot> = self
+            .dates(self.context.american)
+            .iter()
             .filter(|d| same(&d.date) && self.free(&d.range))
+            .cloned()
             .collect();
         // Without the year it may be another date of the document.
         let found = options.iter().find(|d| d.date.year == mock.year).or_else(|| {
@@ -639,6 +748,9 @@ impl<'a> Search<'a> {
     /// A number is recognised by its digits, but the separators stay as the translator chose them.
     fn number(&mut self, r: &Replacement) -> bool {
         let key = digits(&r.mock);
+        if !self.digits.contains(&key) {
+            return false;
+        }
         let whole = |m: &Range<usize>| {
             let next = self.text[m.end..].chars().next();
             let prev = self.text[..m.start].chars().next_back();
@@ -689,7 +801,8 @@ impl<'a> Search<'a> {
         if key.is_empty() {
             return false;
         }
-        let chars: Vec<(usize, char)> = self.text.char_indices().collect();
+        let inside = self.plain.contains(&key);
+        let chars: Vec<(usize, char)> = if inside { self.text.char_indices().collect() } else { vec![] };
         let mut hits: Vec<Range<usize>> = Vec::new();
         for (n, &(start, c)) in chars.iter().enumerate() {
             let prev = n.checked_sub(1).map(|p| chars[p].1);
@@ -746,8 +859,8 @@ impl<'a> Search<'a> {
 
     /// Titles and positions from the mock dictionary: look for any of the known translations as a whole.
     fn phrase(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
-        for k in self.known_phrases(r) {
-            let Some(at) = self.find_phrase(&k) else { continue };
+        for k in self.known_phrases(r).iter() {
+            let Some(at) = self.find_phrase(k) else { continue };
             let new = spelling.unwrap_or(&r.original);
             // The quotes and legal form stayed in the translation; only the name itself changes.
             let new = if r.kind == Kind::Org { inner_name(new) } else { new };
@@ -758,7 +871,11 @@ impl<'a> Search<'a> {
         false
     }
 
-    fn known_phrases(&self, r: &Replacement) -> Vec<String> {
+    fn known_phrases(&self, r: &Replacement) -> Rc<Vec<Phrase>> {
+        let key = (r.kind, r.mock.clone());
+        if let Some(known) = self.context.memo.phrases.borrow().get(&key) {
+            return Rc::clone(known);
+        }
         let quoted = inner_name(&r.mock);
         // «Северный ветер 9» is not «Северный ветер»: the number is a part of the name.
         let number = match quoted.rsplit_once(' ') {
@@ -769,23 +886,24 @@ impl<'a> Search<'a> {
         known.extend([quoted.to_string(), to_latin(quoted, self.from)]);
         known.retain(|k| !k.is_empty());
         known.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        let known = Rc::new(known.into_iter().map(Phrase::new).collect::<Vec<_>>());
+        self.context.memo.phrases.borrow_mut().insert(key, Rc::clone(&known));
         known
     }
 
-    fn find_phrase(&self, phrase: &str) -> Option<Range<usize>> {
-        let want: Vec<String> =
-            split_articles(phrase).into_iter().map(|w| phrase[w].to_lowercase()).filter(|w| w != "and").collect();
-        let have: Vec<(Range<usize>, String)> = self
-            .words
-            .iter()
-            .map(|w| (w.clone(), self.text[w.clone()].to_lowercase()))
-            .filter(|(_, w)| w != "and")
-            .collect();
+    fn find_phrase(&self, phrase: &Phrase) -> Option<Range<usize>> {
+        let want = &phrase.words;
+        let have = self.lower.get_or_init(|| {
+            let all = self.words.iter().map(|w| (w.clone(), Lower::new(&self.text[w.clone()])));
+            all.filter(|(_, w)| w.text != "and").collect()
+        });
         if want.is_empty() {
             return None;
         }
         have.windows(want.len()).find_map(|win| {
-            let same = win.iter().zip(&want).all(|((_, h), w)| {
+            let same = win.iter().zip(want).all(|((_, h), w)| {
+                let (bones, wanted) = (&h.skeleton, &w.skeleton);
+                let (h, w) = (&h.text, &w.text);
                 // The phrase may have any case ending.
                 let number = |s: &str| s.contains(|c: char| c.is_ascii_digit());
                 let common = h.chars().zip(w.chars()).take_while(|(a, b)| a == b).count();
@@ -796,12 +914,12 @@ impl<'a> Search<'a> {
                 h == w
                     || !number(h)
                         && !number(w)
-                        && (w.chars().count() >= 3 && skeleton(w).chars().count() >= 2 && skeleton(h) == skeleton(w)
+                        && (w.chars().count() >= 3 && wanted.chars().count() >= 2 && bones == wanted
                             || common >= 4 && ending(h) && ending(w))
             });
             let r = win[0].0.start..win[win.len() - 1].0.end;
             // The next word is a number: it is another name from the same dictionary.
-            let numbered = !phrase.ends_with(|c: char| c.is_ascii_digit())
+            let numbered = !phrase.text.ends_with(|c: char| c.is_ascii_digit())
                 && self.text[r.end..].strip_prefix(' ').is_some_and(|t| {
                     self.context.numbered.contains(&t.chars().take_while(char::is_ascii_digit).collect::<String>())
                 });
@@ -856,7 +974,7 @@ impl<'a> Search<'a> {
         let mut all = true;
         let mut near: Vec<Range<usize>> = Vec::new();
         for (i, mock) in mocks.iter().enumerate() {
-            let given = i > 0 || known_name(mock).is_some();
+            let given = i > 0 || self.context.is_first_name(mock);
             let Some(at) = place[i].clone() else {
                 all = false;
                 continue;
@@ -907,7 +1025,7 @@ impl<'a> Search<'a> {
         // «кв. 7» has no names at all, only a number.
         let mut all = r.kind == Kind::Address || !changed.is_empty();
         for i in changed {
-            all &= match self.find_phrase(mocks[i]) {
+            all &= match self.find_phrase(&Phrase::new(mocks[i].to_string())) {
                 Some(at) => {
                     let new = target.get(i).filter(|_| target.len() == originals.len()).unwrap_or(&originals[i]);
                     let new = like_case(&self.text[at.clone()], new);
@@ -923,15 +1041,14 @@ impl<'a> Search<'a> {
     /// once: otherwise a husband could get the surname of his wife.
     fn cluster(&self, r: &Replacement, mocks: &[String], taken: bool) -> Vec<Option<Range<usize>>> {
         const ABSENT: usize = 60;
-        let own = self.context.people.gender(&r.mock);
+        let own = self.context.gender(&r.mock);
         let options: Vec<Vec<(usize, usize)>> = mocks
             .iter()
             .enumerate()
             .map(|(i, mock)| {
-                let given = i > 0 || known_name(mock).is_some();
-                let cost = |w: &Range<usize>| self.unlikeness(mock, &self.text[w.clone()], given, own);
-                let words = self.words.iter().enumerate().filter(|(_, w)| taken || self.free(w));
-                words.filter_map(|(n, w)| cost(w).map(|c| (n, c))).collect()
+                let given = i > 0 || self.context.is_first_name(mock);
+                let alike = self.alike(mock, given, own).into_iter();
+                alike.filter(|(n, _)| taken || self.free(&self.words[*n])).collect()
             })
             .collect();
         let mut best: (usize, Vec<Option<usize>>) = (usize::MAX, vec![None; mocks.len()]);
@@ -959,6 +1076,24 @@ impl<'a> Search<'a> {
         best.1.into_iter().map(|n| n.map(|n| self.words[n].clone())).collect()
     }
 
+    /// Words of the text that may be this word of a mock, each with its unlikeness.
+    fn alike(&self, mock: &str, given: bool, own: Option<bool>) -> Vec<(usize, usize)> {
+        if self.names.is_empty() {
+            return vec![];
+        }
+        let costs = Rc::clone(self.context.memo.costs.borrow_mut().entry((mock.to_string(), given, own)).or_default());
+        let mut costs = costs.borrow_mut();
+        let cost = |&(n, id): &(usize, usize)| {
+            if costs.len() <= id {
+                costs.resize(id + 1, None);
+            }
+            let cost =
+                costs[id].get_or_insert_with(|| self.unlikeness(mock, &self.text[self.words[n].clone()], given, own));
+            cost.map(|c| (n, c))
+        };
+        self.names.iter().filter_map(cost).collect()
+    }
+
     /// How far a word of the translation is from a word of a mock; nothing when it is another word.
     fn unlikeness(&self, mock: &str, found: &str, given: bool, own: Option<bool>) -> Option<usize> {
         if mock.to_lowercase() == found.to_lowercase() {
@@ -977,7 +1112,7 @@ impl<'a> Search<'a> {
         if ours != theirs {
             // Only similar: it must not be exactly another word of the document.
             let root = skeleton(&split(found, given).1);
-            if self.context.known.iter().any(|k| *k != ours && (*k == theirs || *k == root)) {
+            if self.context.known.contains(&theirs) || root != ours && self.context.known.contains(&root) {
                 return None;
             }
         }
@@ -1097,10 +1232,10 @@ impl<'a> Search<'a> {
         let mut out: Vec<Range<usize>> = Vec::new();
         let digit = r.mock.contains(|c: char| c.is_ascii_digit());
         match r.kind {
-            Kind::Date if !dates(&r.mock).is_empty() => {
-                let mock = dates(&r.mock)[0].date;
-                let all = dates_in(self.text, false).into_iter().chain(dates_in(self.text, true));
-                out.extend(all.filter(|d| d.date == mock && self.free(&d.range)).map(|d| d.range));
+            Kind::Date if !self.context.dates_of(&r.mock).is_empty() => {
+                let mock = self.context.dates_of(&r.mock)[0].date;
+                let all = self.dates(false).iter().chain(self.dates(true));
+                out.extend(all.filter(|d| d.date == mock && self.free(&d.range)).map(|d| d.range.clone()));
             }
             Kind::Org | Kind::Position | Kind::Date | Kind::Amount | Kind::Number if !digit => {
                 out.extend(self.known_phrases(r).iter().filter_map(|k| self.find_phrase(k)));
@@ -1108,20 +1243,23 @@ impl<'a> Search<'a> {
             _ => {}
         }
         if matches!(r.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other | Kind::Org) {
-            let own = self.context.people.gender(&r.mock);
+            let own = self.context.gender(&r.mock);
             let coded = |w: &str| r.kind == Kind::Address && !w.contains(char::is_lowercase);
             let list = name_words(&r.mock).into_iter().filter(|w| !keeps(w) && is_capital(w) && !coded(w));
             for (i, mock) in list.filter(|w| w.chars().count() > 2).enumerate() {
-                let given = i > 0 || known_name(mock).is_some();
-                let same = |w: &&Range<usize>| {
-                    let found = &self.text[(*w).clone()];
-                    self.free(w) && !keeps(found) && self.unlikeness(mock, found, given, own).is_some_and(|c| c <= 3)
-                };
-                out.extend(self.words.iter().filter(same).cloned());
+                let given = i > 0 || self.context.is_first_name(mock);
+                let close = self.alike(mock, given, own).into_iter().filter(|(_, c)| *c <= 3);
+                let places = close.map(|(n, _)| self.words[n].clone());
+                out.extend(places.filter(|w| self.free(w) && !keeps(&self.text[w.clone()])));
             }
         }
         let key = plain(&r.mock);
-        if digit && r.kind != Kind::Date && key.chars().count() >= 3 && !self.context.visible.contains(&key) {
+        if digit
+            && r.kind != Kind::Date
+            && key.chars().count() >= 3
+            && !self.context.visible.contains(&key)
+            && self.plain.contains(&key)
+        {
             let numbers = NEAT_NUMBER.find_iter(self.text).map(|m| m.range());
             let tokens = self.text.split(char::is_whitespace).map(|t| {
                 let at = t.as_ptr() as usize - self.text.as_ptr() as usize;
@@ -1371,6 +1509,18 @@ pub fn likeness(source: &Source, translated: &Package) -> Result<f32, DocxError>
 }
 
 pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling]) -> Result<Restored, DocxError> {
+    restore_telling(source, translated, to, list, &|_| ())
+}
+
+/// The same for a person who waits: `tell` hears how much is done, in percent.
+pub fn restore_telling(
+    source: &Source,
+    translated: &Package,
+    to: Lang,
+    list: &[Spelling],
+    tell: &dyn Fn(usize),
+) -> Result<Restored, DocxError> {
+    let all = source.replacements.len().max(1);
     let mut translated = translated.clone();
     let mut sent = translated.paragraphs()?;
     let spelled: BTreeMap<(Kind, &str), &str> =
@@ -1439,7 +1589,9 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
     });
     let mut second = Vec::new();
     let mut placed = Vec::new();
-    for i in order {
+    tell(5);
+    for (n, i) in order.into_iter().enumerate() {
+        tell(5 + 15 * n / all);
         let r = &source.replacements[i];
         let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
         match place.get(&r.paragraph) {
@@ -1467,6 +1619,7 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
     // The translator may repeat a name or a number. The same mock always means the same original.
     let mut repeated = BTreeSet::new();
     for (i, r) in source.replacements.iter().enumerate().filter(|(_, r)| is_unique(r)) {
+        tell(20 + 35 * i / all);
         if repeated.insert((r.kind, r.original.as_str())) {
             let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
             for (t, s) in searches.iter_mut().enumerate() {
@@ -1482,11 +1635,16 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
     let finals: Vec<String> = searches.iter().map(|s| splice(s.text, s.edits.clone())).collect();
     let mut leftovers = leftovers(source.replacements, &finals);
     let mut distinct = BTreeSet::new();
-    for r in source.replacements.iter().filter(|r| distinct.insert((r.kind, r.mock.as_str()))) {
+    for (i, r) in source.replacements.iter().enumerate() {
+        tell(55 + 35 * i / all);
+        if !distinct.insert((r.kind, r.mock.as_str())) {
+            continue;
+        }
         leftovers.extend(searches.iter().flat_map(|s| s.remains(r)));
     }
     leftovers.sort();
     leftovers.dedup();
+    tell(90);
     let (file, mode) = if complete {
         let mut out = source.package.clone();
         let edits: Vec<ParagraphEdit> = pairs

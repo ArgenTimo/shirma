@@ -257,3 +257,24 @@ fn codes_cut_for_the_translator_come_back_as_they_were() {
     assert_eq!(r.mode, restore::Mode::Frame);
     assert_eq!(doc(&Package::read(&r.file).unwrap()), doc(&p));
 }
+
+#[test]
+fn a_waiting_person_hears_how_much_is_restored() {
+    let p = package("<w:p><w:r><w:t>Зуев Игорь, договор 482913</w:t></w:r></w:p><w:p><w:r><w:t>Лида</w:t></w:r></w:p>");
+    let ps = p.paragraphs().unwrap();
+    let mark = |i: usize, word: &str, kind| {
+        let at = ps[i].text.find(word).unwrap();
+        Finding { range: at..at + word.len(), kind }
+    };
+    let found = [
+        vec![mark(0, "Зуев Игорь", Kind::Person), mark(0, "482913", Kind::DocNumber)],
+        vec![mark(1, "Лида", Kind::City)],
+    ];
+    let h = hide::hide(&p, &ps, &found, 7).unwrap();
+    let sent = Package::read(&h.file).unwrap();
+    let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang: h.lang };
+    let heard = std::cell::RefCell::new(vec![]);
+    restore::restore_telling(&source, &sent, h.lang, &[], &|percent| heard.borrow_mut().push(percent)).unwrap();
+    let heard = heard.into_inner();
+    assert!(heard.is_sorted() && heard.first() == Some(&5) && heard.last() == Some(&90), "{heard:?}");
+}

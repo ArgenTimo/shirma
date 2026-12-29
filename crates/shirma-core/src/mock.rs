@@ -9,7 +9,7 @@ use crate::rules::{Kind, numerals, written_dates};
 use crate::xml::splice;
 use regex::Regex;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 /// A simple generator: picking words needs no cryptographic strength, but tests need repeatability.
@@ -335,8 +335,8 @@ plc inc corp gmbh srl spa snc sas s r l p a n c \
 drive close court square way place flat apt suite unit terrace quay";
 
 pub(crate) fn keeps(word: &str) -> bool {
-    let w = word.to_lowercase();
-    KEEP.split_whitespace().any(|k| k == w)
+    static ALL: LazyLock<HashSet<&str>> = LazyLock::new(|| KEEP.split_whitespace().collect());
+    ALL.contains(word.to_lowercase().as_str())
 }
 
 struct Words {

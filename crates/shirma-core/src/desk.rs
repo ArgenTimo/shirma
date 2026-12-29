@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -60,6 +60,8 @@ struct Shared {
     /// Edits that can be undone, and a translation waiting for review.
     history: Mutex<Vec<(String, Review)>>,
     translated: Mutex<Option<(String, Vec<u8>)>>,
+    /// How much of putting real data back is done, in percent.
+    finished: AtomicUsize,
 }
 
 /// The job the person is waiting for. A cancelled job is forgotten at once, even if the worker is still winding it down.
@@ -182,6 +184,7 @@ impl Desk {
             "spellings" => self.spellings(&text("id")),
             "spell" => self.spell(&text("id"), number("index"), &text("text")),
             "finish" => self.finish(&text("id")),
+            "finish_percent" => Ok(json!(self.shared.finished.load(Ordering::Relaxed))),
             "delete" => self.delete(&text("id")),
             _ => Err(texts::UNKNOWN_COMMAND.into()),
         }
@@ -474,6 +477,8 @@ impl Desk {
 
     fn finish(&self, id: &str) -> Answer {
         let _guard = lock(&self.shared.edit);
+        let tell = |percent| self.shared.finished.store(percent, Ordering::Relaxed);
+        tell(0);
         let mut case = self.case(id)?;
         let data = {
             let held = lock(&self.shared.translated);
@@ -487,7 +492,8 @@ impl Desk {
             return Err(texts::REVIEW_CHANGED.into());
         }
         let source = Source { package: &package, paragraphs: &ps, replacements: &case.replacements, lang: case.lang };
-        let r = restore::restore(&source, &sent, to, &list).map_err(|_| texts::NOT_RESTORED.to_string())?;
+        let r =
+            restore::restore_telling(&source, &sent, to, &list, &tell).map_err(|_| texts::NOT_RESTORED.to_string())?;
         let path = {
             let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
             self.write(&texts::translated_name(base), &r.file)?
