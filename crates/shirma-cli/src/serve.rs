@@ -57,6 +57,9 @@ fn answer(mut stream: TcpStream, desk: &Desk, ui: &Path, home: &Path, host: &str
             "/app.js" => ("app.js", "text/javascript; charset=utf-8"),
             "/texts.js" => ("texts.js", "text/javascript; charset=utf-8"),
             "/style.css" => ("style.css", "text/css; charset=utf-8"),
+            "/fonts/NotoSans-Regular.woff2" => ("fonts/NotoSans-Regular.woff2", "font/woff2"),
+            "/fonts/NotoSans-SemiBold.woff2" => ("fonts/NotoSans-SemiBold.woff2", "font/woff2"),
+            "/fonts/NotoSerif-Regular.woff2" => ("fonts/NotoSerif-Regular.woff2", "font/woff2"),
             _ => return reply(&mut stream, 404, "text/plain", b""),
         };
         return reply(&mut stream, 200, kind, &std::fs::read(ui.join(file))?);
