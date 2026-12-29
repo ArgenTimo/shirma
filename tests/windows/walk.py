@@ -24,7 +24,16 @@ def connect(p, limit=90):
             return page
         except Exception:
             time.sleep(1)
+    diagnose()
     raise SystemExit("окно не открылось")
+
+def diagnose():
+    """Что видно на экране и что запущено."""
+    from PIL import ImageGrab
+    ImageGrab.grab().save(shots / "screen.png")
+    ask = "Get-CimInstance Win32_Process | ? { $_.Name -match 'shirma|webview2|llama' } | % { $_.Name + ' ' + $_.CommandLine }"
+    ask += "; Get-NetTCPConnection -State Listen | ? LocalPort -eq 9222; Get-WinEvent -FilterHashtable @{LogName='Application'; Level=2} -MaxEvents 5 -EA 0 | % Message"
+    print(subprocess.run(["pwsh", "-c", ask], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout[:6000], flush=True)
 
 def text(path):
     d = Document(path)

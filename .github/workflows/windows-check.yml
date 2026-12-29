@@ -26,6 +26,9 @@ jobs:
             New-Item -ItemType Directory -Force "$home2\$($p[1])" | Out-Null
             Set-ItemProperty $key $p[0] "$home2\$($p[1])" -Type ExpandString
           }
+          $k = "HKCU:\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
+          New-Item -Force $k | Out-Null
+          Set-ItemProperty $k "shirma.exe" "--remote-debugging-port=9222"
           "HOME2=$home2" >> $env:GITHUB_ENV
           (Get-CimInstance Win32_OperatingSystem).Caption
           Get-Culture | Select-Object Name
@@ -45,7 +48,7 @@ jobs:
           New-Item -ItemType Directory -Force $d | Out-Null
           curl.exe -sSfL -o "$d\Qwen3.5-4B-Q4_K_M.gguf" "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
           if ((Get-FileHash "$d\Qwen3.5-4B-Q4_K_M.gguf").Hash -ne "00FE7986FF5F6B463E62455821146049DB6F9313603938A70800D1FB69EF11A4") { exit 1 }
-      - run: pip install -q playwright==1.* python-docx==1.*
+      - run: pip install -q playwright==1.* python-docx==1.* pillow
       - name: Весь путь в окне программы
         run: python tests/windows/walk.py
       - if: always()
