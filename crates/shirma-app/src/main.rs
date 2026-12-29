@@ -46,6 +46,9 @@ fn explain(e: UpdateError) -> String {
 
 #[tauri::command(async)]
 fn update_check(updater: State<'_, Updater>) -> Result<Value, String> {
+    if !cfg!(windows) {
+        return Err("Кнопка обновления работает только в Windows.".into());
+    }
     let found = updater.updates.check().map_err(explain)?;
     let answer = found.as_ref().map_or(Value::Null, |r| json!({"version": r.version, "notes": r.notes}));
     *updater.found.lock().unwrap_or_else(PoisonError::into_inner) = found;

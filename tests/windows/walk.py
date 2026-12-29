@@ -86,3 +86,14 @@ with sync_playwright() as p:
     for value in ["Ковалевич", "Мельникова", "2847561", "Барыкина", "BY86AKBB30120000751930000000"]:
         assert value in final, "данные не вернулись"
     say("данные вернулись, путь пройден")
+
+    # Тот же договор, но сканом: наклонён и с шумом.
+    scan = home / "Documents/Скан.pdf"
+    scan.write_bytes(pathlib.Path("tests/fixtures/synthetic/scan.pdf").read_bytes())
+    g.evaluate("p => { run(() => openDocument(p)) }", str(scan))
+    g.wait_for_selector(".sheet, #notice:not([hidden])", timeout=600000); g.screenshot(path=shots / "8.png")
+    assert g.locator(".sheet").count(), g.locator("#notice").inner_text()
+    seen = g.locator(".sheet").inner_text()
+    for value in ["Ковалевич", "2847561", "Барыкина", "BY86AKBB30120000751930000000"]:
+        assert value in seen, "скан прочитан с ошибкой: " + value
+    say("прочитан скан, закрашено", g.locator("mark:not(.Doubt)").count(), "сомнений", g.locator("mark.Doubt").count())

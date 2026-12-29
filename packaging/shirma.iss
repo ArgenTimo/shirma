@@ -47,7 +47,7 @@ ru.FinishedLabel=«Ширма» установлена. Её значок теп
 Source: "{#Stage}\shirma.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\llama\*"; DestDir: "{app}\llama"; Flags: ignoreversion
-Source: "{#Stage}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#Stage}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs
 #ifdef Model
 Source: "{#Model}"; DestDir: "{localappdata}\app.shirma.desktop\models"; Flags: ignoreversion nocompression
 #endif

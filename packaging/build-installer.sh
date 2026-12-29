@@ -17,9 +17,13 @@ for f in llama-server.exe llama-server-impl.dll llama-common.dll llama.dll mtmd.
 done
 cp "$LLAMA"/ggml-cpu-*.dll "$stage/llama/"
 cp "$root/models/pdfium-win/bin/pdfium.dll" "$stage/llama/"
+# Чтение сканов: ONNX Runtime и модели PP-OCR.
+unzip -qjo "$root/models/dl/onnxruntime-win-x64-1.32.0.zip" '*/lib/onnxruntime.dll' -d "$stage/llama/"
+unzip -qjo "$root/models/dl/onnxruntime-win-x64-1.32.0.zip" '*/LICENSE' '*/ThirdPartyNotices.txt' -d "$stage/licenses/onnxruntime"
+for f in lines.onnx letters.onnx letters.txt latin.onnx latin.txt; do cp "$root/models/ocr/$f" "$stage/llama/"; done
 cp "$root/models/pdfium-win/LICENSE" "$stage/licenses/PDFium.txt"
 cp "$LLAMA/LICENSE-LLVM-OpenMP" "$stage/licenses/"
-for f in msvcp140 vcruntime140 vcruntime140_1; do cp "$VCRT/$f.dll_amd64" "$stage/llama/$f.dll"; done
+for f in msvcp140 msvcp140_1 vcruntime140 vcruntime140_1; do cp "$VCRT/$f.dll_amd64" "$stage/llama/$f.dll"; done
 cp "$root"/packaging/licenses/* "$stage/licenses/"
 iscc=$(find "$WINEPREFIX" -iname ISCC.exe | head -1)
 mkdir -p "$root/target/installer"

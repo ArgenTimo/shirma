@@ -8,6 +8,7 @@ pub mod layout;
 pub mod llm;
 pub mod mock;
 pub mod numbering;
+pub mod ocr;
 mod orphan;
 pub mod pdf;
 pub mod restore;

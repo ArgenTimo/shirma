@@ -3,6 +3,7 @@
 //! Разбирает файл PDFium, отдельная библиотека рядом с программой. Сценарии внутри PDF она не выполняет.
 #![allow(unsafe_code)]
 
+use crate::ocr::{Picture, SCALE};
 use libloading::Library;
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::path::Path;
@@ -48,6 +49,8 @@ pub enum Quality {
     Scan,
     /// Буквы есть, но вместо них мусор.
     Broken,
+    /// Прочитано с картинки.
+    Seen,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -63,6 +66,8 @@ pub struct Page {
     pub quality: Quality,
 }
 
+/// Самая длинная сторона картинки страницы, в точках.
+const MAX_SIDE: f32 = 3400.0;
 const MAX_PAGES: i32 = 2000;
 const MAX_GLYPHS: usize = 20_000_000;
 const MAX_OBJECTS: usize = 200_000;
@@ -173,12 +178,20 @@ functions! {
     point = b"FPDFPathSegment_GetPoint": fn(Handle, *mut f32, *mut f32) -> c_int;
     segment_kind = b"FPDFPathSegment_GetType": fn(Handle) -> c_int;
     closes = b"FPDFPathSegment_GetClose": fn(Handle) -> c_int;
+    bitmap = b"FPDFBitmap_Create": fn(c_int, c_int, c_int) -> Handle;
+    fill = b"FPDFBitmap_FillRect": fn(Handle, c_int, c_int, c_int, c_int, c_ulong) -> c_int;
+    render = b"FPDF_RenderPageBitmap": fn(Handle, Handle, c_int, c_int, c_int, c_int, c_int, c_int);
+    buffer = b"FPDFBitmap_GetBuffer": fn(Handle) -> *mut c_void;
+    stride = b"FPDFBitmap_GetStride": fn(Handle) -> c_int;
+    close_bitmap = b"FPDFBitmap_Destroy": fn(Handle);
 }
 
-/// Все страницы по порядку. `progress` получает номер готовой страницы и их число; `false` прерывает чтение.
+/// Все страницы по порядку. `see` читает картинку страницы, на которой нет надёжного текста.
+/// `progress` получает номер готовой страницы и их число; `false` прерывает чтение.
 pub fn read(
     library: &Path,
     data: &[u8],
+    mut see: impl FnMut(&Picture, &mut Page),
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<Vec<Page>, PdfError> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -200,7 +213,7 @@ pub fn read(
             // 4 — пароль, 5 — неизвестная защита.
             Err(if matches!((api.error)(), 4 | 5) { PdfError::Password } else { PdfError::NotPdf })
         } else {
-            let pages = api.pages(document, &mut progress);
+            let pages = api.pages(document, &mut see, &mut progress);
             (api.close)(document);
             pages
         };
@@ -213,6 +226,7 @@ impl Api {
     unsafe fn pages(
         &self,
         document: Handle,
+        see: &mut impl FnMut(&Picture, &mut Page),
         progress: &mut impl FnMut(usize, usize) -> bool,
     ) -> Result<Vec<Page>, PdfError> {
         // SAFETY: указатели только что получены от PDFium и закрываются здесь же.
@@ -236,7 +250,12 @@ impl Api {
                         return Err(PdfError::NotPdf);
                     }
                 }
-                let result = self.one(page);
+                let mut result = self.one(page);
+                if result.quality != Quality::Text
+                    && let Some(picture) = self.picture(page)
+                {
+                    see(&picture, &mut result);
+                }
                 (self.close_page)(page);
                 left = left.checked_sub(result.glyphs.len()).ok_or(PdfError::TooLarge)?;
                 out.push(result);
@@ -245,6 +264,38 @@ impl Api {
                 }
             }
             if out.is_empty() { Err(PdfError::NotPdf) } else { Ok(out) }
+        }
+    }
+
+    /// Рисует страницу так, как её видит человек.
+    unsafe fn picture(&self, page: Handle) -> Option<Picture> {
+        // SAFETY: размеры буфера берём у самой PDFium, картинку закрываем до выхода.
+        unsafe {
+            let (width, height) = ((self.width)(page), (self.height)(page));
+            // Большой лист уменьшаем, чтобы не занять всю память; масштаб остаётся единым для `ocr`.
+            let k = (MAX_SIDE / width.max(height)).min(SCALE);
+            let (w, h) = ((width * k) as c_int, (height * k) as c_int);
+            if w < 8 || h < 8 {
+                return None;
+            }
+            let bitmap = (self.bitmap)(w, h, 0);
+            if bitmap.is_null() {
+                return None;
+            }
+            (self.fill)(bitmap, 0, 0, w, h, 0xFFFF_FFFF);
+            (self.render)(bitmap, page, 0, 0, w, h, 0, 1);
+            let (start, stride) = ((self.buffer)(bitmap).cast::<u8>(), (self.stride)(bitmap));
+            let (w, h, stride) = (w.unsigned_abs() as usize, h.unsigned_abs() as usize, stride.unsigned_abs() as usize);
+            let picture = (!start.is_null() && stride >= w * 4).then(|| {
+                let all = std::slice::from_raw_parts(start, stride * h);
+                let data = all
+                    .chunks_exact(stride)
+                    .flat_map(|row| row[..w * 4].as_chunks::<4>().0)
+                    .flat_map(|p| [p[0], p[1], p[2]]);
+                Picture { width: w, height: h, data: data.collect() }
+            });
+            (self.close_bitmap)(bitmap);
+            picture
         }
     }
 
@@ -531,6 +582,6 @@ mod tests {
 
     #[test]
     fn missing_library_is_reported() {
-        assert_eq!(read(Path::new("/нет/такой.so"), b"", |_, _| true).unwrap_err(), PdfError::NoLibrary);
+        assert_eq!(read(Path::new("/нет/такой.so"), b"", |_, _| (), |_, _| true).unwrap_err(), PdfError::NoLibrary);
     }
 }

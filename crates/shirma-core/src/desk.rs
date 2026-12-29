@@ -8,6 +8,7 @@ use crate::hide;
 use crate::lang::Lang;
 use crate::layout;
 use crate::llm::{Options, Server};
+use crate::ocr::{self, Eyes};
 use crate::pdf::{self, PdfError, Quality};
 use crate::restore::{self, Mode, Phrases, Source};
 use crate::rules::{Finding, Kind, overlaps};
@@ -244,7 +245,7 @@ impl Desk {
         let undo = lock(&self.shared.history).iter().any(|(h, _)| h == id);
         Ok(json!({
             "id": id, "title": case.title, "paragraphs": paragraphs, "undo": undo,
-            "doubts": r.doubts.len(), "unchecked": !r.unchecked.is_empty(),
+            "doubts": r.doubts.len(), "unchecked": !r.unchecked.is_empty(), "seen": case.seen,
         }))
     }
 
@@ -611,10 +612,10 @@ impl Worker {
         })?;
         // PDF сразу становится документом Word, дальше путь один и тот же.
         let pdf = data.starts_with(b"%PDF") || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        let data = if pdf { self.convert_pdf(&data)? } else { data };
+        let (data, seen) = if pdf { self.convert_pdf(&data)? } else { (data, vec![]) };
         let ps = Package::read(&data).and_then(|p| p.paragraphs()).map_err(|_| NOT_WORD.to_string())?;
         if ps.iter().all(|p| p.text.trim().is_empty()) {
-            return Err("В этом документе нет текста. Возможно, внутри картинка или скан: такие файлы программа пока не читает.".into());
+            return Err("В этом документе нет текста. Возможно, внутри только картинка. Сохраните документ как PDF и откройте его.".into());
         }
         self.awake()?;
         let shared = Arc::clone(&self.shared);
@@ -638,6 +639,7 @@ impl Worker {
             title: path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             lang: Lang::detect(&whole),
             review: Review { findings: d.findings, doubts: d.doubts, unchecked: d.unchecked_pages },
+            seen,
             replacements: vec![],
             spellings: None,
             masked: None,
@@ -646,8 +648,18 @@ impl Worker {
         self.vault.add(&case, &data).map_err(|_| NOT_SAVED.to_string())
     }
 
-    fn convert_pdf(&self, data: &[u8]) -> Result<Vec<u8>, String> {
-        let pages = pdf::read(&self.pdfium, data, |page, pages| {
+    /// Документ Word и номера страниц, прочитанных с картинки.
+    fn convert_pdf(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<usize>), String> {
+        let mut eyes = None;
+        let mut blurred = false;
+        let see = |picture: &ocr::Picture, page: &mut pdf::Page| {
+            // Распознавание загружаем, только если встретился скан.
+            let eyes = eyes.get_or_insert_with(|| Eyes::open(self.pdfium.parent().unwrap_or(Path::new(""))));
+            if let Some(sure) = eyes.as_mut().and_then(|e| e.read(picture, page)) {
+                blurred |= !page.glyphs.is_empty() && sure < ocr::CLEAR;
+            }
+        };
+        let pages = pdf::read(&self.pdfium, data, see, |page, pages| {
             self.step("reading", page, pages);
             !self.shared.cancel.load(Ordering::Relaxed)
         })
@@ -664,17 +676,23 @@ impl Worker {
         let bad: Vec<String> = pages
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.quality != Quality::Text)
+            .filter(|(_, p)| matches!(p.quality, Quality::Scan | Quality::Broken))
             .map(|(i, _)| (i + 1).to_string())
             .collect();
         if !bad.is_empty() {
             let shown =
                 if bad.len() > 12 { format!("{} и другие", bad[..12].join(", ")) } else { bad.join(", ") };
             return Err(format!(
-                "В этом PDF есть страницы без текста, это скан или картинка: {shown}. Сканы программа пока не читает."
+                "Эти страницы не получилось прочитать: {shown}. Установите «Ширму» заново или попробуйте другой скан."
             ));
         }
-        layout::document(&pages).write().map_err(|_| NOT_SAVED.to_string())
+        if blurred && pages.iter().all(|p| p.quality == Quality::Seen) && pages.iter().all(|p| p.glyphs.len() < 20) {
+            return Err(
+                "На этом скане почти ничего не разобрать. Отсканируйте документ ещё раз, крупнее и ровнее.".into()
+            );
+        }
+        let seen = pages.iter().enumerate().filter(|(_, p)| p.quality == Quality::Seen).map(|(i, _)| i + 1).collect();
+        Ok((layout::document(&pages).write().map_err(|_| NOT_SAVED.to_string())?, seen))
     }
 
     /// Узнаёт, от какого документа этот перевод, и готовит таблицу написаний.

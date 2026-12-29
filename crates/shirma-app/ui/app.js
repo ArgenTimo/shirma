@@ -162,6 +162,7 @@ function drawReview(r, fresh) {
   sheet.addEventListener("keyup", e => { if (e.shiftKey || e.key === "Shift") selectionBubble(act); });
 
   const side = el("div", { className: "scroll" });
+  if (r.seen.length) side.append(el("div", { className: "box" }, el("h2", { textContent: T.seenTitle }), el("p", { textContent: T.seenHelp })));
   if (r.unchecked) side.append(el("div", { className: "box" }, el("h2", { textContent: T.uncheckedTitle }), el("p", { textContent: T.uncheckedHelp }), button(T.checked, "plain", () => act("checked"))));
   if (r.doubts) side.append(el("div", { className: "box" }, el("h2", { textContent: T.doubts(r.doubts) }), el("p", { textContent: T.doubtsHelp }), el("div", { className: "row" }, button(T.next, "plain", nextDoubt), button(T.keepAll, "link", () => act("keep_all")))));
   side.append(el("h2", { textContent: groups.size ? T.list : T.nothing }));

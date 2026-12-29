@@ -5,7 +5,8 @@ mod serve;
 
 use shirma_core::docx::{Package, Paragraph};
 use shirma_core::layout;
-use shirma_core::pdf::{self, Quality};
+use shirma_core::ocr::{Eyes, Picture};
+use shirma_core::pdf::{self, Page, Quality};
 use shirma_core::vault::{Case, Review, Vault};
 use shirma_core::{detect, hide, llm, restore, rules::Kind};
 use std::collections::BTreeMap;
@@ -56,14 +57,21 @@ fn main() -> ExitCode {
 fn pdf_to_word(input: &str, output: &str) -> Result<()> {
     let library = std::env::var("SHIRMA_PDFIUM").map_err(|_| "не задана переменная SHIRMA_PDFIUM")?;
     let started = Instant::now();
-    let pages = pdf::read(Path::new(&library), &std::fs::read(input)?, |_, _| true)
+    let mut eyes = Eyes::open(Path::new(&library).parent().unwrap_or(Path::new("")));
+    let mut sure = Vec::new();
+    let see = |picture: &Picture, page: &mut Page| sure.extend(eyes.as_mut().and_then(|e| e.read(picture, page)));
+    let pages = pdf::read(Path::new(&library), &std::fs::read(input)?, see, |_, _| true)
         .map_err(|e| format!("PDF не прочитан: {e:?}"))?;
     let glyphs: usize = pages.iter().map(|p| p.glyphs.len()).sum();
-    let bad: Vec<usize> =
-        pages.iter().enumerate().filter(|(_, p)| p.quality != Quality::Text).map(|(i, _)| i + 1).collect();
+    let bad: Vec<usize> = pages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches!(p.quality, Quality::Scan | Quality::Broken))
+        .map(|(i, _)| i + 1)
+        .collect();
     let package = layout::document(&pages);
     let kept: usize = package.paragraphs()?.iter().flat_map(|p| p.text.chars()).filter(|c| !c.is_whitespace()).count();
-    println!("страниц: {}, без надёжного текста: {bad:?}", pages.len());
+    println!("страниц: {}, без надёжного текста: {bad:?}, уверенность в сканах: {sure:.2?}", pages.len());
     println!("букв в PDF: {glyphs}, в Word: {kept}, время: {:.2} с", started.elapsed().as_secs_f32());
     std::fs::write(output, package.write()?)?;
     Ok(())
@@ -124,6 +132,7 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
         title,
         lang: h.lang,
         replacements: h.replacements,
+        seen: vec![],
         spellings: None,
         review: Review::default(),
         masked: None,

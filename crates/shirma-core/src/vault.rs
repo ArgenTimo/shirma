@@ -59,6 +59,9 @@ pub struct Case {
     pub spellings: Option<(Lang, Vec<Spelling>)>,
     #[serde(default)]
     pub review: Review,
+    /// Страницы, прочитанные с картинки: в них возможны ошибки в буквах и цифрах.
+    #[serde(default)]
+    pub seen: Vec<usize>,
     /// Файл с выдуманными данными и готовый перевод.
     #[serde(default)]
     pub masked: Option<PathBuf>,
@@ -277,6 +280,7 @@ mod tests {
             title: "договор.docx".into(),
             lang: Lang::Ru,
             replacements: vec![r],
+            seen: vec![],
             spellings: None,
             review: Review::default(),
             masked: None,
