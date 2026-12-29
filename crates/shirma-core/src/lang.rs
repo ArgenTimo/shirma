@@ -1,0 +1,667 @@
+//! Языки: определение, даты, транслитерация и сравнение имён в разных написаниях.
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use std::sync::LazyLock;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Lang {
+    Be,
+    Ru,
+    Uk,
+    En,
+    It,
+}
+
+pub const LANGS: [Lang; 5] = [Lang::Be, Lang::Ru, Lang::Uk, Lang::En, Lang::It];
+
+impl Lang {
+    /// Место языка в таблицах be, ru, uk, en, it.
+    pub fn column(self) -> usize {
+        match self {
+            Self::Be => 0,
+            Self::Ru => 1,
+            Self::Uk => 2,
+            Self::En => 3,
+            Self::It => 4,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Be => "be",
+            Self::Ru => "ru",
+            Self::Uk => "uk",
+            Self::En => "en",
+            Self::It => "it",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        LANGS.into_iter().find(|l| l.code() == code)
+    }
+
+    pub fn is_slavic(self) -> bool {
+        matches!(self, Self::Be | Self::Ru | Self::Uk)
+    }
+
+    /// Язык по буквам и частым словам.
+    pub fn detect(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let count = |chars: &[char]| lower.chars().filter(|c| chars.contains(c)).count();
+        let cyrillic = lower.chars().filter(|c| is_cyrillic(*c)).count();
+        let latin = lower.chars().filter(char::is_ascii_alphabetic).count();
+        if cyrillic > latin {
+            let be = count(&['ў']) * 3 + count(&['ы', 'э']);
+            let uk = count(&['ї', 'є', 'ґ']) * 3 + count(&['и', 'щ']);
+            let i = count(&['і']);
+            return match (i * 50 > cyrillic, be > uk) {
+                (false, _) => Self::Ru,
+                (true, true) => Self::Be,
+                (true, false) => Self::Uk,
+            };
+        }
+        let hits = |list: &[&str]| lower.split(|c: char| !c.is_alphabetic()).filter(|w| list.contains(w)).count();
+        let it = hits(&["di", "il", "la", "che", "del", "della", "e", "per", "con", "nel", "un", "una", "dal", "le"]);
+        let en = hits(&["the", "of", "and", "to", "in", "is", "by", "for", "on", "with", "or", "shall", "this", "a"]);
+        if it > en { Self::It } else { Self::En }
+    }
+}
+
+pub fn is_cyrillic(c: char) -> bool {
+    ('\u{400}'..='\u{52f}').contains(&c)
+}
+
+// ---------------------------------------------------------------- даты
+
+/// Месяцы: именительный и родительный падеж. Где формы совпадают, строка повторяется.
+const MONTHS: [(Lang, [(&str, &str); 12]); 5] = [
+    (
+        Lang::Ru,
+        [
+            ("январь", "января"),
+            ("февраль", "февраля"),
+            ("март", "марта"),
+            ("апрель", "апреля"),
+            ("май", "мая"),
+            ("июнь", "июня"),
+            ("июль", "июля"),
+            ("август", "августа"),
+            ("сентябрь", "сентября"),
+            ("октябрь", "октября"),
+            ("ноябрь", "ноября"),
+            ("декабрь", "декабря"),
+        ],
+    ),
+    (
+        Lang::Be,
+        [
+            ("студзень", "студзеня"),
+            ("люты", "лютага"),
+            ("сакавік", "сакавіка"),
+            ("красавік", "красавіка"),
+            ("май", "мая"),
+            ("чэрвень", "чэрвеня"),
+            ("ліпень", "ліпеня"),
+            ("жнівень", "жніўня"),
+            ("верасень", "верасня"),
+            ("кастрычнік", "кастрычніка"),
+            ("лістапад", "лістапада"),
+            ("снежань", "снежня"),
+        ],
+    ),
+    (
+        Lang::Uk,
+        [
+            ("січень", "січня"),
+            ("лютий", "лютого"),
+            ("березень", "березня"),
+            ("квітень", "квітня"),
+            ("травень", "травня"),
+            ("червень", "червня"),
+            ("липень", "липня"),
+            ("серпень", "серпня"),
+            ("вересень", "вересня"),
+            ("жовтень", "жовтня"),
+            ("листопад", "листопада"),
+            ("грудень", "грудня"),
+        ],
+    ),
+    (
+        Lang::En,
+        [
+            ("January", "January"),
+            ("February", "February"),
+            ("March", "March"),
+            ("April", "April"),
+            ("May", "May"),
+            ("June", "June"),
+            ("July", "July"),
+            ("August", "August"),
+            ("September", "September"),
+            ("October", "October"),
+            ("November", "November"),
+            ("December", "December"),
+        ],
+    ),
+    (
+        Lang::It,
+        [
+            ("gennaio", "gennaio"),
+            ("febbraio", "febbraio"),
+            ("marzo", "marzo"),
+            ("aprile", "aprile"),
+            ("maggio", "maggio"),
+            ("giugno", "giugno"),
+            ("luglio", "luglio"),
+            ("agosto", "agosto"),
+            ("settembre", "settembre"),
+            ("ottobre", "ottobre"),
+            ("novembre", "novembre"),
+            ("dicembre", "dicembre"),
+        ],
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Date {
+    pub year: Option<i32>,
+    pub month: u32,
+    pub day: Option<u32>,
+}
+
+impl Date {
+    /// Сдвиг на число дней. Неизвестные части остаются неизвестными.
+    pub fn shift(self, days: i64) -> Self {
+        let n = days_from_civil(self.year.unwrap_or(2023), self.month, self.day.unwrap_or(15)) + days;
+        let (y, m, d) = civil_from_days(n);
+        Self { year: self.year.map(|_| y), month: m, day: self.day.map(|_| d) }
+    }
+
+    fn valid(self) -> bool {
+        (1..=12).contains(&self.month) && self.day.is_none_or(|d| (1..=31).contains(&d))
+    }
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from((m + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    ((yoe + era * 400 + i64::from(m <= 2)) as i32, m, d)
+}
+
+/// Слово «года» в конце вместе с пробелом перед ним.
+pub fn year_word(text: &str) -> Option<&str> {
+    let (head, last) = text.trim_end().rsplit_once(char::is_whitespace)?;
+    ["года", "году", "год", "року", "рік", "годзе", "г.", "р."].contains(&last).then(|| &text[head.len()..])
+}
+
+/// Дата обычной записью: «12 марта 2023».
+pub fn plain_date(date: Date, lang: Lang) -> String {
+    let months = MONTHS.iter().find(|(l, _)| *l == lang).map_or(&MONTHS[0].1, |(_, m)| m);
+    let month = months[(date.month as usize).clamp(1, 12) - 1].1;
+    let mut out = date.day.map_or_else(String::new, |d| format!("{d} "));
+    out.push_str(month);
+    if let Some(y) = date.year {
+        out.push_str(&format!(" {y}"));
+    }
+    out
+}
+
+/// Дата в тексте вместе с местами её частей: так можно поменять значение, сохранив вид записи.
+#[derive(Debug, Clone)]
+pub struct DateSpot {
+    pub range: Range<usize>,
+    pub date: Date,
+    day: Option<Range<usize>>,
+    month: Range<usize>,
+    year: Option<Range<usize>>,
+    word: Option<(Lang, bool)>,
+}
+
+static DATE_WORDS: LazyLock<(Regex, Regex, Regex)> = LazyLock::new(|| {
+    let mut names: Vec<&str> = MONTHS.iter().flat_map(|(_, m)| m.iter().flat_map(|(a, b)| [*a, *b])).collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    let m = names.join("|");
+    let re = |p: String| Regex::new(&p).expect("верное правило");
+    (
+        re(format!(
+            r"(?i)\b(?P<d>\d{{1,2}})(?:-?(?:го|е|st|nd|rd|th)|º|°)?[»”\x22]?\s+(?:of\s+|di\s+)?(?P<m>{m})\b(?:[,.]?\s+(?:del\s+)?(?P<y>\d{{4}}))?"
+        )),
+        re(format!(r"(?i)\b(?P<m>{m})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?P<y>\d{{4}}))\b")),
+        re(format!(r"(?i)\b(?P<m>{m})\s+(?P<y>\d{{4}})\b")),
+    )
+});
+static DATE_DMY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?P<d>\d{1,2})[./-](?P<m>\d{1,2})[./-](?P<y>\d{4}|\d{2})\b").expect("верное правило")
+});
+static DATE_YMD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})\b").expect("верное правило"));
+
+pub fn dates(text: &str) -> Vec<DateSpot> {
+    let mut out: Vec<DateSpot> = Vec::new();
+    for rule in [&DATE_WORDS.0, &DATE_WORDS.1, &DATE_WORDS.2, &*DATE_YMD, &*DATE_DMY] {
+        for c in rule.captures_iter(text) {
+            let range = c.get(0).expect("совпадение есть").range();
+            if out.iter().any(|o| o.range.start < range.end && range.start < o.range.end) {
+                continue;
+            }
+            let get = |n: &str| c.name(n).map(|m| m.range());
+            let num = |r: &Range<usize>| text[r.clone()].parse::<i32>().ok();
+            let (Some(month_at), day_at, year_at) = (get("m"), get("d"), get("y")) else {
+                continue;
+            };
+            let word = month_word(&text[month_at.clone()]);
+            let month = word.map(|w| w.2).or_else(|| num(&month_at).map(|n| n as u32));
+            let year = year_at.as_ref().and_then(num).map(|y| match y {
+                0..=39 => 2000 + y,
+                40..=99 => 1900 + y,
+                y => y,
+            });
+            let date = Date { year, month: month.unwrap_or(0), day: day_at.as_ref().and_then(num).map(|d| d as u32) };
+            if date.valid() {
+                out.push(DateSpot {
+                    range,
+                    date,
+                    day: day_at,
+                    month: month_at,
+                    year: year_at,
+                    word: word.map(|w| (w.0, w.1)),
+                });
+            }
+        }
+    }
+    out.sort_by_key(|d| d.range.start);
+    out
+}
+
+fn month_word_in(word: &str, lang: Lang) -> Option<u32> {
+    let w = word.to_lowercase();
+    let months = &MONTHS.iter().find(|(l, _)| *l == lang)?.1;
+    months.iter().position(|(a, b)| a.to_lowercase() == w || b.to_lowercase() == w).map(|i| i as u32 + 1)
+}
+
+/// Язык, родительный ли падеж, номер месяца.
+fn month_word(word: &str) -> Option<(Lang, bool, u32)> {
+    let w = word.to_lowercase();
+    for (lang, months) in &MONTHS {
+        for (i, (nominative, genitive)) in months.iter().enumerate() {
+            if w == genitive.to_lowercase() {
+                return Some((*lang, true, i as u32 + 1));
+            }
+            if w == *nominative {
+                return Some((*lang, false, i as u32 + 1));
+            }
+        }
+    }
+    None
+}
+
+impl DateSpot {
+    /// Замены внутри текста, чтобы на этом месте стояла другая дата в том же виде.
+    pub fn edits(&self, text: &str, new: Date, lang: Lang) -> Vec<(Range<usize>, String)> {
+        let same_width = |r: &Range<usize>, n: u32| {
+            if text[r.clone()].starts_with('0') || (r.len() == 2 && self.word.is_none()) {
+                format!("{n:02}")
+            } else {
+                n.to_string()
+            }
+        };
+        let mut out = Vec::new();
+        if let (Some(r), Some(d)) = (&self.day, new.day) {
+            out.push((r.clone(), same_width(r, d)));
+        }
+        let month = match self.word {
+            Some((guess, genitive)) => {
+                // «Мая» есть и в русском, и в белорусском: решает язык документа.
+                let here = month_word_in(&text[self.month.clone()], lang).is_some();
+                let lang = if here { lang } else { guess };
+                let table = &MONTHS.iter().find(|(l, _)| *l == lang).expect("язык из таблицы").1;
+                let pair = table[new.month as usize - 1];
+                like_case(&text[self.month.clone()], if genitive { pair.1 } else { pair.0 })
+            }
+            None => same_width(&self.month, new.month),
+        };
+        out.push((self.month.clone(), month));
+        if let (Some(r), Some(y)) = (&self.year, new.year) {
+            out.push((r.clone(), if r.len() == 2 { format!("{:02}", y.rem_euclid(100)) } else { y.to_string() }));
+        }
+        out
+    }
+}
+
+/// Повторяет вид букв образца: ВСЕ ЗАГЛАВНЫЕ, С заглавной или строчные.
+pub fn like_case(sample: &str, word: &str) -> String {
+    let mut letters = sample.chars().filter(|c| c.is_alphabetic());
+    let first_upper = letters.next().is_some_and(char::is_uppercase);
+    let mut rest = letters.peekable();
+    let all_upper = first_upper && rest.peek().is_some() && rest.all(char::is_uppercase);
+    if all_upper {
+        return word.to_uppercase();
+    }
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(c) if first_upper => c.to_uppercase().chain(chars).collect(),
+        Some(c) => c.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------- написание латиницей
+
+/// Транслитерация, как в паспортах: русская ИКАО, белорусская и украинская своя.
+pub fn to_latin(text: &str, lang: Lang) -> String {
+    let mut out = String::new();
+    let mut word_start = true;
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let after_vowel = i > 0 && "аеёиоуыэюяіїє".contains(chars[i - 1].to_lowercase().next().unwrap_or(' '));
+        let s: &str = match (lower, lang) {
+            ('а', _) => "a",
+            ('б', _) => "b",
+            ('в', _) => "v",
+            ('г', Lang::Ru) => "g",
+            ('г', Lang::Uk) if i > 0 && matches!(chars[i - 1], 'з' | 'З') => "gh",
+            ('г', _) => "h",
+            ('ґ', _) => "g",
+            ('д', _) => "d",
+            ('е', Lang::Be) if word_start || after_vowel => "ye",
+            ('е', Lang::Be) => "e",
+            ('е', _) => "e",
+            ('ё', Lang::Be) => "io",
+            ('ё', _) => "e",
+            ('є', _) if word_start => "ye",
+            ('є', _) => "ie",
+            ('ж', _) => "zh",
+            ('з', _) => "z",
+            ('и', Lang::Uk) => "y",
+            ('и' | 'і', _) => "i",
+            ('ї', _) if word_start => "yi",
+            ('ї', _) => "i",
+            ('й', Lang::Uk) if word_start => "y",
+            ('й', _) => "i",
+            ('к', _) => "k",
+            ('л', _) => "l",
+            ('м', _) => "m",
+            ('н', _) => "n",
+            ('о', _) => "o",
+            ('п', _) => "p",
+            ('р', _) => "r",
+            ('с', _) => "s",
+            ('т', _) => "t",
+            ('у' | 'ў', _) => "u",
+            ('ф', _) => "f",
+            ('х', _) => "kh",
+            ('ц', _) => "ts",
+            ('ч', _) => "ch",
+            ('ш', _) => "sh",
+            ('щ', _) => "shch",
+            ('ъ', _) => "ie",
+            ('ы', _) => "y",
+            ('ь' | '\'' | '’' | 'ʼ', _) => "",
+            ('э', _) => "e",
+            ('ю', Lang::Uk) if word_start => "yu",
+            ('я', Lang::Uk) if word_start => "ya",
+            ('ю', _) => "iu",
+            ('я', _) => "ia",
+            _ => {
+                out.push(c);
+                word_start = !c.is_alphabetic();
+                continue;
+            }
+        };
+        word_start = false;
+        if c.is_uppercase() {
+            let next_upper = chars.get(i + 1).is_some_and(|n| n.is_uppercase());
+            let mut it = s.chars();
+            if let Some(f) = it.next() {
+                out.extend(f.to_uppercase());
+                if next_upper {
+                    out.extend(it.flat_map(char::to_uppercase));
+                } else {
+                    out.extend(it);
+                }
+            }
+        } else {
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+/// Приблизительная запись латинского имени кириллицей. Человек её всегда проверяет.
+pub fn to_cyrillic(text: &str, lang: Lang) -> String {
+    let i = if lang == Lang::Ru { "и" } else { "і" };
+    let pairs: [(&str, &str); 44] = [
+        ("shch", "щ"),
+        ("sch", "ш"),
+        ("sh", "ш"),
+        ("ch", "ч"),
+        ("zh", "ж"),
+        ("kh", "х"),
+        ("ts", "ц"),
+        ("ph", "ф"),
+        ("th", "т"),
+        ("ck", "к"),
+        ("gli", "ли"),
+        ("gn", "нь"),
+        ("gh", "г"),
+        ("yu", "ю"),
+        ("ya", "я"),
+        ("iu", "ю"),
+        ("ia", "ия"),
+        ("oo", "у"),
+        ("ee", "и"),
+        ("a", "а"),
+        ("b", "б"),
+        ("c", "к"),
+        ("d", "д"),
+        ("e", "е"),
+        ("f", "ф"),
+        ("g", "г"),
+        ("h", "х"),
+        ("i", "и"),
+        ("j", "дж"),
+        ("k", "к"),
+        ("l", "л"),
+        ("m", "м"),
+        ("n", "н"),
+        ("o", "о"),
+        ("p", "п"),
+        ("q", "к"),
+        ("r", "р"),
+        ("s", "с"),
+        ("t", "т"),
+        ("u", "у"),
+        ("v", "в"),
+        ("w", "в"),
+        ("x", "кс"),
+        ("z", "з"),
+    ];
+    let mut out = String::new();
+    for part in split_words(text) {
+        let sample = part;
+        let mut rest: String = part.to_lowercase().chars().map(plain_latin).collect();
+        let mut word = String::new();
+        while !rest.is_empty() {
+            if let Some((from, to)) = pairs.iter().find(|(f, _)| rest.starts_with(f)) {
+                word.push_str(&to.replace('и', i));
+                rest.drain(..from.len());
+            } else {
+                let c = rest.remove(0);
+                match c {
+                    'y' if word.is_empty() => word.push('й'),
+                    'y' => word.push_str(i),
+                    c => word.push(c),
+                }
+            }
+        }
+        out.push_str(&if sample.chars().any(char::is_alphabetic) { like_case(sample, &word) } else { word });
+    }
+    out
+}
+
+fn split_words(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev = None;
+    for (i, c) in text.char_indices() {
+        if prev.is_some_and(|p: bool| p != c.is_alphabetic()) {
+            out.push(&text[start..i]);
+            start = i;
+        }
+        prev = Some(c.is_alphabetic());
+    }
+    out.push(&text[start..]);
+    out
+}
+
+fn plain_latin(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ä' | 'ą' => 'a',
+        'è' | 'é' | 'ê' | 'ë' | 'ė' | 'ę' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'ŭ' => 'u',
+        'ł' => 'l',
+        'ń' | 'ñ' => 'n',
+        'ś' => 's',
+        'ź' | 'ż' => 'z',
+        'ć' => 'c',
+        c => c,
+    }
+}
+
+/// Костяк слова из согласных: одинаков у «Ковалёвой», «Kovaleva», «Kavaliova».
+pub fn skeleton(word: &str) -> String {
+    let lower: String = word.to_lowercase();
+    let latin = if lower.chars().any(is_cyrillic) { to_latin(&lower, Lang::Ru) } else { lower };
+    let latin = latin.replace('š', "sh").replace('č', "ch").replace('ž', "zh");
+    let latin: String = latin.chars().map(plain_latin).collect();
+    // Порядок важен: длинные сочетания раньше.
+    let steps = [
+        ("shch", "s"),
+        ("sch", "s"),
+        ("sh", "s"),
+        ("sc", "sk"),
+        ("zh", "z"),
+        ("tch", "c"),
+        ("ch", "c"),
+        ("kh", "h"),
+        ("ph", "f"),
+        ("ts", "c"),
+        ("tz", "c"),
+        ("ck", "k"),
+        ("dz", "d"),
+        ("x", "ks"),
+        ("w", "v"),
+        ("q", "k"),
+        ("g", "h"),
+    ];
+    let mut s = latin;
+    for (from, to) in steps {
+        s = s.replace(from, to);
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        // У первой гласной важно, что она есть, а не какая.
+        let c = match c {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'j' if out.is_empty() => 'a',
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'j' => continue,
+            // «Elisa» по-русски «Элиза».
+            'z' => 's',
+            c if c.is_alphanumeric() => c,
+            _ => continue,
+        };
+        if !out.ends_with(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = prev + usize::from(ca != *cb);
+            prev = row[j + 1];
+            row[j + 1] = cost.min(row[j] + 1).min(prev + 1);
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xml::splice;
+
+    #[test]
+    fn languages_of_the_corpus_are_recognised() {
+        for raw in [
+            include_str!("../../../tests/fixtures/synthetic/corpus.json"),
+            include_str!("../../../tests/fixtures/synthetic/control.json"),
+        ] {
+            let docs: std::collections::BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+            for (code, text) in docs {
+                assert_eq!(Lang::detect(&text).code(), code);
+            }
+        }
+    }
+
+    #[test]
+    fn dates_move_and_keep_their_look() {
+        let moved = |t: &str| {
+            let d = dates(t);
+            assert_eq!(d.len(), 1, "{t}");
+            splice(t, d[0].edits(t, d[0].date.shift(20), Lang::detect(t)))
+        };
+        assert_eq!(moved("от 14 марта 2024 года"), "от 3 апреля 2024 года");
+        assert_eq!(moved("03.07.1981"), "23.07.1981");
+        assert_eq!(moved("il 9 giugno 1974,"), "il 29 giugno 1974,");
+        assert_eq!(moved("December 20, 2023"), "January 9, 2024");
+        assert_eq!(moved("22 лістапада 1990"), "12 снежня 1990");
+        assert_eq!(moved("2024-02-28"), "2024-03-19");
+        assert_eq!(moved("ЛЮТИЙ 2025"), "БЕРЕЗЕНЬ 2025");
+        assert!(dates("пункт 45.99.12").is_empty());
+    }
+
+    #[test]
+    fn skeleton_joins_spellings_and_separates_names() {
+        for (a, b) in
+            [("Ковалёв", "Kovalev"), ("Мельникова", "Melnikava"), ("Гриценко", "Hrytsenko"), ("Шульга", "Shulga")]
+        {
+            assert_eq!(skeleton(a), skeleton(b), "{a} {b}");
+        }
+        assert_ne!(skeleton("Дубров"), skeleton("Ветров"));
+    }
+
+    #[test]
+    fn passport_spelling() {
+        assert_eq!(to_latin("Вольга Мельнікава", Lang::Be), "Volha Melnikava");
+        assert_eq!(to_latin("Юрій Гриценко", Lang::Uk), "Yurii Hrytsenko");
+        assert_eq!(to_latin("ЩУКИН Артём", Lang::Ru), "SHCHUKIN Artem");
+        assert_eq!(to_cyrillic("Marco Rossi", Lang::Ru), "Марко Росси");
+    }
+}

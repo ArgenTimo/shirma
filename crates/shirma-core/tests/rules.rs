@@ -1,0 +1,211 @@
+#![allow(clippy::single_range_in_vec_init)]
+use shirma_core::rules::{Kind, column_numbers, find, written_dates};
+
+fn hits(text: &str) -> Vec<(Kind, &str)> {
+    find(text).into_iter().map(|f| (f.kind, &text[f.range])).collect()
+}
+
+/// Текст после скрытия: удобно видеть, что осталось.
+fn left(text: &str) -> String {
+    let mut out = text.to_string();
+    for f in find(text).into_iter().rev() {
+        out.replace_range(f.range, "#");
+    }
+    out
+}
+
+/// Разметка вида [[ТИП|текст]] → текст и места.
+type Gold = Vec<(String, std::ops::Range<usize>)>;
+
+fn corpus() -> Vec<(String, Gold)> {
+    let raw = include_str!("../../../tests/fixtures/synthetic/corpus.json");
+    let docs: std::collections::BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+    docs.into_values()
+        .flat_map(|d| d.lines().map(str::to_string).collect::<Vec<_>>())
+        .map(|line| {
+            let (mut text, mut gold, mut rest) = (String::new(), vec![], line.as_str());
+            while let Some(i) = rest.find("[[") {
+                text.push_str(&rest[..i]);
+                let end = rest.find("]]").unwrap();
+                let (kind, value) = rest[i + 2..end].split_once('|').unwrap();
+                gold.push((kind.to_string(), text.len()..text.len() + value.len()));
+                text.push_str(value);
+                rest = &rest[end + 2..];
+            }
+            text.push_str(rest);
+            (text, gold)
+        })
+        .collect()
+}
+
+#[test]
+fn every_exact_number_in_the_corpus_is_covered_completely() {
+    let mut missed = vec![];
+    for (text, gold) in corpus() {
+        let found = find(&text);
+        for (kind, r) in gold {
+            if !["ACCOUNT", "DOCNUM", "PHONE", "EMAIL", "NUMBER"].contains(&kind.as_str()) {
+                continue;
+            }
+            let hidden = |i: usize| found.iter().any(|f| f.range.contains(&i));
+            if !text[r.clone()].char_indices().all(|(i, c)| !c.is_alphanumeric() || hidden(r.start + i)) {
+                missed.push(text[r].to_string());
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn no_digit_survives_except_structure() {
+    for (text, _) in corpus() {
+        let rest = left(&text);
+        let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
+        assert!(digits.len() <= 1, "{rest}");
+    }
+}
+
+#[test]
+fn laws_stay_but_contracts_and_court_papers_do_not() {
+    for keep in [
+        "to Enactment of the Ministry of Taxes and Duties of the Republic of Belarus No. 14 dated 26.04.2013",
+        "согласно Постановлению Министерства по налогам и сборам от 26.04.2013 № 14",
+        "Закон Республики Беларусь от 05.07.2004 № 300-З",
+        "Закон України від 02.07.2015 № 580-VIII",
+        "ai sensi della legge 27 luglio 1978, n. 392",
+        "il D.Lgs. 196/2003 e",
+        "under the Data Protection Act 2018",
+        "Regulation (EU) 2016/679",
+        "в силу ст. 14 и п. 3.2 договора",
+    ] {
+        assert_eq!(left(keep), keep);
+    }
+    for hide in [
+        "Договор № 45/7 от 12.03.2024",
+        "Постановление судебного пристава № 881 от 12.03.2024",
+        "Приказ № 17-к от 01.02.2023",
+        "Sentenza n. 1204/2022",
+        "Указанная сумма на счёт № 40817 от 12.03.2024",
+        "Законный представитель Иванов, паспорт № 2847561",
+        "Закон соблюдён, договор с Петровым № 45 от 12.03.2024",
+        "Resolution of the Ministry of Justice on passport No. 45 dated 12.03.2024",
+        "Приказ Министерства юстиции по доверенности № 45 от 12.03.2024",
+        "Order of the Ministry of Finance and Smith Farm lease agreement No. 45 dated 12.03.2024",
+        "Resolution of the Ministry of Justice under contract No. 45 dated 12.03.2024",
+        "Приказ Министерства, Иванов, договор № 45 от 12.03.2024",
+        "Приказ директора ООО № 17 от 01.02.2023",
+    ] {
+        assert!(!left(hide).contains(|c: char| c.is_ascii_digit()), "{}", left(hide));
+    }
+}
+
+#[test]
+fn same_date_outside_the_law_is_hidden() {
+    let t = "Закон Республики Беларусь от 05.07.2004 № 300-З. Родился 05.07.2004.";
+    assert_eq!(left(t), "Закон Республики Беларусь от 05.07.2004 № 300-З. Родился #.");
+}
+
+#[test]
+fn clause_numbers_stay_and_lonely_numbers_go() {
+    assert_eq!(left("3.1. Срок аренды 11 месяцев"), "3.1. Срок аренды # месяцев");
+    assert_eq!(left("Art. 2. Il canone"), "Art. 2. Il canone");
+    assert_eq!(left("10304"), "#");
+    assert_eq!(left("7"), "#");
+}
+
+#[test]
+fn dates_and_amounts_are_whole() {
+    assert_eq!(hits("от 14 марта 2024 года."), [(Kind::Date, "14 марта 2024 года")]);
+    assert_eq!(hits("on March 3rd, 2021"), [(Kind::Date, "March 3rd, 2021")]);
+    assert_eq!(hits("il 9 giugno 1974"), [(Kind::Date, "9 giugno 1974")]);
+    assert_eq!(hits("22 лістапада 1990 года"), [(Kind::Date, "22 лістапада 1990 года")]);
+    assert_eq!(hits("5 жовтня 2020 року"), [(Kind::Date, "5 жовтня 2020 року")]);
+    assert_eq!(hits("187 500 рублей"), [(Kind::Amount, "187 500")]);
+    assert_eq!(hits("€ 1.280,00"), [(Kind::Amount, "1.280,00")]);
+}
+
+#[test]
+fn row_of_column_numbers_is_recognised() {
+    let c = [(true, "итог"), (true, "1"), (true, "2"), (true, "3"), (true, "0"), (false, "1")];
+    assert_eq!(column_numbers(&c), [1, 2, 3]);
+    assert!(column_numbers(&[(true, "1"), (true, "2")]).is_empty());
+}
+
+#[test]
+fn streets_and_written_numbers_do_not_depend_on_the_model() {
+    use shirma_core::rules::{addresses, numerals};
+    for t in [
+        "ул. Барыкина, д. 148, кв. 27",
+        "вул. Сурганава, д. 61, кв. 12",
+        "вул. Соборності, буд. 33, кв. 8",
+        "via dei Tigli 18",
+        "viale Europa 77",
+        "29 Quayside Lane",
+        "Flat 6, 112 Corn Mill Road",
+    ] {
+        assert_eq!(addresses(t), [0..t.len()].to_vec(), "{t}");
+    }
+    for t in [
+        "сто двадцать восемь",
+        "двести сорок тысяч пятьсот",
+        "twelve thousand five hundred",
+        "дві тисячі двадцять п'ятого",
+        "дзве тысячы сто",
+        "quattordicimilatrecentocinquanta",
+    ] {
+        assert_eq!(numerals(t), [0..t.len()].to_vec(), "{t}");
+    }
+    for t in [
+        "двадцать шестого апреля две тысячи двадцать четвёртого",
+        "третьего мая",
+        "дваццатага красавіка",
+        "першого вересня дві тисячі двадцятого",
+        "twenty-sixth day of April two thousand and twenty-four",
+        "third of May",
+        "May the third, two thousand and twenty",
+        "ventisei aprile duemilaventiquattro",
+    ] {
+        assert_eq!(shirma_core::rules::written_dates(t), [0..t.len()].to_vec(), "{t}");
+    }
+    assert_eq!(numerals("сто рублей"), [0..6].to_vec());
+    assert_eq!(numerals("mille euro"), [0..5].to_vec());
+    assert_eq!(numerals("cento euro"), [0..5].to_vec());
+    for t in [
+        "Стороны договорились",
+        "один экземпляр",
+        "улица закрыта",
+        "in one copy",
+        "семья и стаж работы",
+        "documento",
+        "accento",
+    ] {
+        assert!(numerals(t).is_empty() && addresses(t).is_empty(), "{t}: {:?}", numerals(t));
+    }
+}
+
+#[test]
+fn phone_or_account_inside_a_law_reference_is_still_hidden() {
+    let t = "Постановление Министерства финансов BY86AKBB30120000751930000000 № 14";
+    assert!(!left(t).contains("BY86"), "{}", left(t));
+}
+
+#[test]
+fn a_number_glued_to_a_law_is_still_hidden() {
+    let t = "Закон № 14,40817 и далее";
+    let hidden: String = find(t).iter().map(|f| &t[f.range.clone()]).collect();
+    assert!(hidden.contains("40817"), "{hidden}");
+}
+
+#[test]
+fn whole_written_date_is_found_in_every_language() {
+    for t in [
+        "п'ятого лютого дві тисячі двадцять п'ятого року",
+        "двадцать шестого апреля две тысячи двадцать четвёртого года",
+        "дванаццатага сакавіка дзве тысячы дваццаць трэцяга года",
+    ] {
+        let long = format!("Місто Полтава, {t}.");
+        let found: Vec<&str> = written_dates(&long).into_iter().map(|r| &long[r]).collect();
+        let year = t.rsplit_once(' ').unwrap().0;
+        assert!(found.iter().any(|f| f.starts_with(year)), "{t}: {found:?}");
+    }
+}

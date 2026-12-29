@@ -1,0 +1,34 @@
+#!/bin/sh
+# Собирает установщик из готового shirma.exe (сначала packaging/build-windows.sh).
+#   build-installer.sh full    с моделью, для первой установки
+#   build-installer.sh update  без модели, для кнопки «Обновить»
+# Нужны: WINEPREFIX с Inno Setup 6, LLAMA (распакованный llama.cpp для Windows), VCRT (библиотеки Microsoft).
+set -eu
+kind=${1:?full или update}
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
+stage="$root/target/stage"
+rm -rf "$stage"; mkdir -p "$stage/llama" "$stage/licenses"
+bin="$root/target/win/x86_64-pc-windows-gnu/release"
+cp "$bin/shirma.exe" "$bin/WebView2Loader.dll" "$root/crates/shirma-app/icons/icon.ico" "$stage/"
+# Из llama.cpp — только сервер и вычислители.
+for f in llama-server.exe llama-server-impl.dll llama-common.dll llama.dll mtmd.dll ggml.dll ggml-base.dll ggml-vulkan.dll libomp.dll; do
+  cp "$LLAMA/$f" "$stage/llama/"
+done
+cp "$LLAMA"/ggml-cpu-*.dll "$stage/llama/"
+cp "$root/models/pdfium-win/bin/pdfium.dll" "$stage/llama/"
+cp "$root/models/pdfium-win/LICENSE" "$stage/licenses/PDFium.txt"
+cp "$LLAMA/LICENSE-LLVM-OpenMP" "$stage/licenses/"
+for f in msvcp140 vcruntime140 vcruntime140_1; do cp "$VCRT/$f.dll_amd64" "$stage/llama/$f.dll"; done
+cp "$root"/packaging/licenses/* "$stage/licenses/"
+iscc=$(find "$WINEPREFIX" -iname ISCC.exe | head -1)
+mkdir -p "$root/target/installer"
+w() { winepath -w "$1"; }
+set -- "/DVersion=$version" "/DStage=$(w "$stage")" "/O$(w "$root/target/installer")"
+if [ "$kind" = full ]; then
+  set -- "$@" "/DModel=$(w "$root/models/Qwen3.5-4B-Q4_K_M.gguf")" "/DOutputName=Shirma-Setup-$version"
+else
+  set -- "$@" "/DOutputName=Shirma-Update-$version"
+fi
+wine "$iscc" /Qp "$@" "$(w "$root/packaging/shirma.iss")"
+ls -l "$root/target/installer"

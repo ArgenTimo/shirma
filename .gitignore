@@ -1,0 +1,15 @@
+/target
+node_modules
+dist
+# Модели и настоящие документы никогда не попадают в репозиторий
+/models
+/private
+*.gguf
+*.onnx
+*.docx
+*.doc
+*.pdf
+!tests/fixtures/synthetic/**
+.env
+*.key
+/crates/shirma-app/gen
