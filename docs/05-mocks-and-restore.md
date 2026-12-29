@@ -31,6 +31,10 @@ Copied with a button: translate into the chosen language, return a Word file wit
 
 All the places found are replaced in one pass, so that an inserted original is not taken for another mock.
 
+A name comes back whole or not at all: when a part of it is not found, or two hidden parts of one name do not both come back, the whole name stays invented and is listed. A real surname next to an invented initial would look right and go unnoticed. A repeated mock is replaced everywhere, and anything that still looks like a mock is reported.
+
+Text pasted from a chat loses its Markdown marks and the greeting line; a Markdown table becomes cells again when that gives the structure of the original.
+
 ## How to write real data in another language
 
 Returning the source string is not enough: `Мельниковой О.П.` cannot be left in Cyrillic in an Italian text.

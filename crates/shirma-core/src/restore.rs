@@ -974,7 +974,9 @@ impl<'a> Search<'a> {
             }
         }
         // "No" has the same consonants as «Нонна».
-        if ours.chars().count() <= 3 && far > (sound(&base).chars().count() / 2).max(2) {
+        let size = ours.chars().count();
+        let half = sound(&base).chars().count() / 2;
+        if size < 3 && far > half.max(2) || size == 3 && far > half + 2 {
             return None;
         }
         Some(1 + far + 3 * distance(&ours, &theirs))
@@ -1274,13 +1276,13 @@ fn same_word(mock: &str, found: &str, given: bool) -> bool {
     if a == b {
         return true;
     }
-    if size < 3 {
-        return false;
-    }
     // "Corsini" is «Корсини».
     let hard = |s: &str| s.replace('k', "c");
     if cyrillic(mock) != cyrillic(found) && hard(&a) == hard(&b) {
         return true;
+    }
+    if size < 3 {
+        return false;
     }
     // «Захар» may be written "Zachar"; «Тимофеевич» is «Цімафеевіч» in Belarusian.
     let soft = |s: &str| s.replace('c', "t");
@@ -2346,5 +2348,16 @@ mod tests {
         to(&two, "Seller and witness K.B. Dubrov agree", "Seller and witness K.B. Dubrov agree", &[0, 1]);
         let address = ["Адрес [[Address|ул. Барыкина, 14|ул. Озерова, 32]] указан"];
         to(&address, "Address Ozerova St., 23 is given", "Address Ozerova St., 23 is given", &[0]);
+    }
+
+    #[test]
+    fn a_first_name_in_another_spelling_is_found() {
+        let line = ["Я, [[Person|Гриценко Юрій Богданович|Вербенко Тимофій Давидович]], уповноважую її на три роки"];
+        let (got, r) = back(&line, &["Я, Вербянко Цімафей Давыдавіч, упаўнаважваю яе на тры гады"], Lang::Be);
+        assert!(r.missing.is_empty() && r.leftovers.is_empty(), "{got:?} {:?}", r.leftovers);
+        let line =
+            ["Il giudice dott.ssa [[Person|Silvia Marchetti|Chiara Torrelli]] ha deciso di accogliere la domanda"];
+        let (got, r) = back(&line, &["Судья Кьяра Торрелли решила удовлетворить иск"], Lang::Ru);
+        assert!(r.missing.is_empty() && !got[0].contains("Кьяра"), "{got:?}");
     }
 }
