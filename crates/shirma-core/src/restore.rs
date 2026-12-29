@@ -343,6 +343,17 @@ fn between_slavic(word: &str, from: Lang, to: Lang) -> String {
 
 // ------------------------------------------------------------ finding mocks
 
+/// One replacement put into one paragraph of the translation.
+struct Placed {
+    index: usize,
+    at: usize,
+    ranges: Vec<Range<usize>>,
+}
+
+fn gap(a: &Range<usize>, b: &Range<usize>) -> usize {
+    if a.start < b.end && b.start < a.end { 0 } else { a.start.abs_diff(b.end).min(b.start.abs_diff(a.end)) }
+}
+
 type Edits = Vec<(Range<usize>, String)>;
 
 /// What must be known about the whole document to tell a mock from a word or number that only looks like it.
@@ -526,7 +537,39 @@ impl<'a> Search<'a> {
         done
     }
 
-    /// The same, but the parts that were found stay even when the rest was not. The place is then reported.
+    /// The same with a note of where it was put, so that it can be taken back.
+    fn put_whole(
+        &mut self,
+        r: &Replacement,
+        spelling: Option<&str>,
+        index: usize,
+        at: usize,
+        placed: &mut Vec<Placed>,
+    ) -> bool {
+        let before = self.edits.len();
+        let done = self.apply(r, spelling);
+        if done {
+            let ranges = self.edits[before..].iter().map(|(r, _)| r.clone()).collect();
+            placed.push(Placed { index, at, ranges });
+        }
+        done
+    }
+
+    /// Words of this name and initials next to them, whether they were changed already or not.
+    fn traces(&self, r: &Replacement) -> Vec<Range<usize>> {
+        let mocks: Vec<String> =
+            name_words(&r.mock).into_iter().filter(|w| !keeps(w) && is_capital(w)).map(str::to_string).collect();
+        let mut out: Vec<Range<usize>> = self.cluster(r, &mocks, true).into_iter().flatten().collect();
+        if INITIALS.is_match(&r.mock) {
+            let near = |m: &Range<usize>| out.iter().any(|w| gap(m, w) <= 4);
+            let groups = INITIALS.find_iter(self.text).map(|m| m.start()..m.start() + m.as_str().trim_end().len());
+            let groups: Vec<Range<usize>> = groups.filter(near).collect();
+            out.extend(groups);
+        }
+        out
+    }
+
+    /// May leave a part of the edits behind when it fails.
     fn apply_partly(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
         if is_key(&r.mock) {
             let hit = self.text.match_indices(r.mock.as_str()).map(|(i, k)| i..i + k.len()).find(|at| {
@@ -795,12 +838,15 @@ impl<'a> Search<'a> {
         if mocks.len() != originals.len() {
             return self.whole(r, spelling);
         }
+        if mocks.is_empty() && name_words(&r.mock).is_empty() && INITIALS.is_match(&r.mock) {
+            return self.bare_initials(r, spelling);
+        }
         if mocks.is_empty() {
             return self.lower_case(r, spelling);
         }
-        let place = self.cluster(r, &mocks);
+        let place = self.cluster(r, &mocks, false);
         let mut all = true;
-        let mut near: Option<Range<usize>> = None;
+        let mut near: Vec<Range<usize>> = Vec::new();
         for (i, mock) in mocks.iter().enumerate() {
             let given = i > 0 || known_name(mock).is_some();
             let Some(at) = place[i].clone() else {
@@ -818,11 +864,28 @@ impl<'a> Search<'a> {
             } else {
                 new
             };
-            // Initials stand next to the surname.
-            near.get_or_insert(at.clone());
+            near.push(at.clone());
             self.put(at, new);
         }
-        self.initials(r, spelling, near) && all
+        self.initials(r, spelling, &near) && all
+    }
+
+    /// Initials hidden apart from the surname: only when they stand in one place.
+    fn bare_initials(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
+        static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\p{Lu}\p{Ll}?\.").expect("valid rule"));
+        let count = r.mock.matches('.').count();
+        let letters: Vec<Range<usize>> = LETTER.find_iter(self.text).map(|m| m.range()).collect();
+        let joined = |w: &&[Range<usize>]| w.windows(2).all(|p| self.text[p[0].end..p[1].start].trim().is_empty());
+        let hits: Vec<Range<usize>> = letters
+            .windows(count.max(1))
+            .filter(joined)
+            .map(|w| w[0].start..w[w.len() - 1].end)
+            .filter(|at| self.free(at) && self.same_initials(&r.mock, &self.text[at.clone()]))
+            .collect();
+        match hits.as_slice() {
+            [at] => self.put(at.clone(), spelling.unwrap_or(&r.original).trim().to_string()),
+            _ => false,
+        }
     }
 
     /// A name written without capital letters: each changed word is looked for on its own.
@@ -850,7 +913,7 @@ impl<'a> Search<'a> {
 
     /// The best place for each word of a name. The words of one name stand together, so all of them are chosen at
     /// once: otherwise a husband could get the surname of his wife.
-    fn cluster(&self, r: &Replacement, mocks: &[String]) -> Vec<Option<Range<usize>>> {
+    fn cluster(&self, r: &Replacement, mocks: &[String], taken: bool) -> Vec<Option<Range<usize>>> {
         const ABSENT: usize = 60;
         let own = self.context.people.gender(&r.mock);
         let options: Vec<Vec<(usize, usize)>> = mocks
@@ -859,7 +922,7 @@ impl<'a> Search<'a> {
             .map(|(i, mock)| {
                 let given = i > 0 || known_name(mock).is_some();
                 let cost = |w: &Range<usize>| self.unlikeness(mock, &self.text[w.clone()], given, own);
-                let words = self.words.iter().enumerate().filter(|(_, w)| self.free(w));
+                let words = self.words.iter().enumerate().filter(|(_, w)| taken || self.free(w));
                 words.filter_map(|(n, w)| cost(w).map(|c| (n, c))).collect()
             })
             .collect();
@@ -875,8 +938,9 @@ impl<'a> Search<'a> {
                 total += pick.map_or(ABSENT, |o| price(*o));
                 chosen.push(pick.map(|o| o.0));
             }
-            if let (Some(mock), Some(Some(first))) = (INITIALS.find(&r.mock), chosen.first()) {
-                let near = self.initials_near(mock.as_str(), &self.words[*first]);
+            if let Some(mock) = INITIALS.find(&r.mock) {
+                let name: Vec<Range<usize>> = chosen.iter().flatten().map(|n| self.words[*n].clone()).collect();
+                let near = self.initials_near(mock.as_str(), &name);
                 total +=
                     near.map_or(ABSENT, |at| if self.same_initials(mock.as_str(), &self.text[at]) { 0 } else { 20 });
             }
@@ -917,9 +981,10 @@ impl<'a> Search<'a> {
     }
 
     /// Initials of the same number of letters right before or after a surname.
-    fn initials_near(&self, mock: &str, name: &Range<usize>) -> Option<Range<usize>> {
+    fn initials_near(&self, mock: &str, name: &[Range<usize>]) -> Option<Range<usize>> {
         let count = |s: &str| s.matches('.').count();
-        let gap = |m: &Range<usize>| m.start.abs_diff(name.end).min(m.end.abs_diff(name.start));
+        // «Гнатенко-Залужна С.О.»: the initials may stand next to any word of the name.
+        let gap = |m: &Range<usize>| name.iter().map(|w| gap(m, w)).min().unwrap_or(usize::MAX);
         INITIALS
             .find_iter(self.text)
             .filter(|m| count(m.as_str()) == count(mock))
@@ -951,11 +1016,11 @@ impl<'a> Search<'a> {
         self.alike_initials(mock, found) == mock.matches('.').count()
     }
 
-    fn initials(&mut self, r: &Replacement, spelling: Option<&str>, near: Option<Range<usize>>) -> bool {
+    fn initials(&mut self, r: &Replacement, spelling: Option<&str>, near: &[Range<usize>]) -> bool {
         let Some(mock) = INITIALS.find(&r.mock) else { return true };
         let source = spelling.unwrap_or(&r.original);
-        let (Some(new), Some(near)) = (INITIALS.find(source), near) else { return false };
-        match self.initials_near(mock.as_str(), &near) {
+        let Some(new) = INITIALS.find(source) else { return false };
+        match self.initials_near(mock.as_str(), near) {
             // Another person's initials are not touched.
             Some(at) if self.alike_initials(mock.as_str(), &self.text[at.clone()]) > 0 => {
                 self.put(at, new.as_str().trim_end().to_string())
@@ -1363,11 +1428,12 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
         (rank, r.paragraph, size, r.range.start)
     });
     let mut second = Vec::new();
+    let mut placed = Vec::new();
     for i in order {
         let r = &source.replacements[i];
         let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
         match place.get(&r.paragraph) {
-            Some(t) if searches[*t].apply(r, spelling) => {}
+            Some(t) if searches[*t].put_whole(r, spelling, i, *t, &mut placed) => {}
             _ => second.push(i),
         }
     }
@@ -1384,27 +1450,21 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
             (false, true) => 0,
             (false, false) => 7,
         };
-        if !around.into_iter().take(reach).any(|t| searches[t].apply(r, spelling)) {
+        if !around.into_iter().take(reach).any(|t| searches[t].put_whole(r, spelling, i, t, &mut placed)) {
             missing.push(i);
         }
     }
     // The translator may repeat a name or a number. The same mock always means the same original.
     let mut repeated = BTreeSet::new();
-    for r in source.replacements.iter().filter(|r| is_unique(r)) {
+    for (i, r) in source.replacements.iter().enumerate().filter(|(_, r)| is_unique(r)) {
         if repeated.insert((r.kind, r.original.as_str())) {
             let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
-            for s in &mut searches {
-                while s.apply(r, spelling) {}
+            for (t, s) in searches.iter_mut().enumerate() {
+                while s.put_whole(r, spelling, i, t, &mut placed) {}
             }
         }
     }
-    // A part of the name was found: it must not stay invented, but the place is reported all the same.
-    for i in &missing {
-        let r = &source.replacements[*i];
-        if let Some(t) = place.get(&r.paragraph) {
-            searches[*t].apply_partly(r, spelled.get(&(r.kind, r.original.as_str())).copied());
-        }
-    }
+    undo_mixtures(source, &mut searches, &mut placed, &mut missing);
     missing.sort_unstable();
 
     let finals: Vec<String> = searches.iter().map(|s| splice(s.text, s.edits.clone())).collect();
@@ -1447,6 +1507,61 @@ pub fn restore(source: &Source, translated: &Package, to: Lang, list: &[Spelling
         Lang::It => "it-IT",
     })?;
     Ok(Restored { file: out.write()?, mode, missing, leftovers })
+}
+
+/// A name comes back whole or not at all. A real surname next to an invented first name looks right and is the most
+/// dangerous mistake, so whatever was put into a name that is not complete is taken back and reported too.
+fn undo_mixtures(source: &Source, searches: &mut [Search], placed: &mut Vec<Placed>, missing: &mut Vec<usize>) {
+    let list = source.replacements;
+    let mut next = 0;
+    while let Some(&i) = missing.get(next) {
+        next += 1;
+        if list[i].kind != Kind::Person {
+            continue;
+        }
+        let mut spoiled: Vec<usize> = Vec::new();
+        let mut known: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
+        for (n, p) in placed.iter().enumerate() {
+            if list[p.index].kind != Kind::Person {
+                continue;
+            }
+            // Two hidden parts of one name in the original.
+            let mut mixed = one_person(source, i, p.index);
+            if !mixed {
+                let traces = known.entry(p.at).or_insert_with(|| searches[p.at].traces(&list[i]));
+                mixed = traces.iter().any(|t| p.ranges.iter().any(|r| gap(r, t) == 0 && r.start < t.end))
+                    && traces.iter().any(|t| searches[p.at].free(t));
+            }
+            if mixed {
+                spoiled.push(n);
+            }
+        }
+        for n in spoiled.into_iter().rev() {
+            let p = placed.remove(n);
+            searches[p.at].edits.retain(|(r, _)| !p.ranges.contains(r));
+            if !missing.contains(&p.index) {
+                missing.push(p.index);
+            }
+        }
+    }
+}
+
+/// Whether two hidden places are parts of one name: «[Мельников] О. [Ильич]».
+fn one_person(source: &Source, a: usize, b: usize) -> bool {
+    let list = source.replacements;
+    let (a, b) = if list[a].range.start <= list[b].range.start { (&list[a], &list[b]) } else { (&list[b], &list[a]) };
+    if a.paragraph != b.paragraph || a.range.end > b.range.start {
+        return false;
+    }
+    let complete = |r: &Replacement| {
+        let words = r.original.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count();
+        words > 1 || INITIALS.is_match(&r.original) && !name_words(&r.original).is_empty()
+    };
+    let between = &source.paragraphs[a.paragraph].text[a.range.end..b.range.start];
+    let word = between.trim();
+    let union = ["и", "і", "й", "та", "ды", "and", "e", "ed"].contains(&word);
+    let plain = word.chars().all(|c| c.is_alphabetic() || matches!(c, '.' | ' ' | '-' | '\'' | '’' | '\u{a0}'));
+    !(complete(a) && complete(b)) && !union && plain && word.split_whitespace().count() <= 2
 }
 
 /// The mock alone is enough to know the original, wherever it stands.
@@ -2171,5 +2286,65 @@ mod tests {
             Lang::Ru,
         );
         assert!(r.missing.is_empty() && got[0].contains("Сяргеевича"), "{got:?}");
+    }
+
+    /// The hidden file itself comes back as the translation.
+    #[test]
+    fn a_signature_never_mixes_a_real_surname_with_invented_initials() {
+        for signature in [
+            "Підпис: ____ [[Person|С. О. Гнатенко-Залужна]]",
+            "Підпис: ____ [[Person|С.О. Гнатенко-Залужна]]",
+            "Підпис: ____ [[Person|Гнатенко-Залужна С.О.]]",
+            "Підпис: ____ [[Person|Гнатенко-Залужна С. О.]]",
+            "Підпис: ____ [[Person|С.О.Гнатенко-Залужна]]",
+            "Підпис: ____ [[Person|Гнатенко-Залужна С.]]",
+            "Підпис: ____ [[Person|С. Гнатенко-Залужна]]",
+            "Підпис: ____ [[Person|Гнатенко-Залужна]] С. [[Person|О.]]",
+            "Підпис: ____ [[Person|Гнатенко]]-Залужна [[Person|С.О.]]",
+            "Підпис: ____ [[Person|Гнатенко-Залужна]] Соломія [[Person|Орестівна]]",
+        ] {
+            let lines =
+                ["Позивачка: [[Person|Гнатенко-Залужна Соломія Орестівна]], яка є стороною у справі", signature];
+            for seed in 0..40 {
+                let (p, ps, found) = marked(&lines);
+                let h = hide(&p, &ps, &found, seed).unwrap();
+                let list = spellings(&h.replacements, h.lang, h.lang, &mut NoPhrases);
+                let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang: h.lang };
+                let sent = Package::read(&h.file).unwrap();
+                let r = restore(&source, &sent, h.lang, &list).unwrap();
+                let got = texts(&r.file);
+                let masked = texts(&h.file);
+                if signature.matches("[[").count() > 1 && !r.missing.is_empty() {
+                    // Parts hidden separately may look alike; then nothing real is put next to invented parts.
+                    assert_eq!(got[1], masked[1], "{seed}");
+                    continue;
+                }
+                assert_eq!(got, ps.iter().map(|p| p.text.clone()).collect::<Vec<_>>(), "{seed} {masked:?}");
+                assert!(r.missing.is_empty() && r.leftovers.is_empty(), "{:?} {:?}", r.missing, r.leftovers);
+            }
+        }
+    }
+
+    /// Something in the name was changed beyond recognition: the rest of it stays invented and is reported.
+    #[test]
+    fn a_name_comes_back_whole_or_not_at_all() {
+        let to = |lines: &[&str], sent: &str, text: &str, missing: &[usize]| {
+            let (got, r) = back(lines, &[sent], Lang::En);
+            assert_eq!((got[0].as_str(), r.missing.as_slice()), (text, missing));
+            assert!(missing.is_empty() || !r.leftovers.is_empty(), "{text}");
+        };
+        let full = ["Продавец [[Person|Мельников Олег Ильич|Дубров Антон Маркович]] согласен"];
+        to(&full, "Seller Anton Vasilyevich Dubrov agrees", "Seller Anton Vasilyevich Dubrov agrees", &[0]);
+        let short = ["Продавец [[Person|Мельников О.И.|Дубров А.М.]] согласен"];
+        to(&short, "Seller K.B. Dubrov agrees", "Seller K.B. Dubrov agrees", &[0]);
+        to(&short, "Seller A.M.Dubrov agrees", "Seller O.I.Melnikov agrees", &[]);
+        // Hidden in two parts with a visible word between them.
+        let parts = ["Продавец [[Person|Мельников|Дубров]] О. [[Person|Ильич|Маркович]] согласен"];
+        to(&parts, "Seller Dubrov O. Vasilyevich agrees", "Seller Dubrov O. Vasilyevich agrees", &[0, 1]);
+        // The surname alone is recorded elsewhere: it must not repair a half of another name.
+        let two = ["Продавец [[Person|Мельников|Дубров]] и свидетель [[Person|Мельников О.И.|Дубров А.М.]] согласны"];
+        to(&two, "Seller and witness K.B. Dubrov agree", "Seller and witness K.B. Dubrov agree", &[0, 1]);
+        let address = ["Адрес [[Address|ул. Барыкина, 14|ул. Озерова, 32]] указан"];
+        to(&address, "Address Ozerova St., 23 is given", "Address Ozerova St., 23 is given", &[0]);
     }
 }
