@@ -78,3 +78,78 @@ fn links_between_parts_stay_valid() {
     );
     assert_eq!(p.paragraphs().unwrap()[0].text, "текст");
 }
+
+fn with(parts: &[(&str, String)]) -> Package {
+    let mut p = Package::plain(&["текст"]);
+    for (name, data) in parts {
+        p.entries.retain(|e| e.name != *name);
+        p.add(name, data.clone().into_bytes());
+    }
+    p
+}
+
+const NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"";
+
+#[test]
+fn latin_names_are_removed_from_every_attribute_too() {
+    let body = "<w:smartTag><w:smartTagPr><w:attr w:name=\"ProductID\" w:val=\"SECRET\"/></w:smartTagPr></w:smartTag><w:dropDownList w:lastValue=\"SECRET\"/><w:tblCaption w:val=\"SECRET\"/><w:tblDescription w:val=\"SECRET\"/><w:permStart w:ed=\"SECRET\"/><v:rect alt=\"SECRET\" title=\"SECRET\" href=\"file:///SECRET\"/><o:signatureline o:suggestedsigner=\"SECRET\" o:suggestedsigner2=\"SECRET\" o:suggestedsigneremail=\"SECRET\"/><a:hlinkClick tooltip=\"SECRET\"/><w:control w:name=\"SECRET\"/><w:ffData><w:name w:val=\"SECRET\"/><w:ddList><w:listEntry w:val=\"SECRET\"/></w:ddList></w:ffData><w:bookmarkStart w:name=\"SECRET\"/><w:p><w:pPr><w:pStyle w:val=\"SECRET\"/></w:pPr><w:r><w:fldChar><w:fldData>SECRET</w:fldData></w:fldChar></w:r><w:r><w:instrText> REF SEC</w:instrText></w:r><w:r><w:instrText>RET \\h </w:instrText></w:r></w:p>";
+    let mut p = with(&[
+        ("word/document.xml", format!("<w:document {NS}><w:body>{body}</w:body></w:document>")),
+        (
+            "word/styles.xml",
+            format!(
+                "<w:styles {NS}><w:style w:customStyle=\"1\" w:styleId=\"SECRET\"><w:name w:val=\"SECRET\"/></w:style><w:style w:styleId=\"H1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"SECRET\"/></w:style></w:styles>"
+            ),
+        ),
+        (
+            "word/numbering.xml",
+            format!("<w:numbering {NS}><w:name w:val=\"SECRET\"/><w:pStyle w:val=\"SECRET\"/></w:numbering>"),
+        ),
+        ("word/settings.xml", format!("<w:settings {NS}><w:attachedSchema w:val=\"SECRET\"/></w:settings>")),
+        ("word/theme/theme1.xml", "<a:theme name=\"SECRET\"><a:clrScheme name=\"SECRET\"/></a:theme>".into()),
+        ("word/activeX/activeX1.xml", "<ax:ocx ax:value=\"SECRET\"/>".into()),
+    ]);
+    sanitize(&mut p).unwrap();
+    for e in &p.entries {
+        assert!(
+            !String::from_utf8_lossy(&e.data).contains("SECRET"),
+            "{}: {}",
+            e.name,
+            String::from_utf8_lossy(&e.data)
+        );
+    }
+    let value = |part: &str, from: &str| {
+        let text = p.part_str(part).unwrap();
+        let at = text.find(from).unwrap() + from.len();
+        text[at..].split('"').next().unwrap().to_string()
+    };
+    // The paragraph still has its style, and the reference still points to its bookmark.
+    assert_eq!(value("word/document.xml", "pStyle w:val=\""), value("word/styles.xml", "styleId=\""));
+    let bookmark = value("word/document.xml", "bookmarkStart w:name=\"");
+    assert!(p.paragraphs().unwrap().iter().any(|p| p.text == format!(" REF {bookmark} \\h ")));
+    assert!(p.part_str("word/styles.xml").unwrap().contains("heading 1"));
+    assert!(!p.get("word/activeX/activeX1.xml").unwrap().is_empty());
+}
+
+#[test]
+fn the_cleaned_document_is_not_damaged() {
+    let mut p = with(&[
+        ("word/document.xml", format!("<w:document {NS}><m:chr m:val=\"∑\"/><m:begChr m:val=\"⟨\"/></w:document>")),
+        ("word/numbering.xml", format!("<w:numbering {NS}><w:lvlText w:val=\"A&amp;B %1\"/></w:numbering>")),
+        ("media/image.jpg", "x".into()),
+        ("customXml/item1.xml", "x".into()),
+        ("word/charts/chart1.xml", "<c:chart><c:userShapes r:id=\"r1\"/></c:chart>".into()),
+        (
+            "word/_rels/document.xml.rels",
+            "<Relationships><Relationship Id=\"r1\" Target=\"/media/image.jpg\"/><Relationship Id=\"r2\" Target=\"../customXml/item1.xml\"></Relationship></Relationships>".into(),
+        ),
+    ]);
+    sanitize(&mut p).unwrap();
+    let doc = p.part_str("word/document.xml").unwrap();
+    assert!(doc.contains("\"∑\"") && doc.contains("\"⟨\""));
+    assert!(p.part_str("word/numbering.xml").unwrap().contains("\"A&amp; %1\""));
+    assert!(!p.part_str("word/charts/chart1.xml").unwrap().contains("userShapes"));
+    let rels = p.part_str("word/_rels/document.xml.rels").unwrap();
+    assert!(rels.contains("/word/media/image1.png") && !rels.contains("customXml"), "{rels}");
+    assert!(p.get("word/media/image1.png").is_some());
+}
