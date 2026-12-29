@@ -1573,6 +1573,7 @@ mod tests {
             t.desk
                 .change(&id, |ps, r| {
                     r.doubts.clear();
+                    r.unchecked.clear();
                     for (list, p) in r.findings.iter_mut().zip(ps) {
                         let kind = |w: &str| match w.chars().next() {
                             Some(c) if c.is_ascii_digit() => Some(Kind::Number),
