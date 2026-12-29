@@ -112,7 +112,11 @@ const roughly = s => s < 60 ? T.seconds(Math.ceil(s / 10) * 10) : T.minutes(Math
 
 /* How far the work is and how long it will take: from the pages already read, before that from the last time. */
 class Pace {
-  constructor() { this.step = ""; try { this.known = JSON.parse(localStorage.getItem("pace")) || {}; } catch { this.known = {}; } }
+  constructor() { this.step = "";
+    // Seconds per page on an ordinary laptop, until this computer has shown its own speed.
+    this.known = { pages: 3, reading: 40 };
+    try { Object.assign(this.known, JSON.parse(localStorage.getItem("pace"))); } catch { /* the first guess stays */ }
+  }
   see(s, now = performance.now() / 1000) {
     if (s.step !== this.step) Object.assign(this, { step: s.step, page: s.page, start: now, turned: now, first: s.page });
     if (!s.pages) { this.start = this.turned = now; return { done: 0, left: null }; }
@@ -122,12 +126,13 @@ class Pace {
       try { localStorage.setItem("pace", JSON.stringify(this.known)); } catch { /* only the next first guess is lost */ }
     }
     const inPage = now - this.turned;
-    if (!this.known[s.step]) return { done: s.page / s.pages, left: null };
+    const rate = this.known[s.step], rest = s.pages - s.page;
+    // The bar always moves, ever slower, and never runs ahead of the page being read.
+    const done = Math.min(s.pages, s.page + (rest ? 1 - Math.exp(-1.5 * inPage / rate) : 0)) / s.pages;
     // A page that takes longer than usual moves the estimate, so the time left never stands at zero.
-    const rate = Math.max(this.known[s.step], inPage / 0.95);
-    const pages = Math.min(s.pages, s.page + (s.page < s.pages ? inPage / rate : 0));
-    const later = s.step === "pages" ? this.known.reading && this.known.reading * s.pages : 0;
-    return { done: pages / s.pages, left: later === undefined ? null : (s.pages - pages) * rate + later };
+    const page = rest ? Math.max(rate - inPage, 0.3 * inPage) : 0;
+    const later = s.step === "pages" ? this.known.reading * s.pages : 0;
+    return { done, left: page + Math.max(0, rest - 1) * rate + later };
   }
 }
 

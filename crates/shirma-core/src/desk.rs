@@ -113,8 +113,8 @@ impl Desk {
             "keep" => self.change(&text("id"), |ps, r| keep(ps, r, number("paragraph"), number("from"))),
             "hide_all" => self.change(&text("id"), hide_all),
             "keep_all" => self.change(&text("id"), |ps, r| {
-                for (i, d) in std::mem::take(&mut r.doubts) {
-                    r.allowed.extend(hide::forms(&ps[i].text[d]));
+                for x in std::mem::take(&mut r.doubts) {
+                    allow(ps, r, &x);
                 }
             }),
             "checked" => self.change(&text("id"), |_, r| r.unchecked.clear()),
@@ -298,6 +298,7 @@ impl Desk {
             // Point at the very words and ask: hidden data repeats there, but it may be an ordinary word.
             let asked = hide::exposed(&ps, &case.review.findings, &case.review.allowed);
             case.review.doubts.extend(asked.iter().cloned());
+            case.review.warned.clone_from(&asked);
             self.update(id, &case)?;
             return Ok(json!({ "leaks": places, "asked": asked.len(), "hidden": h.leaks.contains(&usize::MAX) }));
         }
@@ -547,11 +548,18 @@ fn hide_all(ps: &[Paragraph], r: &mut Review) {
     }
 }
 
+/// An ordinary doubt left as it is does not switch off the last check: only an answer to its own warning does.
+fn allow(ps: &[Paragraph], r: &mut Review, x: &(usize, Range<usize>)) {
+    if r.warned.contains(x) {
+        r.allowed.extend(hide::forms(&ps[x.0].text[x.1.clone()]));
+    }
+}
+
 fn keep(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize) {
     let Some(at) = ps.get(paragraph).and_then(|p| byte(&p.text, from)) else { return };
-    let Some((_, d)) = r.doubts.iter().find(|(n, d)| *n == paragraph && d.start == at) else { return };
-    let value = ps[paragraph].text[d.clone()].to_lowercase();
-    r.allowed.extend(hide::forms(&value));
+    let Some(x) = r.doubts.iter().find(|(n, d)| *n == paragraph && d.start == at).cloned() else { return };
+    let value = ps[paragraph].text[x.1.clone()].to_lowercase();
+    allow(ps, r, &x);
     r.doubts.retain(|(n, d)| ps[*n].text[d.clone()].to_lowercase() != value);
 }
 
@@ -695,6 +703,7 @@ impl Worker {
                 findings: d.findings,
                 doubts: d.doubts,
                 unchecked: [d.unchecked_pages, unclear].concat(),
+                warned: vec![],
                 allowed: BTreeSet::new(),
             },
             seen,
@@ -954,7 +963,11 @@ mod tests {
         assert_eq!((&first["asked"], &first["leaks"]), (&json!(2), &json!([0, 2])), "{first}");
         let review = t.ok("review", json!({ "id": id }));
         assert_eq!(pieces(&review, "Doubt").iter().map(|x| x.2.as_str()).collect::<Vec<_>>(), ["Ціна", "Ціна"]);
-        // Left as it is: the program does not ask again.
+        // The same words left as ordinary doubts do not switch the warning off.
+        t.desk.change(&id, |_, r| r.warned.clear()).unwrap();
+        t.ok("keep_all", json!({ "id": id }));
+        assert_eq!(t.ok("save", json!({ "id": id }))["asked"], json!(2));
+        // Left as it is after the warning: the program does not ask again.
         t.ok("keep", json!({"id": id, "paragraph": 0, "from": 0}));
         let out = lines(&t.ok("save", json!({ "id": id }))["path"]);
         assert!(out[0].starts_with("Ціна позову") && !out[1].contains("Точна"), "{out:?}");
@@ -973,6 +986,7 @@ mod tests {
             findings: vec![vec![]],
             doubts: vec![(0, at("Двор")), (0, at("Лесной Двор"))],
             unchecked: vec![],
+            warned: vec![],
             allowed: BTreeSet::new(),
         };
         hide_all(&ps, &mut r);

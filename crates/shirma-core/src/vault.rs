@@ -46,7 +46,10 @@ pub struct Review {
     pub findings: Vec<Vec<Finding>>,
     pub doubts: Vec<(usize, Range<usize>)>,
     pub unchecked: Vec<Range<usize>>,
-    /// What the person decided to leave visible, in the form of [`crate::hide::forms`].
+    /// Doubts about which the person was warned that hidden data repeats there.
+    #[serde(default)]
+    pub warned: Vec<(usize, Range<usize>)>,
+    /// What the person left visible after that warning, in the form of [`crate::hide::forms`].
     #[serde(default)]
     pub allowed: BTreeSet<String>,
 }
