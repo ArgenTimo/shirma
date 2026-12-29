@@ -16,6 +16,9 @@ on:
       version:
         description: Published version to check
         default: "0.2.0"
+      tag:
+        description: Tag that holds the files (v<version> if empty); a trial release can be checked before publishing
+        default: ""
       only:
         description: Jobs to run, separated by spaces (all if empty)
         default: ""
@@ -30,6 +33,7 @@ env:
   # Inputs reach the scripts only through the environment, and only after the check in the first step of each job.
   VERSION: ${{ inputs.version }}
   FROM: ${{ inputs.from }}
+  TAG: ${{ inputs.tag || format('v{0}', inputs.version) }}
 jobs:
   update:
     if: inputs.only == '' || contains(inputs.only, 'update')
@@ -42,6 +46,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
           if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       - name: User folders with a Cyrillic name and a space
@@ -98,6 +103,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
           if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -112,7 +118,7 @@ jobs:
           $v = $env:VERSION
           (Get-CimInstance Win32_OperatingSystem).Caption; Get-Culture | Select-Object Name
           New-Item -ItemType Directory -Force files, build | Out-Null
-          curl.exe -sSfL -o build\update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          curl.exe -sSfL -o build\update.exe "$env:RELEASE/$env:TAG/Shirma-Update-$v.exe"
           $p = Start-Process build\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
           "update exit code $($p.ExitCode)"
           Copy-Item -Recurse "$env:LOCALAPPDATA\Programs\Shirma" build\stage
@@ -143,6 +149,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
           if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       - name: Files
@@ -151,7 +158,7 @@ jobs:
           pip install -q $env:PACKAGES.Split()
           $v = $env:VERSION
           New-Item -ItemType Directory -Force files | Out-Null
-          curl.exe -sSfL -o "files\Shirma-Update-$v.exe" "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          curl.exe -sSfL -o "files\Shirma-Update-$v.exe" "$env:RELEASE/$env:TAG/Shirma-Update-$v.exe"
           curl.exe -sSfL -o files\Qwen3.5-4B-Q4_K_M.gguf $env:MODEL
           if ((Get-FileHash files\Qwen3.5-4B-Q4_K_M.gguf).Hash -ne $env:MODEL_SHA256) { exit 1 }
       - name: Ordinary life
@@ -174,6 +181,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
           if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       - name: Install
@@ -181,7 +189,7 @@ jobs:
         run: |
           pip install -q $env:PACKAGES.Split()
           $v = $env:VERSION
-          curl.exe -sSfL -o update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          curl.exe -sSfL -o update.exe "$env:RELEASE/$env:TAG/Shirma-Update-$v.exe"
           $p = Start-Process .\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
           "setup exit code $($p.ExitCode)"
           $d = "$env:LOCALAPPDATA\app.shirma.desktop\models"
@@ -211,6 +219,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
           if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -220,7 +229,7 @@ jobs:
         run: |
           pip install -q $env:PACKAGES.Split()
           $v = $env:VERSION
-          curl.exe -sSfL -o update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          curl.exe -sSfL -o update.exe "$env:RELEASE/$env:TAG/Shirma-Update-$v.exe"
           tests/windows/trust.ps1 .\update.exe
       - if: always()
         uses: actions/upload-artifact@v4
@@ -237,6 +246,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:VERSION -notmatch '\A\d+\.\d+\.\d+\z') { "bad version"; exit 1 }
+          if ($env:TAG -notmatch '\Av\d+\.\d+\.\d+(-check\d*)?\z') { "bad tag"; exit 1 }
           if ($env:FROM -notmatch '\A\d+\.\d+\.\d+\z') { "bad version to update from"; exit 1 }
       - uses: actions/checkout@v4
       # Two installers from packaging/shirma.iss: the "earlier" one has a file that the "later" one no longer has.
@@ -246,7 +256,7 @@ jobs:
           pip install -q $env:PACKAGES.Split()
           $v = $env:VERSION
           New-Item -ItemType Directory -Force files, build | Out-Null
-          curl.exe -sSfL -o build\update.exe "$env:RELEASE/v$v/Shirma-Update-$v.exe"
+          curl.exe -sSfL -o build\update.exe "$env:RELEASE/$env:TAG/Shirma-Update-$v.exe"
           $p = Start-Process build\update.exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -PassThru -Wait
           "setup exit code $($p.ExitCode)"
           Copy-Item -Recurse "$env:LOCALAPPDATA\Programs\Shirma" build\one
