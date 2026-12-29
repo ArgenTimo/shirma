@@ -44,12 +44,13 @@ with sync_playwright() as p:
 
     def no_model():
         subprocess.Popen([str(w.app)])
-        box = w.until(lambda: [x for r in w.running("shirma.exe") for x in w.windows(r.pid)], 40)
+        box = w.until(lambda: [x for r in w.running("shirma.exe") for x in w.windows(r.pid) if win32gui.GetClassName(x[0]) == "#32770"], 40)
         assert box, "no window and no message"
         time.sleep(1)
         said = w.texts_of(box[0][0])
         w.screen("no-model")
         w.stop()
+        assert "установлена не полностью" in said, said
         return said
     w.check("without the model file there is a message", no_model)
     shutil.copy(model, w.data / "models")

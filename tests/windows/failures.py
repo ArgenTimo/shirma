@@ -31,12 +31,16 @@ def update(limit=90):
     opened, said, end, quiet = set(), [], time.time() + limit, None
     while time.time() < end:
         opened |= {x.pid for x in w.running("shirma.exe")}
-        for h, owner, title in w.windows():
-            if w.win32gui.GetClassName(h) == "#32770" and owner in [x.pid for x in setups()]:
+        for h, owner, _ in w.windows():
+            try:
+                if w.win32gui.GetClassName(h) != "#32770" or owner not in [x.pid for x in setups()]:
+                    continue
                 said.append(w.texts_of(h))
                 w.screen(f"message-{len(said)}")
-                w.win32gui.PostMessage(h, win32con.WM_COMMAND, 2 if len(said) > 3 else 1, 0)
-                time.sleep(1)
+                w.win32gui.PostMessage(h, win32con.WM_COMMAND, 1, 0)  # OK
+            except w.win32gui.error:
+                continue  # the window has just closed by itself
+            time.sleep(1)
         if job.poll() is not None:
             quiet = quiet or time.time()
             if time.time() - quiet > 10:
@@ -93,7 +97,8 @@ with sync_playwright() as p:
         begin()
         if other:
             ask = f"$f = [IO.File]::Open('{llama / name}', 'Open', 'Read', 'None'); 'held'; Start-Sleep 600"
-            holder = subprocess.Popen(["powershell", "-NoProfile", "-Command", ask], stdout=subprocess.PIPE)
+            holder = subprocess.Popen(["powershell", "-NoProfile", "-Command", ask], stdout=subprocess.PIPE,
+                                      creationflags=subprocess.CREATE_NEW_CONSOLE)  # the installer asks it to close
             holder.stdout.readline()
         else:
             h = win32file.CreateFile(str(llama / name), win32con.GENERIC_READ, 0, None, win32con.OPEN_EXISTING, 0, None)
