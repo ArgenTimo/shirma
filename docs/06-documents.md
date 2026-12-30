@@ -57,11 +57,11 @@ A scanned page of a PDF, a photo from a phone or a multi-page TIFF take the same
 | Ground | Painted cells and headings become white and their white letters black; the colours come back in Word | `scan_ink::fills` |
 | Rules | Long thin strokes are found. Those that meet form tables, so do rules of one length with columns of text between them, the others are lines of a form. They are wiped off before reading. A stroke that belongs to neither stays a part of the picture | `scan_ink.rs`, `scan_page::grids` |
 | Colour | Blue and other coloured ink is separated from black, so print under a stamp is read without the stamp | `scan_ink::Paint` |
-| Rows | PP-OCRv6_small_det finds rows; rows are cut at the borders of cells and at the fold of a booklet, doubles are removed. From here on a row is never mixed with another | `ocr.rs`, `areas` |
+| Rows | PP-OCRv6_small_det finds rows; rows are cut at the borders of cells and at the fold of a booklet, doubles are removed. Rows that a stamp tied into one large box are searched for again, a number cut at a digit is joined, a dash alone in its cell is known by its shape. From here on a row is never mixed with another | `ocr.rs`, `areas` |
 | Letters | PP-OCRv6_small_rec_cyrillic reads every row, the medium model reads doubtful rows, unsure digits and handwriting again. Where the two see different digits the word stays a picture; Latin script and long numbers go to latin_PP-OCRv5_mobile_rec | `ocr.rs`, `row` |
-| Choice | Print needs less confidence, a coloured pen much more. Rows below the limit, seals (PP-DocLayoutV4) and signatures are not text | `ocr::printed`, `scan_regions.rs` |
-| Pictures | The ink that was not read is cut out on a transparent background and lies behind the text | `scan_ink::Rest` |
-| Layout | Sizes come from the known widths of letters and are rounded to a few values for the page; bold is judged by the amount of ink; paragraphs break their lines as on the sheet; a line to fill in is an underlined tab | `scan_page.rs` |
+| Choice | Print needs less confidence, a coloured pen much more. A letter alone in its cell is explained by its column: grades are Latin capitals, «з» among numbers is 3. A number with a dropped digit beside it, or cut off under a stamp, is a picture as a whole. Rows below the limit, seals (PP-DocLayoutV4) and signatures are not text | `ocr::printed`, `scan_regions.rs` |
+| Pictures | The ink that was not read is cut out on a transparent background and lies behind the text. A picture alone in a cell of a table stands inside the cell, so it cannot slip into the next row | `scan_ink::Rest` |
+| Layout | Sizes come from the known widths of letters and are rounded to a few values for the page; bold is judged by the amount of ink; paragraphs break their lines as on the sheet, and a line that ends although the next word had room ends its paragraph; a line to fill in is an underlined tab | `scan_page.rs` |
 
 `layout.onnx` (seals and logos) and `letters-medium.onnx` (second reading) are optional: without them the page is read a little worse. Without `letters-small.onnx` the earlier `letters.onnx` is used. The choice of models is explained in [12-models](12-models.md) and [ADR-006](adr/README.md).
 
@@ -74,6 +74,7 @@ Known limits:
 - Real cursive handwriting stays a picture. Clear handwriting in block letters may become text.
 - Names covered by the words of a stamp may lose letters; the picture of the stamp shows them.
 - Fonts are only told apart as with and without serifs. Painted grounds are kept in cells of tables with borders only.
+- A decimal point that the reader drops leaves two numbers («11 20») without a mark.
 - In blurred photos small print and pale lines may stay pictures.
 - HEIC photos are not accepted.
 

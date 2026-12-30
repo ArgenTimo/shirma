@@ -733,6 +733,12 @@ fn clean_attributes(pkg: &mut Package, part: &str, names: &mut Names) -> Result<
             custom_style = id.is_some_and(|(_, r)| names.custom.contains(&xml::unescape(&src[r.clone()])));
         }
         for (key, r) in attributes {
+            // A whole packed copy of the shape, with its text and pictures, and a formula written as XML.
+            if matches!(local(key), "gfxdata" | "equationxml") {
+                let start = key.as_ptr() as usize - src.as_ptr() as usize;
+                edits.push((start..r.end + 1, String::new()));
+                continue;
+            }
             let new = match (name, local(key)) {
                 (_, "href" | "src" | "althref") => {
                     let reference =

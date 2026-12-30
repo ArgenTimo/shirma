@@ -295,3 +295,13 @@ fn fields_that_stay_work_after_a_field_inside_them() {
     let texts = cleaned(&body);
     assert_eq!(texts, [" =  PAGE  + n1 ", " TOC \\o \"1-3\" ", " \\h \\b n1 ", " REF n1  PAGE  \\h "]);
 }
+
+#[test]
+fn packed_copies_of_shapes_and_formulas_are_removed() {
+    let shape = "<w:p><w:r><w:pict><v:shape id=\"_x0000_s1\" o:gfxdata=\"UEsDBPRIVATE\" style=\"x\"/><v:rect equationxml='PRIVATE' o:gfxdata = \"PRI&#xA;VATE\"/></w:pict></w:r><w:r><w:t>text</w:t></w:r></w:p>";
+    let mut pkg = with(&[("word/document.xml", format!("<w:document {NS}><w:body>{shape}</w:body></w:document>"))]);
+    sanitize(&mut pkg).unwrap();
+    let doc = pkg.part_str("word/document.xml").unwrap();
+    assert!(!doc.contains("PRI") && !doc.contains("VATE") && !doc.contains("gfxdata"), "{doc}");
+    assert!(doc.contains("style=\"x\"") && doc.contains("<w:t>text</w:t>"), "{doc}");
+}

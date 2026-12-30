@@ -818,7 +818,7 @@ impl<'a> Search<'a> {
             // The numbers belong to the value whatever its kind: without them it is not back.
             Kind::Address | Kind::Person | Kind::City | Kind::Other => {
                 let before = self.edits.len();
-                let code = r.kind == Kind::Address && !r.mock.chars().any(char::is_lowercase);
+                let code = is_code(r);
                 let found = code || self.names(r, spelling);
                 self.house_numbers(r, before) && found
             }
@@ -1407,8 +1407,7 @@ impl<'a> Search<'a> {
         }
         if matches!(r.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other | Kind::Org) {
             let own = self.context.gender(&r.mock);
-            let coded = |w: &str| r.kind == Kind::Address && !w.contains(char::is_lowercase);
-            let list = name_words(&r.mock).into_iter().filter(|w| !keeps(w) && is_capital(w) && !coded(w));
+            let list = name_words(&r.mock).into_iter().filter(|w| !keeps(w) && is_capital(w) && !is_code(r));
             for (i, mock) in list.filter(|w| w.chars().count() > 2).enumerate() {
                 let given = i > 0 || self.context.is_first_name(mock);
                 let word = |n: usize| &self.text[self.words[n].clone()];
@@ -1857,7 +1856,17 @@ pub(crate) fn restore_with(
         if repeated.insert((r.kind, r.original.as_str())) {
             let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
             for (t, s) in searches.iter_mut().enumerate().filter(|(t, _)| !same[*t]) {
-                while s.put_whole(r, spelling, i, t, &mut placed) {}
+                loop {
+                    let before = s.edits.len();
+                    if !s.put_whole(r, spelling, i, t, &mut placed) {
+                        break;
+                    }
+                    // Said to be put but nothing changed: it would be said for ever.
+                    if s.edits.len() == before {
+                        placed.pop();
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2300,6 +2309,13 @@ fn one_person(source: &Source, a: usize, b: usize) -> bool {
     !(complete(a) && complete(b)) && !union && plain && word.split_whitespace().count() <= 2
 }
 
+/// A postcode ("BS1 6QT"): numbers with letters and no word to look for. A town in capitals is not one.
+fn is_code(r: &Replacement) -> bool {
+    let number = |w: &str| w.contains(|c: char| c.is_ascii_digit());
+    let wordless = |w: &str| number(w) || w.chars().count() < 3 && !w.contains(char::is_lowercase);
+    r.kind == Kind::Address && number(&r.mock) && r.mock.split(|c: char| !c.is_alphanumeric()).all(wordless)
+}
+
 /// The mock alone is enough to know the original, wherever it stands.
 fn is_unique(r: &Replacement) -> bool {
     match r.kind {
@@ -2561,6 +2577,64 @@ mod tests {
             let r = restore(&source, &plain_package(&sent), h.lang, &list).unwrap();
             assert_eq!(r.missing, [0], "{seed}");
             assert!(!texts(&r.file)[0].contains("Station") && !r.leftovers.is_empty(), "{seed}");
+        }
+    }
+
+    /// An address in capitals without a number has nothing in common with a postcode: it is found by its words, and
+    /// the search ends.
+    #[test]
+    fn an_address_in_capitals_without_a_number_comes_back() {
+        let cases = [
+            ("ПОЛЯНИЦА", "ЧЕРНОВКА", Lang::Ru),
+            ("ПОРТ БАТУМИ", "ПОРТ ЗАРЕЧЬЕ", Lang::Ru),
+            ("PORTO", "BELMARE", Lang::It),
+        ];
+        for (address, mock, lang) in cases {
+            let line = format!("[[Address|{address}]]");
+            let (p, ps, all) = marked(&[&line, "The seal of the office stands below", &line]);
+            let mut h = hide(&p, &ps, &all, 1).unwrap();
+            for r in &mut h.replacements {
+                r.mock = mock.into();
+            }
+            let list = spellings(&h.replacements, lang, lang, &mut NoPhrases);
+            let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang };
+            let sent = |t: &str| plain_package(&[t.to_string(), ps[1].text.clone(), t.to_string()]);
+            // Lost by the translator: never said to be back.
+            let r = restore(&source, &sent("Nothing"), lang, &list).unwrap();
+            assert!(!r.missing.is_empty(), "{address}");
+            let r = restore(&source, &sent(mock), lang, &list).unwrap();
+            assert_eq!((texts(&r.file), r.missing), (vec![address.into(), ps[1].text.clone(), address.into()], vec![]));
+        }
+    }
+
+    /// Forms are often filled in capitals.
+    #[test]
+    fn addresses_in_capitals_come_back_whole_or_are_reported() {
+        let list = [
+            "KOLKHIDA KONSERV · [[Address|BATUMI]]",
+            "[[Address|BATUMI, 12]]",
+            "[[Address|УЛ. САДОВАЯ, Д. 15, КВ. 7]]",
+            "[[Address|М. ЧЕРНІГІВ, ВУЛ. ШЕВЧЕНКА, 41]]",
+            "[[Address|Г. БОРИСОВ, УЛ. ЛЕНИНА, 3]]",
+            "[[Address|318 STATION ROAD, PRESTON, PR1 2XY]]",
+            "[[Address|VIA ROMA 14, TORINO]]",
+            "[[Address|BS1 6QT]]",
+        ];
+        for line in list {
+            let (p, ps, all) = marked(&[line, "The seal of the office stands below", line]);
+            for seed in 0..20 {
+                let h = hide(&p, &ps, &all, seed).unwrap();
+                assert!(crate::hide::not_back(&p, &ps, &h).unwrap().is_empty(), "{line} {seed}");
+                let known = spellings(&h.replacements, h.lang, h.lang, &mut NoPhrases);
+                let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang: h.lang };
+                // Other words around, so nothing is taken from the original by its place.
+                let sent: Vec<String> = texts(&h.file).iter().map(|t| format!("Page one: {t}")).collect();
+                let r = restore(&source, &plain_package(&sent), h.lang, &known).unwrap();
+                let whole = |i: usize| texts(&r.file)[i] == format!("Page one: {}", ps[i].text);
+                let told = !r.missing.is_empty() || !r.leftovers.is_empty();
+                assert!(whole(0) && whole(2) || told, "{line} {seed} {:?}", texts(&r.file));
+                assert!(whole(0) && whole(2), "not whole: {line} {seed} {sent:?} {:?}", texts(&r.file));
+            }
         }
     }
 

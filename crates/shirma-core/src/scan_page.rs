@@ -499,6 +499,8 @@ pub(crate) struct Grid {
     pub open: bool,
     /// The ground of each of `cells`; empty when nothing is painted.
     pub shades: Vec<Option<Color>>,
+    /// Pictures that are all there is in their cell, each with a point of the sheet inside that cell.
+    pub pictures: Vec<((f32, f32), Picture)>,
 }
 
 /// Row and column of a cell, or how many columns and rows it takes.
@@ -584,7 +586,7 @@ pub(crate) fn grids(rules: &[Rule], sheet: (f32, f32)) -> (Vec<Grid>, Vec<Rule>)
         }
         let mut lines: Vec<Rule> = own.iter().map(|&i| down[i]).collect();
         lines.extend(across.iter().map(|&i| flat[i]));
-        out.push(Grid { xs, ys, lines, open: false, shades: vec![] });
+        out.push(Grid { xs, ys, lines, open: false, shades: vec![], pictures: vec![] });
     }
     let mut loose: Vec<Rule> = Vec::new();
     for (h, taken) in flat.drain(..).zip(taken) {
@@ -730,6 +732,10 @@ impl Grid {
         for r in rules {
             content[find(r.left.midpoint(r.right), r.top - 1.0)].1.push(r);
         }
+        let mut pictures: Vec<Option<Block>> = vec![None; cols * rows];
+        for ((x, y), p) in &self.pictures {
+            pictures[find(*x, *y)] = Some(Block::Picture(p.clone()));
+        }
         for row in content.chunks_mut(cols) {
             one_weight(row);
         }
@@ -746,7 +752,9 @@ impl Grid {
                 let blocks = if top == r {
                     let (own, rules) = std::mem::take(&mut content[r * cols + c]);
                     let mut cursor = self.ys[r];
-                    flow(own, vec![], rules, self.xs[c], self.xs[c + w], &mut cursor)
+                    let mut blocks = flow(own, vec![], rules, self.xs[c], self.xs[c + w], &mut cursor);
+                    blocks.extend(pictures[r * cols + c].take());
+                    blocks
                 } else {
                     Vec::new()
                 };
@@ -1026,7 +1034,7 @@ fn open_grid(free: &mut Vec<Known>, rules: &[Rule]) -> Option<Grid> {
             free.push((Row { words: part.to_vec(), ..row.clone() }, own));
         }
     }
-    Some(Grid { xs, ys, lines: rules.to_vec(), open: true, shades: vec![] })
+    Some(Grid { xs, ys, lines: rules.to_vec(), open: true, shades: vec![], pictures: vec![] })
 }
 
 /// Each of the two pages is laid out by itself.
@@ -1499,8 +1507,17 @@ fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block
         .collect();
     steps.sort_by(f32::total_cmp);
     let usual = steps.get(steps.len() / 4).copied().unwrap_or(1.2).clamp(0.95, 2.1);
+    // How far to the right the lines around this one reach: those that begin at the same place, evenly spaced.
+    let mut reach: Vec<f32> = Vec::new();
+    let even = |a: &Line, b: &Line| {
+        (a.left() - b.left()).abs() < 0.5 * a.size && b.base - a.base < usual * 1.22 * a.size.max(1.0)
+    };
+    for run in lines.chunk_by(even) {
+        let most = run.iter().map(Line::right).fold(0.0, f32::max);
+        reach.extend(run.iter().map(|_| most));
+    }
     let mut groups: Vec<Vec<Line>> = Vec::new();
-    for l in lines {
+    for (l, reach) in lines.into_iter().zip(reach) {
         let goes_on = groups.last().is_some_and(|g| {
             let (first, prev) = (&g[0], &g[g.len() - 1]);
             let step = (l.base - prev.base) / prev.size.max(1.0);
@@ -1528,6 +1545,17 @@ fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block
             }
             let hangs = g.len() == 1 && shift.abs() < 45.0;
             let level = shift.abs() < 0.5 * l.size;
+            // The next word had room on the line before, so the writer began a new line.
+            let first_word =
+                start.chars().take_while(|c| *c != ' ').count() as f32 / start.chars().count().max(1) as f32;
+            if level && !open && prev.right() + 0.25 * l.size + first_word * word < reach - 1.5 * l.size {
+                return false;
+            }
+            // Two lines set against the right edge, neither of which begins at the left one.
+            let right = (l.right() - prev.right()).abs() < 0.3 * l.size && l.left() - x0 > 1.5 * l.size;
+            if right && !level && !low && !open && g.len() == 1 && x1 - l.right() < l.size {
+                return false;
+            }
             if !(level || hangs && (shift < 0.0 || marker(&prev.text()))) {
                 return false;
             }
@@ -1914,7 +1942,8 @@ pub(crate) fn page(mut seen: Seen) -> (Vec<Block>, [f32; 4]) {
     let top = top.fold(60.0, f32::min).clamp(6.0, 60.0);
     let bottom = 8.0;
     let mut cursor = top;
-    let mut blocks: Vec<Block> = seen.cuts.into_iter().map(Block::Picture).collect();
+    let cuts = into_cells(&rows, &mut seen.grids, seen.cuts);
+    let mut blocks: Vec<Block> = cuts.into_iter().map(Block::Picture).collect();
     let text = flow(rows, seen.grids, seen.rules, left, right, &mut cursor);
     blocks.extend(text);
     squeeze(&mut blocks, cursor - (seen.height - bottom - 2.0));
@@ -1971,6 +2000,47 @@ pub(crate) fn sure(blocks: &mut [Block], mean: f32) -> f32 {
     if marks > 3 && doubtful * 2 > all { mean.min(CLEAR - 0.01) } else { mean }
 }
 
+/// A digit that could not be read must stay in its row of the table. Tied to the sheet it would slip against another
+/// name, because rows in Word are never exactly as high as on paper. The pictures of other places are returned.
+fn into_cells(rows: &[Known], grids: &mut [Grid], cuts: Vec<Picture>) -> Vec<Picture> {
+    let middle = |r: &Row| (r.words[0].left.midpoint(r.words[r.words.len() - 1].right), r.base - r.size * 0.3);
+    let centre = |p: &Picture| match p.place {
+        crate::blocks::Place::OnPage { left, top, .. } => Some((left + p.width / 2.0, top + p.height / 2.0)),
+        crate::blocks::Place::Inline { .. } => None,
+    };
+    let inside = |c: &Rule, (x, y): (f32, f32)| x > c.left && x < c.right && y > c.top && y < c.bottom;
+    let points: Vec<_> = cuts.iter().filter_map(centre).collect();
+    let mut out = Vec::new();
+    for mut p in cuts {
+        let place = centre(&p).and_then(|at| {
+            let (g, cell) = grids.iter_mut().find_map(|g| {
+                let cell = g.cells().into_iter().find(|c| inside(c, at))?;
+                Some((g, cell))
+            })?;
+            let crate::blocks::Place::OnPage { left, top, .. } = p.place else { return None };
+            let fits = left > cell.left - 3.0
+                && top > cell.top - 3.0
+                && left + p.width < cell.right + 3.0
+                && top + p.height < cell.bottom + 3.0;
+            let alone = !rows.iter().any(|(r, _)| inside(&cell, middle(r)))
+                && points.iter().filter(|q| inside(&cell, **q)).count() == 1;
+            (fits && alone).then_some((g, cell, at, left, top))
+        });
+        let Some((g, cell, at, left, top)) = place else {
+            out.push(p);
+            continue;
+        };
+        // The row must not grow: a line of text keeps some room under a picture.
+        let room = (cell.bottom - cell.top - 4.5).max(4.0);
+        let k = (room / p.height).min(1.0);
+        (p.width, p.height) = (p.width * k, p.height * k);
+        let before = (top - cell.top).min(room - p.height).max(0.0);
+        p.place = crate::blocks::Place::Inline { align: Align::Left, left: (left - cell.left).max(0.0), before };
+        g.pictures.push((at, p));
+    }
+    out
+}
+
 /// One sheet is one page: what does not fit is taken from the empty places.
 fn squeeze(blocks: &mut [Block], over: f32) {
     if over <= 0.0 {
@@ -2006,6 +2076,51 @@ mod tests {
     fn sheet(rows: Vec<Row>, rules: &[Rule]) -> (Vec<Block>, [f32; 4]) {
         let (grids, rules) = grids(rules, (595.0, 842.0));
         page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts: Vec::new() })
+    }
+
+    #[test]
+    fn a_line_broken_early_is_a_new_paragraph() {
+        let text = |lines: &[&str]| {
+            let rows = lines.iter().enumerate().map(|(i, t)| row(60.0, 100.0 + 14.0 * i as f32, 10.0, t)).collect();
+            texts(&sheet(rows, &[]).0).len()
+        };
+        let form = [
+            "Citizen Andrew Brown",
+            "born on the fourteenth of March in the town of Millbrook near the river",
+            "and citizen Helen Grey",
+            "born on the second of November in the village of Rossington by the cold northern sea",
+        ];
+        assert_eq!(text(&form), 4);
+        // Ordinary text: the next word had no room.
+        let prose = [
+            "The boat stays at the lower pier until the end of the season and then goes",
+            "to the workshop, where the engine is taken apart and every worn part of it",
+            "is replaced by a new one.",
+        ];
+        assert_eq!(text(&prose), 1);
+        assert_eq!(text(&["About the boat", "and the repair", "of the pier"]), 1);
+    }
+
+    #[test]
+    fn an_unread_digit_stays_in_its_cell() {
+        let mut rules: Vec<Rule> = (0..4).map(|i| flat(100.0 + 14.0 * i as f32, 50.0, 300.0)).collect();
+        rules.extend([50.0, 200.0, 300.0].map(|x| down(x, 100.0, 142.0)));
+        let (grids, rules) = grids(&rules, (595.0, 842.0));
+        let cut = |left: f32, top: f32| Picture {
+            bytes: vec![],
+            format: crate::blocks::Format::Png,
+            width: 6.0,
+            height: 11.0,
+            place: crate::blocks::Place::OnPage { left, top, behind: true },
+        };
+        // The second has a neighbour in its cell, the third lies under the table.
+        let cuts = vec![cut(248.0, 115.5), cut(180.0, 129.5), cut(100.0, 300.0)];
+        let rows = (0..3).map(|i| row(55.0, 111.0 + 14.0 * i as f32, 10.0, "Physics")).collect();
+        let (blocks, _) = page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts });
+        assert_eq!(blocks.iter().filter(|b| matches!(b, Block::Picture(_))).count(), 2);
+        let Some(Block::Table(t)) = blocks.iter().find(|b| matches!(b, Block::Table(_))) else { panic!() };
+        let own = |r: usize| t.rows[r][1].blocks.iter().filter(|b| matches!(b, Block::Picture(_))).count();
+        assert_eq!([own(0), own(1), own(2)], [0, 1, 0]);
     }
 
     fn flat(y: f32, left: f32, right: f32) -> Rule {
