@@ -147,6 +147,9 @@ pub struct Case {
     /// False for a case of an earlier version, which remembered only the last files.
     #[serde(default)]
     pub tracked: bool,
+    /// Words written in boxes are read as words. False for a case of an earlier version: its marks count otherwise.
+    #[serde(default)]
+    pub combs: bool,
     /// How the original was read when the marks were made. Empty in cases of earlier versions.
     #[serde(default)]
     pub reading: String,
@@ -194,6 +197,7 @@ impl Case {
             finished: None,
             made: vec![],
             tracked: true,
+            combs: true,
             reading: String::new(),
             unread: None,
             patches: vec![],

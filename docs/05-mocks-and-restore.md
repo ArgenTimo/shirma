@@ -15,9 +15,17 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - Amounts get a new value of the same shape. An amount in digits and the same amount in words get unrelated mocks, and totals do not add up; the request for the AI says not to correct them.
 - Short numbers (`3`, `30`) get mocks that differ from each other and from the numbers left visible, growing by one digit when one-digit ones run out. In the translation such a number is replaced only if the paragraph has no more of them than there were mocks; otherwise the place is listed for the person.
 
+A word in boxes or with blanks between its letters gets a mock with the same number of letters and the same blanks; each letter goes into its own box, so the formatting of the cells is not touched. On the way back the mock is searched for with and without the blanks. Real data with more letters than boxes puts the rest into the last box; with fewer, the last boxes stay empty.
+
+Documents saved before version 0.4.1 are read without joining the boxes (`Case.combs`), because their marks count the paragraphs that way.
+
+- A paper in two languages names the same people twice. A name met in the second language gets the same mock spelled in that language (`Семянюк` and `Семенюк`), and a long number written with another prefix keeps its invented digits and letters. The language is judged paragraph by paragraph, only by letters the other languages do not have.
+
 ## The record
 
 Every hidden place has a record: the original, the mock, the paragraph and the exact position in it. Before a file is saved the program checks that each place has a record and that the document holds exactly these mocks in these positions; otherwise no file is made. If no plausible mock can be made, a numbered key like `X0001` takes its place. Data whose mock is not found in the translation is listed for the person together with its place in the original.
+
+The new file is then restored on the spot, untranslated, with the same search that later reads a translation, and every paragraph is compared with the original. If one differs, other mocks are tried twice; then each value of that paragraph becomes one numbered key; if even that does not help, the place is shown to the person, who hides the whole line with one button, corrects it or saves the file as it is. An error in this check itself never stops the work: the file is made with a note.
 
 A mock depends only on the secret seed of the case and on the hidden text, not on the other marks. When the marks change after a file was saved, the earlier list of mocks is kept in the case, and the translation is compared with every saved list.
 
@@ -31,13 +39,17 @@ The translation is accepted as a Word file or as pasted text.
 
 1. The program finds the document: the one whose mocks occur most in the translation. If fewer than about a third of them do, it says that the translation does not belong to any document.
 2. Paragraphs of the original and the translation are matched by order, digits, mocks, length and place in a table; one paragraph may match up to six, and a whole cell written as one paragraph takes all paragraphs of that cell (`align.rs`). Nothing in this depends on the language. Paragraphs that moved, such as a header put into the text, are matched afterwards by what they share.
-3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Exact kinds go first, names and short numbers last.
+3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Between Cyrillic and Latin every letter has a list of its spellings (passports of Belarus, Russia and Ukraine, ISO 9, BGN, everyday habits), and first names and patronymics are known in all three languages (`sound.rs`); each part of a name is looked for by itself. Exact kinds go first, names and short numbers last.
 4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
 5. Real data that already stands in the translation is reported as such: the translation was probably made from the original.
 6. The last resort, only if the paragraphs match one to one: when a paragraph has exactly as many unexplained numbers of the same look as hidden ones that were not found, the originals are put there in order and listed for checking.
 7. The remainder is listed for the person. The model is not used in this search.
 
+If a mock was not found, or a word of the finished text can be read as a mock in any of these spellings, the file is not saved yet: the person first sees the list of what stayed invented, then saves.
+
 All the places found are replaced in one pass, so that an inserted original is not taken for another mock. Words that still resemble mocks are listed too.
+
+A value comes back with all its parts or not at all. This includes the numbers inside a value of any kind: a model may take "Ms Helen Marsh Flat 7, 318 Station Road" for one person, and a real street next to an invented house is a wrong address that nobody notices. Invented numbers left beside words that were put back are listed.
 
 A name comes back whole or not at all: when a part of it is not found, or two hidden parts of one name do not both come back, the whole name stays invented and is listed. A real surname next to an invented initial would look right and go unnoticed. A repeated mock is replaced everywhere, and anything that still looks like a mock is reported.
 

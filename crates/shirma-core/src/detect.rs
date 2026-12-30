@@ -6,13 +6,14 @@
 pub mod ask;
 mod judge;
 
+use crate::comb::View;
 use crate::docx::Paragraph;
 use crate::lang::{self, Lang, distance};
 use crate::mock;
 use crate::rules::{self, Finding, Kind, overlaps};
-use judge::{Lower, Verdict, is_common, is_name_like, is_person_shape, is_rubbish, judge};
+use judge::{Lower, Verdict, is_common, is_dictionary, is_name_like, is_person_shape, is_rubbish, judge};
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -66,7 +67,7 @@ pub fn chosen(findings: &[Vec<Finding>], on: impl Fn(Kind) -> bool) -> Vec<Vec<F
 
 /// Whether a word of a title is an ordinary one: «Северный» of ООО «Северный причал» gives nobody away when it is alone.
 pub(crate) fn is_ordinary(word: &str) -> bool {
-    is_common(word)
+    is_common(word) || is_dictionary(word)
 }
 
 /// What the model said, after the check of every quote.
@@ -79,7 +80,48 @@ struct Heard {
     distorted: Vec<(Range<usize>, String)>,
 }
 
-pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMut(usize, usize)) -> Detection {
+/// Words written letter by letter, in boxes or with blanks, are read as words. What is not found in them is asked
+/// about: a person looks at every such word that is not an ordinary one.
+pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, progress: impl FnMut(usize, usize)) -> Detection {
+    let view = View::new(ps);
+    let mut d = detect_words(&view.ps, finder, progress);
+    let lower = Lower::new(view.ps.iter().map(|p| p.text.as_str()));
+    for (i, r) in view.bare(&d.findings, &d.doubts) {
+        let text = &view.ps[i].text;
+        let own = &text[r.clone()];
+        let ordinary = |w: &Range<usize>| is_common(&own[w.clone()]) || lower.has(&own[w.clone()]);
+        let digits = own.contains(|c: char| c.is_ascii_digit());
+        let list = words(own);
+        if !digits && !list.is_empty() && list.iter().all(ordinary) {
+            continue;
+        }
+        // «Дата рождения | 0 3 1 2 1 9 8 4»: a date without points.
+        let label = view.ps[..i].iter().rev().map(|p| p.text.trim()).find(|t| !t.is_empty()).unwrap_or("");
+        let birth =
+            rules::says_birth(&text[..r.start]) || text[..r.start].trim().is_empty() && rules::says_birth(label);
+        if birth && own.chars().filter(char::is_ascii_digit).count() >= 6 {
+            d.findings[i].retain(|f| !overlaps(&f.range, &r));
+            let mut f = Finding::new(r, Kind::DocNumber);
+            f.also.push(Kind::Birth);
+            d.findings[i].push(f);
+            d.findings[i].sort_by_key(|f| f.range.start);
+        } else {
+            d.doubts.push((i, r));
+        }
+    }
+    d.doubts.sort_by_key(|(i, r)| (*i, r.start));
+    for (i, list) in d.findings.iter_mut().enumerate() {
+        for f in list {
+            f.range = view.back(i, &f.range);
+        }
+    }
+    for (i, r) in &mut d.doubts {
+        *r = view.back(*i, r);
+    }
+    d
+}
+
+fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMut(usize, usize)) -> Detection {
     let lower = Lower::new(ps.iter().map(|p| p.text.as_str()));
     let money = money_tables(ps);
     let mut sure: Vec<Vec<Finding>> = ps.iter().zip(&money).map(|(p, m)| by_rules(&p.text, *m, &lower)).collect();
@@ -209,7 +251,8 @@ pub fn detect(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl FnMu
         found.extend(numbers);
         let shut: Vec<Finding> = found.iter().filter(|f| f.kind.hidden_by_default()).cloned().collect();
         let open: Vec<Finding> = found.into_iter().filter(|f| !f.kind.hidden_by_default()).collect();
-        d.findings[i] = around(&p.text, join_names(&p.text, merge(&p.text, shut)), open);
+        let shut = without_addresses(&p.text, join_names(&p.text, merge(&p.text, shut)));
+        d.findings[i] = around(&p.text, shut, open);
     }
     mark_births(ps, &mut d.findings);
     let cells: Vec<(bool, &str)> = ps.iter().map(|p| (p.in_table, p.text.as_str())).collect();
@@ -374,6 +417,8 @@ fn by_rules(text: &str, money: bool, lower: &Lower) -> Vec<Finding> {
         |ranges: Vec<Range<usize>>, kind| found.extend(ranges.into_iter().map(|range| Finding::new(range, kind)));
     add(rules::addresses(text), Kind::Address);
     add(rules::written_dates(text), Kind::Date);
+    add(rules::town_phones(text), Kind::Phone);
+    add(rules::papers(text), Kind::DocNumber);
     let sums = rules::sums_in_words(text);
     let counts = rules::numerals(text).into_iter().filter(|r| !sums.iter().any(|s| overlaps(s, r))).collect();
     add(sums, Kind::Amount);
@@ -441,7 +486,17 @@ fn shape(text: &str) -> String {
 
 /// A cell or a short line with the label and the next one with the value: "Cognome" | "Tessarolo", «Код подразделения» | «692-001».
 fn forms(ps: &[Paragraph]) -> Vec<(usize, Finding)> {
-    let mut out: Vec<(usize, Finding)> = Vec::new();
+    let mut out: Vec<(usize, Finding)> = under_heads(ps);
+    // «Исп. Лось О.В.» and the number under it or in the next column.
+    for i in (0..ps.len()).filter(|i| rules::is_town_phone(&ps[*i].text)) {
+        let full = |j: &usize| !ps[*j].text.trim().is_empty();
+        let near = (0..i).rev().filter(full).take(2).chain((i + 1..ps.len()).filter(full).take(1));
+        let text = &ps[i].text;
+        if near.into_iter().any(|j| rules::says_who_prepared(&ps[j].text)) {
+            let start = text.find(|c: char| c == '(' || c.is_ascii_digit()).unwrap_or(0);
+            out.push((i, Finding::new(start..text.trim_end().len(), Kind::Phone)));
+        }
+    }
     for i in 1..ps.len() {
         let (before, text) = (&ps[i - 1].text, &ps[i].text);
         // «Код подразделения» | «692-001» | «160-004»: the second party's value looks the same and shares the label.
@@ -509,6 +564,73 @@ fn tables(ps: &[Paragraph]) -> Vec<Range<usize>> {
 
 /// Tells dates of birth and death from the others: by the words around, by the cell before, right after a name, and the
 /// same day anywhere else in the document.
+/// "Ms Ada Holt Flat 9, 214 Mill Road": without a comma the name takes the address along. A name comes back word by
+/// word, and the numbers of the stand-in would stay.
+fn without_addresses(text: &str, list: Vec<Finding>) -> Vec<Finding> {
+    static HOUSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"[ \u{a0},(]+(?P<v>(?i:(?:flat|apartment|apt|unit|suite|house)\b\.?[ \u{a0}]*\d|(?:ул|улица|вул|вуліца|вулиця|просп|пр-т|пер|кв|д|via|viale|piazza|corso)\b[.\p{L}\d \u{a0}]*?\d)|\d+\p{L}?[ \u{a0}]\p{Lu}\p{Ll}+)",
+        )
+        .expect("valid rule")
+    });
+    let mut out = Vec::new();
+    for mut f in list {
+        let house = HOUSE.captures(&text[f.range.clone()]).filter(|_| f.kind == Kind::Person);
+        if let Some((gap, v)) = house.and_then(|c| Some((c.get(0)?.start(), c.name("v")?.start()))).filter(|x| x.0 > 0)
+        {
+            let (from, end) = (f.range.start, f.range.end);
+            out.push(Finding::new(from + v..end, Kind::Address));
+            f.range.end = from + gap;
+        }
+        out.push(f);
+    }
+    out.sort_by_key(|f| f.range.start);
+    out
+}
+
+/// For every cell of a table the paragraph that heads its column: the nearest one above without digits that names
+/// something the rules know.
+fn heads(ps: &[Paragraph]) -> Vec<Option<usize>> {
+    let mut known: HashMap<(&str, usize, usize), usize> = HashMap::new();
+    let mut out = vec![None; ps.len()];
+    for (i, p) in ps.iter().enumerate() {
+        let Some(c) = p.cell else { continue };
+        let column = (p.part.as_str(), c.table, c.column);
+        out[i] = known.get(&column).copied().filter(|h| ps[*h].cell.is_some_and(|x| x.row < c.row));
+        let short = p.text.chars().count() < 60 && !p.text.contains(|c: char| c.is_ascii_digit());
+        if short && (rules::says_birth(&p.text) || rules::says_other_date(&p.text) || rules::labels_number(&p.text)) {
+            known.insert(column, i);
+        }
+    }
+    out
+}
+
+/// Numbers under «Паспорт», «Телефон», "Account number": the head of the column is their label.
+fn under_heads(ps: &[Paragraph]) -> Vec<(usize, Finding)> {
+    let mut out = Vec::new();
+    for (i, head) in heads(ps).into_iter().enumerate() {
+        let Some(head) = head.map(|h| ps[h].text.as_str()).filter(|h| rules::labels_number(h)) else { continue };
+        let text = &ps[i].text;
+        let label = format!("{}: ", head.trim().trim_end_matches(':'));
+        let own = rules::find_near(&[&label, text.as_str()].concat(), false);
+        let mut found: Vec<Finding> = own
+            .into_iter()
+            .filter(|f| f.range.start >= label.len() && f.kind.hidden_by_default())
+            .map(|f| Finding::new(f.range.start - label.len()..f.range.end - label.len(), f.kind))
+            .collect();
+        // Nothing but a number: the head is enough, whatever its shape.
+        let bare = text.trim();
+        let digits = bare.chars().filter(char::is_ascii_digit).count();
+        let sign = |c: char| c.is_ascii_digit() || c.is_uppercase() || " \u{a0}-()+/№".contains(c);
+        if found.is_empty() && digits >= 5 && bare.chars().all(sign) {
+            let from = text.len() - text.trim_start().len();
+            found.push(Finding::new(from..from + bare.len(), Kind::DocNumber));
+        }
+        out.extend(found.into_iter().map(|f| (i, f)));
+    }
+    out
+}
+
 fn mark_births(ps: &[Paragraph], findings: &mut [Vec<Finding>]) {
     /// Nobody signs contracts and gets diplomas younger.
     const GROWN: i32 = 14;
@@ -533,6 +655,7 @@ fn mark_births(ps: &[Paragraph], findings: &mut [Vec<Finding>]) {
         }
         out
     };
+    let heads = heads(ps);
     let mut days = Vec::new();
     // The last paragraph that is a date of birth and nothing else.
     let mut alone: Option<usize> = None;
@@ -553,6 +676,15 @@ fn mark_births(ps: &[Paragraph], findings: &mut [Vec<Finding>]) {
             let before = ps[i - 1].text.trim_end_matches(|c: char| !c.is_alphanumeric());
             before.chars().count() < 60 && rules::says_birth(before)
         };
+        // The head of the column decides, then the field to the left: «Дата основания | 12.03.2009» is not a birth.
+        let head = heads[i].map(|h| ps[h].text.as_str());
+        let born_column = head.is_some_and(rules::says_birth);
+        let field = i > 0 && !ps[i - 1].text.contains(|c: char| c.is_ascii_digit()) && ps[i - 1].in_table;
+        let other = !born_column
+            && (head.is_some_and(rules::says_other_date) || field && rules::says_other_date(&ps[i - 1].text));
+        if born_column {
+            born.push(dates[0].clone());
+        }
         let old = |r: &Range<usize>| year(&p.text[r.clone()]).is_some_and(|y| y + GROWN <= latest);
         // A child in a table of a family: the cell before holds nothing but the name.
         let child = i > 0 && staff[i] && {
@@ -561,7 +693,7 @@ fn mark_births(ps: &[Paragraph], findings: &mut [Vec<Finding>]) {
         };
         // The seller's date, then the buyer's.
         let twin = i > 0 && alone == Some(i - 1);
-        if only && (label || child || twin || staff[i] && old(&dates[0])) {
+        if only && (label || !other && (child || twin || staff[i] && old(&dates[0]))) {
             born.push(dates[0].clone());
             alone = Some(i);
         }
@@ -1395,7 +1527,8 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(us
             let first = starts_sentence(text, w.start) && !labelled;
             let shaped = is_person_shape(word);
             let ask = match (shouting, first) {
-                (true, _) => shaped || pair,
+                // "OFFICINE RAVEGLIA": the noun is not worth a question, the word beside it is.
+                (true, _) => (shaped || pair) && !is_dictionary(word),
                 (_, true) => pair && (shaped || beside(all.get(n + 1)) && is_person_shape(&text[all[n + 1].clone()])),
                 // In a sentence a capital letter is a name; English and Italian forms use capitals freely.
                 _ => shaped || pair || is_cyrillic(word) && !labelled && !judge::is_quality(word),
@@ -1413,6 +1546,7 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(us
                 && text[f.range.clone()].chars().all(|c| c.is_ascii_digit())
                 && !unit(f.range.end)
         };
+        out.extend(rules::like_phones(text).into_iter().filter(|r| !hidden(r)).map(|r| (i, r)));
         if !p.in_table && text.contains(char::is_alphabetic) {
             out.extend(findings[i].iter().filter(lonely).map(|f| (i, f.range.clone())));
         }
@@ -1440,6 +1574,13 @@ mod tests {
         }
     }
 
+    /// Without a model: the shown text and the questions.
+    fn plain(lines: &[&str]) -> (Vec<String>, usize) {
+        let ps: Vec<Paragraph> = lines.iter().map(|l| para(l)).collect();
+        let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
+        (masked(&ps, &d), d.doubts.len())
+    }
+
     fn para(text: &str) -> Paragraph {
         Paragraph {
             part: "d".into(),
@@ -1448,6 +1589,8 @@ mod tests {
             page_break_before: false,
             segments: vec![],
             pictures: vec![],
+            comb: false,
+            cell: None,
         }
     }
 
@@ -1762,6 +1905,73 @@ mod tests {
         assert!(d.unchecked_pages.is_empty());
     }
 
+    fn run(lines: &[&str], answer: Vec<(Kind, &'static str)>) -> Detection {
+        let ps: Vec<Paragraph> = lines.iter().map(|t| para(t)).collect();
+        detect(&ps, &mut Fake(answer), |_, _| {})
+    }
+
+    /// Heads of a table that the model took for companies in a real run, with names around them.
+    #[test]
+    fn heads_of_tables_and_codes_are_not_names() {
+        let org = |t| (Kind::Org, t);
+        let d = run(
+            &[
+                "VISURA ORDINARIA SOCIETÀ DI CAPITALE",
+                "Addetti al 30/06/2025",
+                "Carica",
+                "Nominato il",
+                "Socio",
+                "Quota in Euro",
+                "Кредити ЄКТС",
+                "Архітектура будівель",
+                "АКПА",
+                "De Vescovi Silvia Teresa",
+                "Officine Ravegna",
+            ],
+            vec![
+                org("VISURA ORDINARIA SOCIETÀ DI CAPITALE"),
+                org("Addetti al 30/06/2025"),
+                org("Carica"),
+                org("Nominato il"),
+                org("Socio"),
+                org("Quota in Euro"),
+                org("ЄКТС"),
+                org("Архітектура будівель"),
+                org("АКПА"),
+                (Kind::Person, "De Vescovi Silvia Teresa"),
+                org("Officine Ravegna"),
+            ],
+        );
+        for (i, list) in d.findings.iter().enumerate().take(9) {
+            assert!(!list.iter().any(|f| f.kind.hidden_by_default()), "line {i}: {list:?}");
+        }
+        assert_eq!(d.findings[9][0].range, 0..24, "the particle is a part of the surname");
+        assert!(d.findings[10].iter().any(|f| f.kind == Kind::Org), "one unknown word makes it a name");
+        assert!(d.doubts.is_empty(), "{:?}", d.doubts);
+    }
+
+    /// A shop may be called by a common noun, and a surname may look like one.
+    #[test]
+    fn a_noun_of_the_dictionary_is_asked_about_and_a_surname_is_hidden() {
+        let d = run(
+            &["Vetreria Officina", "Conti", "Marco", "Rea"],
+            vec![
+                (Kind::Org, "Vetreria Officina"),
+                (Kind::Person, "Conti"),
+                (Kind::Person, "Marco"),
+                (Kind::Person, "Rea"),
+            ],
+        );
+        assert!(d.findings[0].is_empty());
+        assert!(d.doubts.iter().any(|(i, _)| *i == 0));
+        for i in 1..4 {
+            let hidden = d.findings[i].iter().any(|f| f.kind == Kind::Person);
+            assert!(hidden || d.doubts.iter().any(|(n, _)| *n == i), "line {i} is open");
+        }
+        let d = run(&["OFFICINE RAVEGNA"], vec![]);
+        assert_eq!(d.doubts, [(0, 9..16)], "without the model the unusual word is asked about");
+    }
+
     #[test]
     fn headings_and_codes_are_not_names() {
         let t = "Відповідно до ст. 625 Цивільного кодексу України";
@@ -1937,6 +2147,160 @@ mod tests {
             let ps = [para(text)];
             assert_eq!(masked(&ps, &detect(&ps, &mut Fake(vec![]), |_, _| {})), [want]);
         }
+    }
+
+    #[test]
+    fn the_phone_of_the_person_who_prepared_a_letter_is_hidden() {
+        let shown = |lines: &[&str]| {
+            let ps: Vec<Paragraph> = lines.iter().map(|l| para(l)).collect();
+            let d = detect(&ps, &mut Fake(vec![(Kind::Person, "Дрозд")]), |_, _| {});
+            let on = chosen(&d.findings, Kind::hidden_by_default);
+            let text = crate::hide::exposed(&ps, &on, &BTreeSet::new()).len();
+            assert_eq!(text, 0);
+            (masked(&ps, &d).join(" / "), d.doubts.len())
+        };
+        for text in [
+            "Исп. Дрозд Е.К. 305 16 48",
+            "Исп. Е.К. Дрозд, 305 16 48",
+            "Исполнитель: Дрозд Е.К. т. 305-16-48",
+            "Исп.Дрозд Е.К.3051648",
+            "Вык. Дрозд 72 05 31",
+            "Выканаўца Дрозд Е. К. (017) 305 16 48",
+            "Виконавець: Дрозд Е.К., 72 05 31",
+            "Вик. Дрозд Е.К.\n72 05 31",
+            "Е.К. Дрозд 305 16 48",
+            "Исп. Дрозд Е.К. 5 16 48",
+            "Исп. Дрозд Е.К. +375 29 305 16 48",
+            "Исп. Дрозд Е.К. 8 029 305 16 48",
+        ] {
+            let (text, _) = shown(&[text]);
+            assert!(!text.contains(|c: char| c.is_ascii_digit()), "{text}");
+        }
+        for lines in [
+            ["Исп. Дрозд Е.К.", "305 16 48"],
+            ["Начальник отдела Е.К. Дрозд", "тел. 72 05 31"],
+            ["72 05 31", "Исп. Дрозд Е.К."],
+        ] {
+            assert!(!shown(&lines).0.contains(|c: char| c.is_ascii_digit()), "{lines:?}");
+        }
+        // Nobody near: a question.
+        assert_eq!(shown(&["Справки по вопросам приёма: 305 16 48"]).1, 1);
+        assert_eq!(shown(&["305 16 48"]).1, 1);
+        for text in [
+            "Выплатить Дрозду Е.К. 305 164 рубля",
+            "Дрозд Е.К. 21 50 40 руб.",
+            "Дрозд Е.К. 305 16 48 кг",
+            "Согласно ст. 12, 14, 16 и п. 21 22 23",
+            "Закон № 305 16 48 от 12.03.2020",
+            "Тираж 305 164 экз.",
+            "Население 1 305 164 человека",
+            "Дрозд Е.К. 2019 год",
+        ] {
+            let ps = [para(text)];
+            let d = detect(&ps, &mut Fake(vec![(Kind::Person, "Дрозд")]), |_, _| {});
+            assert!(d.findings[0].iter().all(|f| f.kind != Kind::Phone), "{text}: {:?}", d.findings);
+            assert!(d.doubts.is_empty(), "{text}: {:?}", d.doubts);
+        }
+    }
+
+    #[test]
+    fn the_number_of_a_paper_needs_no_sign() {
+        for text in [
+            "свидетельство о регистрации MAA 716402",
+            "Свидетельство о регистрации транспортного средства МАА 716402",
+            "диплом КВ 40162837",
+            "пасведчанне аб рэгістрацыі MAA 716402",
+            "свідоцтво про реєстрацію СХТ 716402",
+            "certificate of registration MAA 716402",
+            "driving licence: HB 716402",
+            "patente di guida U1 7164025",
+            "полис ОСАГО ХХХ 0716402835",
+            "permit RKA 716402",
+        ] {
+            let shown = plain(&[text]).0.concat();
+            assert!(!shown.contains(|c: char| c.is_ascii_digit()), "{text}: {shown}");
+        }
+        for text in
+            ["сертификат СТБ 10023", "certificate ISO 90012", "Лицензия на 2025 год", "Закон от 12.03.2020 № 716-З"]
+        {
+            assert_eq!(plain(&[text]).0.concat(), text);
+        }
+    }
+
+    #[test]
+    fn totals_are_sums_without_a_currency() {
+        for text in [
+            "Total paid out: 1,562.72. Total paid in: 2,836.21.",
+            "Итого: 562,72.",
+            "Усяго: 1 562,72.",
+            "Всього: 562,72",
+            "Totale: 1.562,72.",
+            "Всего к выдаче: 562,72.",
+            "Выплачено 562,72. Остаток 1 836,21.",
+        ] {
+            let shown = plain(&[text]).0.concat();
+            assert!(!shown.contains(|c: char| c.is_ascii_digit()), "{text}: {shown}");
+        }
+        for text in ["Всего часов: 12.50.", "Итого: 5", "Оплата производится по пункту 3.10.", "Всього кредитів: 60,00"]
+        {
+            assert_eq!(plain(&[text]).0.concat(), text);
+        }
+    }
+
+    #[test]
+    fn a_name_does_not_take_the_address_along() {
+        for text in
+            ["Ms Ada Holt-Reeve Flat 9, 214 Mill Road Dunley BS3 1RX", "Ms Ada Holt-Reeve 214 Mill Road Dunley BS3 1RX"]
+        {
+            let package = crate::docx::Package::plain(&[text]);
+            let ps = package.paragraphs().unwrap();
+            let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
+            assert_eq!(&text[d.findings[0][0].range.clone()], "Ms Ada Holt-Reeve");
+            let h = crate::hide::hide(&package, &ps, &chosen(&d.findings, Kind::hidden_by_default), 5).unwrap();
+            let sent = crate::docx::Package::read(&h.file).unwrap();
+            let shown = &sent.paragraphs().unwrap()[0].text;
+            assert!(!["Ada", "Holt", "Mill", "Dunley", "BS3"].iter().any(|w| shown.contains(w)), "{shown}");
+            let source = crate::restore::Source {
+                package: &package,
+                paragraphs: &ps,
+                replacements: &h.replacements,
+                lang: h.lang,
+            };
+            let list = crate::restore::spellings(&h.replacements, h.lang, h.lang, &mut crate::restore::NoPhrases);
+            let back = crate::restore::restore(&source, &sent, h.lang, &list).unwrap();
+            assert_eq!(crate::docx::Package::read(&back.file).unwrap().paragraphs().unwrap()[0].text, text);
+        }
+    }
+
+    #[test]
+    fn the_head_of_a_column_is_a_label() {
+        let table = |rows: &[&str]| {
+            let mut ps = Vec::new();
+            for (n, row) in rows.iter().enumerate() {
+                for (k, cell) in row.split('|').enumerate() {
+                    let cell_at = crate::docx::Cell { table: 1, row: n + 1, column: k + 1 };
+                    ps.push(Paragraph { in_table: true, cell: Some(cell_at), ..para(cell.trim()) });
+                }
+            }
+            let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
+            masked(&ps, &d).join("|")
+        };
+        for head in ["Nato a / il", "Дата рождения", "Дата нараджэння", "Дата народження", "Date of birth"]
+        {
+            let rows = [
+                "Data atto di costituzione | 12/03/2009 | - | -".to_string(),
+                format!("Nome | Carica | {head} | Nominato il"),
+                "- | Procuratore | Milano, 14/04/1972 | 12/03/2009".to_string(),
+                "- | Procuratore | 01/01/1980 | 07/10/2018".to_string(),
+            ];
+            let shown = table(&rows.each_ref().map(String::as_str));
+            assert!(!shown.contains("1972") && !shown.contains("1980"), "{shown}");
+            assert_eq!(shown.matches("12/03/2009").count(), 2, "{shown}");
+        }
+        let shown =
+            table(&["№ | Паспорт | Телефон | Часы", "1 | 4071826 | 72 05 31 | 1200", "2 | KA 40718 | 3051648 | 1300"]);
+        assert_eq!(shown, "№|Паспорт|Телефон|Часы|1|#|#|1200|2|#|#|1300");
+        assert_eq!(plain(&["CAP 10141"]).0.concat(), "CAP #");
     }
 
     #[test]

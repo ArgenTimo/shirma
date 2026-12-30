@@ -2,6 +2,7 @@
 //!
 //! The window decides nothing itself, so tests cover the whole journey.
 
+use crate::comb::View;
 use crate::detect::{self, FindError, Finder, is_capitalised, locate, stem, words};
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
 use crate::edit::{self, Hunk};
@@ -398,9 +399,17 @@ impl Desk {
                     allow(ps, r, &x);
                 }
             }),
+            "hide_lines" => self.change(&text("id"), |ps, r| {
+                let lines = args["paragraphs"].as_array().into_iter().flatten().filter_map(Value::as_u64);
+                for i in lines.filter_map(|i| usize::try_from(i).ok()) {
+                    let size = ps.get(i).map_or(0, |p| p.text.encode_utf16().count());
+                    mark(ps, r, i, 0, size);
+                }
+            }),
             "checked" => self.change(&text("id"), |_, r| r.unchecked.clear()),
             "undo" => self.undo(&text("id")),
-            "save" => self.save(&text("id")),
+            // `anyway`: the person has seen the places that would not come back by themselves.
+            "save" => self.save(&text("id"), args["anyway"].as_bool().unwrap_or(false)),
             "request" => Ok(json!(texts::request(&text("to")))),
             "translated" => {
                 let data = source(Path::new(&text("path")))?;
@@ -418,7 +427,8 @@ impl Desk {
             "spellings" => self.spellings(&text("id")),
             "spell" => self.spell(&text("id"), number("index"), &text("text")),
             "finish" => {
-                let done = self.finish(&text("id"))?;
+                // Without `seen` a file with an open question is not written: the person looks first.
+                let done = self.finish(&text("id"), args["seen"].as_bool().unwrap_or(false))?;
                 tidy(&self.vault, &self.shared, LIMIT);
                 Ok(done)
             }
@@ -441,7 +451,9 @@ impl Desk {
             return Err(texts::EMPTIED.into());
         }
         let data = self.vault.document(id).map_err(|_| texts::GONE.to_string())?;
-        patched(&data, patches)
+        let mut package = patched(&data, patches)?;
+        package.apart = !case.combs;
+        Ok(package)
     }
 
     /// The original, only if the marks and replacements of the case still point at the same places in it.
@@ -889,7 +901,7 @@ impl Desk {
         Ok(json!(look::address(&data)))
     }
 
-    fn save(&self, id: &str) -> Answer {
+    fn save(&self, id: &str, anyway: bool) -> Answer {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
         if !case.review.unchecked.is_empty() {
@@ -923,6 +935,10 @@ impl Desk {
             self.update(id, &case)?;
             return Ok(json!({ "leaks": places, "asked": asked.len(), "hidden": h.leaks.contains(&usize::MAX) }));
         }
+        // Neither other words nor keys helped: these places would come back wrong, so the person decides first.
+        if !h.unsure.is_empty() && !anyway {
+            return Ok(json!({ "leaks": h.unsure, "asked": 0, "hidden": false, "unsure": true }));
+        }
         case.lang = h.lang;
         case.replace(h.replacements);
         // The case first, then the file: a file without a case could never be restored.
@@ -933,7 +949,10 @@ impl Desk {
         case.finished = None;
         case.returned = false;
         self.update(id, &case)?;
-        Ok(json!({"path": path, "lang": case.lang.code(), "count": case.replacements.len()}))
+        let unsure: Vec<&str> = h.unsure.iter().map(|i| ps[*i].text.trim()).collect();
+        Ok(
+            json!({"path": path, "lang": case.lang.code(), "count": case.replacements.len(), "unsure": unsure, "unchecked": h.unchecked}),
+        )
     }
 
     /// Writes next to earlier files and never overwrites an existing one.
@@ -1037,7 +1056,7 @@ impl Desk {
         self.spellings(id)
     }
 
-    fn finish(&self, id: &str) -> Answer {
+    fn finish(&self, id: &str, seen: bool) -> Answer {
         let _guard = lock(&self.shared.edit);
         let tell = |percent| self.shared.finished.store(percent, Ordering::Relaxed);
         tell(0);
@@ -1063,6 +1082,20 @@ impl Desk {
         let source = Source { package: &package, paragraphs: &ps, replacements: &case.replacements, lang: case.lang };
         let r =
             restore::restore_telling(&source, &sent, to, &list, &tell).map_err(|_| texts::NOT_RESTORED.to_string())?;
+        let places = |of: &[usize]| -> Vec<Value> {
+            of.iter()
+            .map(|i| {
+                let x = &case.replacements[*i];
+                let text = list.iter().find(|s| s.kind == x.kind && s.original == x.original).map_or(&x.original, |s| &s.text);
+                json!({"kind": name(x.kind), "text": text, "mock": x.mock, "near": near(&ps[x.paragraph].text, &x.range)})
+            })
+            .collect()
+        };
+        let mut answer = json!({"path": null, "missing": places(&r.missing), "guessed": places(&r.guessed), "real": places(&r.real), "leftovers": r.leftovers, "untranslated": r.untranslated, "added": r.added, "frame": r.mode == Mode::Frame, "count": case.replacements.len()});
+        // Invented data may still stand in the text, and in a finished translation it looks like real data.
+        if !seen && !(r.missing.is_empty() && r.leftovers.is_empty()) {
+            return Ok(answer);
+        }
         let path = {
             let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
             self.write(&texts::translated_name(base), &r.file)?
@@ -1075,18 +1108,8 @@ impl Desk {
             let _ = std::fs::remove_file(&path);
             return Err(message);
         }
-        let places = |of: &[usize]| -> Vec<Value> {
-            of.iter()
-            .map(|i| {
-                let x = &case.replacements[*i];
-                let text = list.iter().find(|s| s.kind == x.kind && s.original == x.original).map_or(&x.original, |s| &s.text);
-                json!({"kind": name(x.kind), "text": text, "mock": x.mock, "near": near(&ps[x.paragraph].text, &x.range)})
-            })
-            .collect()
-        };
-        Ok(
-            json!({"path": path, "missing": places(&r.missing), "guessed": places(&r.guessed), "real": places(&r.real), "leftovers": r.leftovers, "untranslated": r.untranslated, "added": r.added, "frame": r.mode == Mode::Frame, "count": case.replacements.len()}),
-        )
+        answer["path"] = json!(path);
+        Ok(answer)
     }
 }
 
@@ -1502,6 +1525,13 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
     if from >= to {
         return;
     }
+    // «И В А Н О В» is one word: a click on a letter means all of them.
+    let view = View::new(ps);
+    let p = &view.ps[paragraph];
+    let Range { start: from, end: to } = view.there(paragraph, &(from..to));
+    if from >= to {
+        return;
+    }
     // Half a word is selected: hide the whole word.
     let solid = |c: char| c.is_alphanumeric();
     let start = p.text[..from].char_indices().rev().take_while(|(_, c)| solid(*c)).last().map_or(from, |(i, _)| i);
@@ -1523,7 +1553,8 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
         _ => Kind::Other,
     };
     for (i, p) in ps.iter().enumerate() {
-        for range in locate(&p.text, value) {
+        for range in locate(&view.ps[i].text, value) {
+            let range = view.back(i, &range);
             let list = &mut r.findings[i];
             // A new mark absorbs the ones inside it; a larger existing one stays.
             if let Some(f) = list.iter_mut().find(|f| f.range.start <= range.start && range.end <= f.range.end) {
@@ -2018,7 +2049,11 @@ impl Worker {
             return Ok(());
         }
         let data = self.vault.document(id).map_err(|_| later(texts::GONE))?;
-        let ps = patched(&data, &case.patches).map_err(Stop::Later)?.paragraphs().map_err(not_word)?;
+        // The marks are made anew; only corrections made in an earlier version still count its paragraphs.
+        case.combs |= case.patches.is_empty();
+        let mut package = patched(&data, &case.patches).map_err(Stop::Later)?;
+        package.apart = !case.combs;
+        let ps = package.paragraphs().map_err(not_word)?;
         self.awake().map_err(Stop::Later)?;
         let shared = Arc::clone(&self.shared);
         let vault = Arc::clone(&self.vault);
@@ -2098,6 +2133,7 @@ impl Worker {
         let settled = unread.clone();
         case.unread = Some(Unread { converted: false, compare: None, page: unread.page.max(1), ..unread });
         case.patches.clear();
+        case.combs = true;
         case.reading.clear();
         case.review = Review::default();
         self.vault.update(id, &case).map_err(|_| texts::NOT_SAVED.to_string())?;
@@ -2770,6 +2806,38 @@ mod tests {
     }
 
     #[test]
+    fn a_translation_with_invented_data_left_is_shown_before_it_is_saved() {
+        let t = table("look");
+        let id = t.open(&["Город Минск, Зуев Игорь Павлович", "Удостоверил нотариус"]);
+        t.ok("keep_all", json!({ "id": id }));
+        t.ok("hide", json!({"id": id, "paragraph": 0, "from": 13, "to": 32}));
+        let masked = lines(&t.ok("save", json!({ "id": id }))["path"]);
+        // The translator has changed the surname beyond recognition.
+        let surname = masked[0].split(", ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+        let sent = masked.join("\n\n").replace(&surname, "Quentin");
+        t.ok("pasted", json!({"text": sent, "id": id}));
+        t.wait();
+        let look = t.ok("finish", json!({ "id": id }));
+        assert!(look["path"].is_null() && !look["missing"].as_array().unwrap().is_empty(), "{look}");
+        assert_ne!(t.ok("home", json!({}))["cases"][0]["state"], "ready");
+        let done = t.ok("finish", json!({"id": id, "seen": true}));
+        assert!(lines(&done["path"])[0].contains("Quentin"));
+        assert_eq!(done["missing"], look["missing"]);
+    }
+
+    #[test]
+    fn whole_lines_are_hidden_with_one_command() {
+        let t = table("one-button");
+        let id = t.open(&["Город Минск, Зуев Игорь Павлович", "Удостоверил нотариус"]);
+        t.ok("keep_all", json!({ "id": id }));
+        t.ok("hide_lines", json!({"id": id, "paragraphs": [0, 99]}));
+        let saved = t.ok("save", json!({"id": id, "anyway": true}));
+        let out = lines(&saved["path"]);
+        assert!(!["Минск", "Зуев", "Игорь"].iter().any(|w| out[0].contains(w)), "{out:?}");
+        assert_eq!((out[1].as_str(), &saved["unsure"]), ("Удостоверил нотариус", &json!([])));
+    }
+
+    #[test]
     fn deleting_a_document_deletes_the_files_made_for_it() {
         let t = table("delete");
         let id = t.open(&["Город Минск, Зуев Игорь Павлович", "Удостоверил нотариус"]);
@@ -3216,6 +3284,51 @@ mod tests {
         // Nobody has chosen yet: dates, posts and plain numbers stay visible, so the translation makes sense.
         let fresh = desk(&t.dir.join("fresh"), &[], Box::new(|_, _| Ok(Box::new(Fake))));
         assert_eq!(fresh.shared.open_kinds(), [Kind::Date, Kind::Position, Kind::Number].into());
+    }
+
+    #[test]
+    fn a_click_on_a_letter_means_the_whole_spaced_word() {
+        let t = table("spaced");
+        let id = t.open(&["Лист первый: Ш Е М Я К А, второй", "а здесь Шемяка пришёл"]);
+        // The third letter is clicked.
+        t.ok("hide", json!({"id": id, "paragraph": 0, "from": 17, "to": 18}));
+        t.ok("hide_all", json!({ "id": id }));
+        let out = lines(&t.ok("save", json!({ "id": id }))["path"]);
+        assert!(!out[0].contains("Ш Е М Я К А") && out[0].ends_with(", второй"), "{out:?}");
+        assert!(!out[1].contains("Шемяка"), "{out:?}");
+        assert_eq!(out[0].chars().count(), "Лист первый: Ш Е М Я К А, второй".chars().count());
+        // Left visible by a decision: it is saved as it was.
+        let id = t.open(&["Лист первый: Ш Е М Я К А, второй"]);
+        let r = t.ok("review", json!({ "id": id }));
+        assert_eq!(words_of(&r, "Doubt").len() + words_of(&r, "Person").len(), 1, "{r}");
+        t.ok("keep_all", json!({ "id": id }));
+        t.ok("save", json!({ "id": id }));
+    }
+
+    #[test]
+    fn a_case_of_an_earlier_version_reads_its_boxes_as_before() {
+        let t = table("boxes");
+        let mut package = Package::plain(&["Зуев Игорь Павлович", "BOXES", "Конец"]);
+        let cell = |c: char| format!("<w:tc><w:p><w:r><w:t>{c}</w:t></w:r></w:p></w:tc>");
+        let row: String = "ШЕМЯКА".chars().map(cell).collect();
+        let xml = package.part_str("word/document.xml").unwrap().to_string();
+        let at = xml.find("BOXES").unwrap();
+        let (from, to) = (xml[..at].rfind("<w:p>").unwrap(), at + xml[at..].find("</w:p>").unwrap() + "</w:p>".len());
+        let table_xml = format!("<w:tbl><w:tr>{row}</w:tr></w:tbl>");
+        package.set("word/document.xml", [&xml[..from], &table_xml, &xml[to..]].concat().into_bytes());
+        let path = t.dir.join("бланк.docx");
+        std::fs::write(&path, package.write().unwrap()).unwrap();
+        t.ok("open", json!({ "path": path }));
+        let id = t.wait()["id"].as_str().unwrap().to_string();
+        let r = t.ok("review", json!({ "id": id }));
+        assert!(r["paragraphs"].to_string().contains("ШЕМЯКА"), "{r}");
+        // The record of version 0.4.0 has no such field, and its marks count every box as a paragraph.
+        let mut case = t.desk.case(&id).unwrap();
+        assert!(case.combs);
+        case.combs = false;
+        t.desk.update(&id, &case).unwrap();
+        let old = t.desk.package(&id, &case, &[]).unwrap().paragraphs().unwrap();
+        assert_eq!(old.iter().filter(|p| p.text.chars().count() == 1).count(), 6);
     }
 
     #[test]

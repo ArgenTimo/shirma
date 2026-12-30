@@ -4,6 +4,7 @@
 //! mixed. Every paragraph knows where its first line must stand, so a mistake of one line does not push the next.
 
 use crate::blocks::{Align, Block, Cell, Color, Edge, Para, Picture, Pitch, Run, Style, Tab, Table};
+use crate::ocr::CLEAR;
 use crate::pdf::Rect;
 use std::sync::OnceLock;
 
@@ -28,6 +29,9 @@ pub(crate) struct Row {
     pub color: Option<Color>,
     /// A stamp or a pen went over it, so its measures are not to be trusted.
     pub soiled: bool,
+    /// Letters in it are uncertain or missing. The average of a page does not show one wrong digit, so the paragraph
+    /// made of the row is shown to a person.
+    pub doubt: bool,
 }
 
 /// A rule: thickness is zero in one direction.
@@ -116,6 +120,7 @@ struct Line {
     size: f32,
     /// Rules of a form that belong to this line.
     fields: Vec<(f32, f32)>,
+    doubt: bool,
 }
 
 impl Line {
@@ -417,6 +422,7 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
             base: r.base,
             size: looks.first().map_or(r.size, |l| l.size),
             fields: Vec::new(),
+            doubt: r.doubt,
         })
         .collect();
     order.sort_by(|a, b| a.base.total_cmp(&b.base));
@@ -435,6 +441,7 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
                     o.base = l.base;
                 }
                 o.size = o.size.max(l.size);
+                o.doubt |= l.doubt;
                 o.pieces.extend(l.pieces);
                 o.pieces.sort_by(|a, b| a.left.total_cmp(&b.left));
             }
@@ -460,6 +467,7 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
                     base: r.top - 2.0,
                     size: usual,
                     fields: vec![(r.left, r.right)],
+                    doubt: false,
                 }),
             },
         }
@@ -1458,6 +1466,7 @@ fn cell_text(lines: Vec<Line>, x0: f32, x1: f32, side: &Side, cursor: &mut f32) 
         p.right += snug(&mut runs, x1 - x0 - p.left - p.right, 0.0, &breaks(&lines));
     }
     p.runs = runs;
+    p.origin.doubt = lines.iter().any(|l| l.doubt);
     let pitch = if n > 1 { (lines[n - 1].base - lines[0].base) / (n - 1) as f32 } else { size * 1.15 };
     stand(&mut p, lines[0].base, pitch, n, cursor);
     vec![Block::Para(p)]
@@ -1539,6 +1548,7 @@ fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block
 fn one(g: &[Line], x0: f32, x1: f32, justified: bool, cursor: &mut f32) -> Para {
     let (first, n) = (&g[0], g.len());
     let mut p = Para::default();
+    p.origin.doubt = g.iter().any(|l| l.doubt);
     let mut lines = n;
     if n == 1 && first.pieces.is_empty() && first.fields.len() == 1 {
         // A rule across the page or an empty line of a form: the lower border of an empty paragraph.
@@ -1945,6 +1955,22 @@ pub(crate) fn inset(mut seen: Seen, place: &Rect) -> Option<Vec<Block>> {
     Some(blocks)
 }
 
+/// How sure the whole page is, `mean` being the average of its letters. When most of the text stands in doubtful
+/// paragraphs, marking them tells a person nothing: the page as a whole was read poorly. A few of them, however long,
+/// are still a mark.
+pub(crate) fn sure(blocks: &mut [Block], mean: f32) -> f32 {
+    let (mut all, mut doubtful, mut marks) = (0, 0, 0);
+    crate::blocks::each_paragraph(blocks, &mut |p| {
+        let own: usize = p.runs.iter().map(|r| r.text.chars().filter(|c| c.is_alphanumeric()).count()).sum();
+        all += own;
+        if p.origin.doubt && own > 0 {
+            doubtful += own;
+            marks += 1;
+        }
+    });
+    if marks > 3 && doubtful * 2 > all { mean.min(CLEAR - 0.01) } else { mean }
+}
+
 /// One sheet is one page: what does not fit is taken from the empty places.
 fn squeeze(blocks: &mut [Block], over: f32) {
     if over <= 0.0 {
@@ -1974,7 +2000,7 @@ mod tests {
             let ink = w.chars().map(|c| shape(c)[3]).sum::<f32>() * size * size / 10000.0;
             Word { text: w.to_string(), left, right, ink }
         });
-        Row { words: words.collect(), base, size, italic: false, color: None, soiled: false }
+        Row { words: words.collect(), base, size, italic: false, color: None, soiled: false, doubt: false }
     }
 
     fn sheet(rows: Vec<Row>, rules: &[Rule]) -> (Vec<Block>, [f32; 4]) {
@@ -2089,6 +2115,61 @@ mod tests {
         let lined: Vec<(&str, bool)> = p.runs.iter().map(|r| (r.text.as_str(), r.style.underline)).collect();
         assert_eq!(lined, [("по специальности\t", false), ("\tЛечебное дело\t", true)]);
         assert!(!texts(&blocks).concat().contains('_'));
+    }
+
+    /// The texts of the paragraphs that a person is asked to read.
+    fn doubted(blocks: &mut [Block]) -> Vec<String> {
+        let mut out = Vec::new();
+        crate::blocks::each_paragraph(blocks, &mut |p| {
+            if p.origin.doubt {
+                out.push(p.runs.iter().map(|r| r.text.as_str()).collect());
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn a_doubt_stays_with_its_paragraph() {
+        let doubt = |r: Row| Row { doubt: true, ..r };
+        let long = "The buyer pays the whole sum of this contract within ten days of the day on which it";
+        let mut blocks = sheet(
+            vec![
+                row(72.0, 100.0, 11.0, "Contract"),
+                row(72.0, 140.0, 11.0, long),
+                doubt(row(72.0, 153.0, 11.0, "was signed, that is 05.07.2024.")),
+                row(72.0, 200.0, 11.0, "Signed by both sides"),
+            ],
+            &[],
+        )
+        .0;
+        assert_eq!(doubted(&mut blocks), [format!("{long} was signed, that is 05.07.2024.")]);
+
+        let mut lines: Vec<Rule> = [100.0, 130.0, 160.0].map(|y| flat(y, 72.0, 500.0)).to_vec();
+        lines.extend([72.0, 280.0, 500.0].map(|x| down(x, 100.0, 160.0)));
+        let cell = |x, y, text| row(x, y, 11.0, text);
+        let rows = vec![
+            cell(80.0, 118.0, "Number"),
+            doubt(cell(290.0, 118.0, "1234567")),
+            cell(80.0, 148.0, "Date"),
+            cell(290.0, 148.0, "05.07.2024"),
+        ];
+        assert_eq!(doubted(&mut sheet(rows, &lines).0), ["1234567"], "the cell beside it is clear");
+    }
+
+    #[test]
+    fn a_page_full_of_doubts_is_poor_as_a_whole() {
+        let page = |doubts: usize| {
+            let rows = (0..8).map(|n| {
+                let r = row(72.0, 100.0 + 40.0 * n as f32, 11.0, "Number 1234567");
+                Row { doubt: n < doubts, ..r }
+            });
+            sheet(rows.collect(), &[]).0
+        };
+        assert!(sure(&mut page(1), 0.97) > CLEAR && sure(&mut page(4), 0.97) > CLEAR);
+        assert!(sure(&mut page(5), 0.97) < CLEAR);
+        assert!(sure(&mut page(0), 0.85) < CLEAR, "many weak letters");
+        let long = sheet(vec![Row { doubt: true, ..row(72.0, 100.0, 11.0, "Number 1234567") }], &[]).0;
+        assert!(sure(&mut { long }, 0.97) > CLEAR, "one paragraph is marked by itself");
     }
 
     #[test]

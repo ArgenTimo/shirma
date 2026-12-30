@@ -389,7 +389,7 @@ async function showPage(n) {
   const unclear = new Set(c.lines.filter(l => c.unclear.some(([a, b]) => l.i >= a && l.i < b)).map(key));
   const pictures = new Set();
   const mark = (box, k) => {
-    for (const p of box.querySelectorAll("p")) if (unclear.has(`${p.dataset.part} ${p.dataset.n}`) && p.textContent.trim()) p.classList.add("doubtful");
+    for (const p of box.querySelectorAll("p")) if (unclear.has(`${p.dataset.part} ${p.dataset.n}`) && p.textContent.trim()) { p.classList.add("doubtful"); p.title = T.shaky; }
     for (const i of box.pictures) {
       const name = `${i.dataset.part} ${i.dataset.link}`;
       pictures.add(name);
@@ -806,7 +806,7 @@ function markAt({ paragraph, from }) {
   return line && [...line.querySelectorAll("mark")].find(m => +m.dataset.from >= from);
 }
 
-async function save() {
+async function save(anyway, hidden = []) {
   const mine = screen;
   await queue;
   await storeText();
@@ -814,9 +814,9 @@ async function save() {
   const { id, unchecked, doubts } = current;
   if (unchecked) return notice(T.uncheckedAsk, [T.uncheckedShow, "big", nextUnchecked], [T.checked, "plain", async () => { await decide("checked"); await save(); }]);
   if (doubts) return askDoubts(T.doubtsAsk(doubts));
-  const s = await busy(T.saving, () => core("save", { id }));
+  const s = await busy(T.saving, () => core("save", { id, anyway: anyway === true }));
   if (mine !== screen) return;
-  if (!s.leaks) return saved({ id, masked: s.path, from: s.lang });
+  if (!s.leaks) return saved({ id, masked: s.path, from: s.lang, unsure: s.unsure, unchecked: s.unchecked });
   leaks = new Set(s.leaks);
   const r = await core("review", { id });
   if (mine !== screen) return;
@@ -825,6 +825,10 @@ async function save() {
   if (!s.leaks.length) return notice(T.leaksHidden);
   const first = () => document.querySelector("p.leak")?.scrollIntoView({ block: "center" });
   first();
+  const lines = async () => { leaks = new Set(); await decide("hide_lines", { paragraphs: s.leaks }); await save(false, s.leaks); };
+  // Hidden whole and still in doubt: the same offer again would lead nowhere.
+  if (s.unsure && s.leaks.every(i => hidden.includes(i))) return notice(T.unsureStill, [T.saveAnyway, "big", () => save(true)], [T.show, "plain", first]);
+  if (s.unsure) return notice(T.unsure, [T.hideLines, "big", lines], [T.show, "plain", first], [T.saveAnyway, "link", () => save(true)]);
   notice(T.leaks, [T.show, "big", first]);
 }
 
@@ -969,6 +973,7 @@ async function saved(c) {
   show(2, el("div", { className: "page" },
     el("h1", { textContent: T.savedTitle }),
     c.finished ? el("div", { className: "box" }, el("h2", { textContent: T.finishedBefore }), el("p", { className: "breaks", textContent: c.finished }), el("div", { className: "row" }, button(T.openWord, "plain", () => send("open_file", { path: c.finished })), button(T.showFile, "plain", () => send("reveal", { path: c.finished })))) : null,
+    c.unchecked || c.unsure?.length ? el("div", { className: "box" }, el("h2", { textContent: T.unsureTitle }), el("p", { textContent: c.unchecked ? T.uncheckedFile : T.unsureHelp }), el("ul", {}, ...(c.unsure || []).map(w => el("li", { textContent: short(w) })))) : null,
     el("p", { textContent: T.savedText }),
     el("div", { className: "path", textContent: c.masked }),
     el("div", { className: "row" }, button(T.showFile, "plain", file(() => send("reveal", { path: c.masked }))), button(T.backToReview, "link", () => review(c.id))),
@@ -1018,27 +1023,34 @@ function drawSpellings(s) {
   const inputs = rows.map(r => r[0]);
   // A refused spelling is reported once, then the old one stands.
   const finishing = async () => { const job = last; last = Promise.resolve(); await job; };
+  const finish = async (id, seen) => {
+    await finishing();
+    const mine = screen, r = await busy(T.finishing, () => core("finish", { id, seen: seen === true }), () => core("finish_percent"));
+    if (mine === screen) done(r, () => finish(id, true), () => spellings(id));
+  };
   show(3, el("div", { className: "page" },
     el("h1", { textContent: T.spellTitle }), el("p", { textContent: rows.length ? T.spellHelp : T.noRows }),
     rows.length ? el("table", {}, el("thead", {}, el("tr", {}, el("th", { textContent: T.original }), el("th", { textContent: T.inTranslation }))), el("tbody", {}, ...rows.map(r => r[1]))) : null,
-    el("div", { className: "row stick" }, button(T.finish, "big", async () => { await finishing(); const mine = screen, r = await busy(T.finishing, () => core("finish", { id: s.id }), () => core("finish_percent")); if (mine === screen) done(r); }), button(T.toFile, "link", async () => { const { cases } = await core("home"), c = cases.find(c => c.id === s.id); await (c && c.masked ? saved(c) : home()); }), button(T.back, "plain", home))));
+    el("div", { className: "row stick" }, button(T.finish, "big", () => finish(s.id)), button(T.toFile, "link", async () => { const { cases } = await core("home"), c = cases.find(c => c.id === s.id); await (c && c.masked ? saved(c) : home()); }), button(T.back, "plain", home))));
   dropped = null;
 }
 const short = text => text.length > 200 ? `${text.slice(0, 200)}…` : text;
-function done(r) {
+/* Without a path the file is not saved yet: the person sees first which invented data has stayed. */
+/* Without a path the file is not written yet: the person sees the places first and may go back to the table. */
+function done(r, saveSeen, back) {
   const list = (title, help, items) => el("div", { className: "box" }, el("h2", { textContent: title }), el("p", { textContent: help }), el("ul", {}, ...items));
   const place = m => el("li", {}, el("b", { textContent: m.text }), ` (${T.mockWas} «${m.mock}»). ${T.near}: «…${m.near}…»`);
   show(3, el("div", { className: "page" },
-    el("h1", { textContent: T.doneTitle }), el("p", { textContent: T.doneText }),
-    el("div", { className: "path", textContent: r.path }),
+    el("h1", { textContent: r.path ? T.doneTitle : T.seenFirst }), el("p", { textContent: r.path ? T.doneText : T.seenFirstText }),
+    r.path ? el("div", { className: "path", textContent: r.path }) : null,
     r.frame ? null : el("p", { className: "soft", textContent: T.notFrame }),
     r.real.length ? list(T.realTitle(r.real.length), T.realHelp, r.real.map(place)) : null,
     r.missing.length ? list(T.missingTitle(r.missing.length), T.missingHelp, r.missing.map(place)) : null,
+    r.leftovers.length ? list(T.leftTitle, T.leftHelp, r.leftovers.map(w => el("li", {}, el("b", { textContent: w })))) : null,
     r.guessed.length ? list(T.guessedTitle(r.guessed.length), T.guessedHelp, r.guessed.map(place)) : null,
     r.untranslated.length ? list(T.untranslatedTitle(r.untranslated.length), T.untranslatedHelp, r.untranslated.map(w => el("li", { textContent: short(w) }))) : null,
     r.added.length ? list(T.addedTitle(r.added.length), T.addedHelp, r.added.map(w => el("li", { textContent: short(w) }))) : null,
-    r.leftovers.length ? list(T.leftTitle, T.leftHelp, r.leftovers.map(w => el("li", { textContent: w }))) : null,
-    el("div", { className: "row stick" }, button(T.openWord, "big", () => send("open_file", { path: r.path })), button(T.showFile, "plain", () => send("reveal", { path: r.path })), button(T.again, "link", home))));
+    !r.path ? el("div", { className: "row stick" }, button(T.saveSeen, "big", saveSeen), button(T.backToTable, "plain", back)) : el("div", { className: "row stick" }, button(T.openWord, "big", () => send("open_file", { path: r.path })), button(T.showFile, "plain", () => send("reveal", { path: r.path })), button(T.again, "link", home))));
   dropped = null;
 }
 

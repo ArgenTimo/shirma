@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 mod align;
 mod blocks;
+mod comb;
 pub mod desk;
 pub mod detect;
 pub mod docx;
@@ -27,6 +28,7 @@ mod scan_ink;
 mod scan_page;
 mod scan_regions;
 pub mod settings;
+mod sound;
 pub mod speed;
 pub mod texts;
 pub mod vault;

@@ -151,6 +151,9 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
     if !h.leaks.is_empty() {
         return Err(format!("no file created: real data is left in paragraphs {:?}", h.leaks).into());
     }
+    if !h.unsure.is_empty() {
+        println!("LOOK: paragraphs {:?} would not come back exactly", h.unsure);
+    }
     let title = Path::new(input).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let case = Case { replacements: h.replacements, ..Case::new(title, h.lang) };
     println!("case {}", vault.add(&case, &original)?);
@@ -163,7 +166,7 @@ fn restore_file(input: &str, output: &str) -> Result<()> {
     let sent = Package::read(&std::fs::read(input)?)?;
     let mut best: Option<(f32, String, Case, Package, Vec<Paragraph>)> = None;
     for (id, case) in vault.list()? {
-        let package = Package::read(&vault.document(&id)?)?;
+        let package = Package { apart: !case.combs, ..Package::read(&vault.document(&id)?)? };
         let paragraphs = package.paragraphs()?;
         let source = restore::Source {
             package: &package,
@@ -190,6 +193,9 @@ fn restore_file(input: &str, output: &str) -> Result<()> {
     let r = restore::restore(&source, &sent, to, &list)?;
     println!("case {id}, likeness {:.0}%, {} → {}, {:?}", score * 100.0, case.lang.code(), to.code(), r.mode);
     println!("restored {} of {}", case.replacements.len() - r.missing.len(), case.replacements.len());
+    if !(r.missing.is_empty() && r.leftovers.is_empty()) {
+        println!("LOOK: not found: {}, words like stand-ins: {}", r.missing.len(), r.leftovers.len());
+    }
     std::fs::write(output, r.file)?;
     Ok(())
 }

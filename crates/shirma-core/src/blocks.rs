@@ -150,17 +150,19 @@ pub(crate) struct Para {
     pub new_page: bool,
     /// The last line reached the edge: the paragraph may continue on the next page. Not written.
     pub open: bool,
-    /// Where it was read. Not written and not saved with a page: `layout` fills it in.
-    #[serde(skip)]
+    /// Not written to the document. A page saved by 0.4.0 has none.
+    #[serde(default)]
     pub origin: Origin,
 }
 
 /// Where a paragraph of a new document was read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub(crate) struct Origin {
-    /// The first and the last page, from 0. Nothing for a paragraph the program put in by itself.
+    /// The first and the last page, from 0. Nothing for a paragraph the program put in by itself. `layout` fills it
+    /// in: a saved page does not know its number.
+    #[serde(skip)]
     pub pages: Option<(usize, usize)>,
-    /// It was read poorly from a picture inside an ordinary page.
+    /// Letters in it were read from a picture with a doubt, or are missing. Saved with the page.
     pub doubt: bool,
 }
 

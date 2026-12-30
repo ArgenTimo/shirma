@@ -46,7 +46,41 @@ fn base(word: &str) -> String {
 
 /// Ordinary words of documents: headings, institutions, professions, subjects, months, roles.
 pub(super) fn is_common(word: &str) -> bool {
-    is_listed(word) || abstract_shape(word) || after_article(word).is_some_and(abstract_shape)
+    is_listed(word) || is_head(word) || abstract_shape(word) || after_article(word).is_some_and(abstract_shape)
+}
+
+/// Heads of columns, labels, courses. Compared letter by letter: by the base "Marco" would be the "marca" of a stamp.
+/// Only long Cyrillic words are recognised in other cases too.
+fn is_head(word: &str) -> bool {
+    static HEADS: LazyLock<BTreeSet<&str>> =
+        LazyLock::new(|| include_str!("../heads.txt").split_whitespace().collect());
+    static STEMS: LazyLock<BTreeSet<String>> =
+        LazyLock::new(|| HEADS.iter().filter(|w| is_cyrillic(w)).map(|w| stem(w)).collect());
+    let low = word.to_lowercase();
+    let known = |w: &str| HEADS.contains(w) || is_cyrillic(w) && w.chars().count() >= 7 && STEMS.contains(&stem(w));
+    (known(&low) || after_article(&low).is_some_and(known)) && mock::known_name(word).is_none()
+}
+
+/// Abbreviations of numbers, registers and marks: «ЄКТС», "CCIAA". Only in capitals: "Rea" is a surname.
+fn is_code(word: &str) -> bool {
+    static CODES: LazyLock<BTreeSet<&str>> =
+        LazyLock::new(|| include_str!("../codes.txt").split_whitespace().collect());
+    CODES.contains(word)
+}
+
+/// Frequent Italian surnames that have the base of an ordinary word: "conto", "corso".
+fn is_frequent_surname(word: &str) -> bool {
+    ["conti", "conte", "longo", "corsi", "medici", "marchi"].contains(&word.to_lowercase().as_str())
+}
+
+/// A common noun or an adjective of a dictionary, which is not known as a surname, a first name or a town. Weaker than
+/// [`is_common`]: a shop may be called by such a word, so a person is asked and nothing is dropped in silence.
+pub(super) fn is_dictionary(word: &str) -> bool {
+    static WORDS: LazyLock<Vec<&str>> = LazyLock::new(|| include_str!("../nouns.txt").lines().collect());
+    let known = |w: &str| WORDS.binary_search(&w).is_ok();
+    let low = word.to_lowercase();
+    (is_frequent_surname(word) || known(&low) || after_article(&low).is_some_and(known))
+        && mock::known_name(word).is_none()
 }
 
 /// «DELL'ATTO»: the article does not count.
@@ -61,7 +95,9 @@ fn is_listed(word: &str) -> bool {
         // The whole word too: «горисполком» ends like a case form, and «горисполкома» does not.
         words.chain(ROLES).chain(SELLER).flat_map(|w| [base(w), w.to_string()]).collect()
     });
-    let known = |w: &str| BASES.contains(&base(w)) || is_institution(w) || is_role(w) || mock::keeps(w);
+    let known = |w: &str| {
+        !is_frequent_surname(w) && BASES.contains(&base(w)) || is_institution(w) || is_role(w) || mock::keeps(w)
+    };
     known(word) || after_article(word).is_some_and(known)
 }
 
@@ -71,7 +107,7 @@ fn abstract_shape(word: &str) -> bool {
         Regex::new(
             r"(?x)^\p{L}{2,}(?:
             (?:ени|ани|яни|ити|яти|стви|ци|логи|графи|метри|скопи|томи|терапи|эктоми|патологи)(?:е|я|ю|ем|и|ей|ям|ях|ями|й)
-            |(?:ость|ости|остью|остей|ство|ства|ству|ством|стве)
+            |(?:ость|ости|остью|остей|ство|ства|ству|ством|стве)|(?:ов|юв)ано
             |(?:ическ|тельн|ированн|ационн|иальн|ональн)(?:ый|ий|ая|яя|ое|ее|ые|ие|ого|его|ой|ей|ому|ему|ым|им|ых|их|ую|ыми|ими|ом|ем)
             |(?:енн|анн|цы|логі|графі|тэрапі)(?:е|я|ю|ем|і|ей)|(?:асць|асці|асцю|ства|ству|ствам|стве)|ічн(?:ы|ая|ае|ага|аму|ай|ую|ым)
             |(?:енн|анн|інн)(?:я|ю|ям|і)|(?:ці|логі|графі|терапі)(?:я|ї|ю|єю|й)|(?:ість|ості|істю|ство|ства|ству|ством|стві)
@@ -130,6 +166,7 @@ pub(super) fn is_name_like(word: &str, lower: &Lower) -> bool {
     is_capitalised(word)
         && word.chars().count() >= 2
         && !is_common(word)
+        && !is_code(word)
         && !is_national(word)
         && !is_rubbish(word)
         && !lower.has(word)
@@ -183,6 +220,15 @@ pub(super) fn judge(kind: Kind, quote: &str, lower: &Lower, alone: bool) -> Verd
     if !quote.contains(char::is_whitespace) && rules::is_login(quote) {
         return hide(one(0..quote.len()), Kind::Other);
     }
+    // "Carica", "Quota in Euro": heads of a table that the model takes for names.
+    let marked = quote.contains(['«', '»', '"', '“', '”', '„'])
+        || kind == Kind::Address && quote.contains(|c: char| c.is_ascii_digit())
+        || rules::legal_form(quote).is_some()
+        || !rules::initials(quote).is_empty()
+        || all.iter().any(|w| mock::known_name(&quote[w.clone()]).is_some());
+    if !marked && !named.is_empty() && named.iter().all(|w| is_dictionary(&quote[w.clone()])) {
+        return Verdict::Ask(joined(quote, &named));
+    }
     match kind {
         Kind::Org => {
             let mut parts = identifying(quote, lower);
@@ -230,9 +276,16 @@ pub(super) fn judge(kind: Kind, quote: &str, lower: &Lower, alone: bool) -> Verd
                 mock::known_name(w).is_some() || is_patronymic(w)
             });
             let initials = !rules::initials(quote).is_empty();
+            // "De Martini": the particle is a part of the surname.
+            let particle = |r: &Range<usize>| {
+                let after = capital.iter().find(|w| w.start >= r.end).map(|w| &quote[(*w).clone()]);
+                ["de", "di", "da", "del", "della", "dalla", "lo", "la"]
+                    .contains(&quote[r.clone()].to_lowercase().as_str())
+                    && after.is_some_and(|w| !is_common(w))
+            };
             let leading = |w: &&&Range<usize>| {
-                let w = &quote[(**w).clone()];
-                is_common(w) && !is_also_a_name(w) && mock::known_name(w).is_none()
+                let own = &quote[(**w).clone()];
+                is_common(own) && !is_also_a_name(own) && mock::known_name(own).is_none() && !particle(w)
             };
             let posts = capital.iter().take_while(leading).count();
             let rest = &capital[posts..];

@@ -205,6 +205,8 @@ pub fn parse(line: &str) -> (Paragraph, Gold) {
         page_break_before: false,
         segments: vec![],
         pictures: vec![],
+        comb: false,
+        cell: None,
     };
     (p, gold)
 }

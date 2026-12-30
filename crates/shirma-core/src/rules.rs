@@ -249,6 +249,12 @@ static RULES: LazyLock<Vec<(Kind, Regex)>> = LazyLock::new(|| {
         (Kind::Address, re(r"\b\d{5,6}\b(?:,?[ \u{a0}]*(?:г|м|гор|п|пос|д|дер|с|в|аг)\.|,[ \u{a0}]*\p{Lu}\p{Ll}+)")),
         (Kind::Address, re(r"\b[A-Z]{2} \d{5}(?:-\d{4})?\b")),
         (Kind::Address, re(r"\b(?P<v>\d{5})[ \u{a0}]+\p{Lu}[\p{L}’']+(?:[ \u{a0}]\p{L}+){0,3}[ \u{a0}]\([A-Z]{2}\)")),
+        (
+            Kind::Address,
+            re(
+                r"\b(?:CAP|(?i:(?:почтовый |паштовы |поштовий )?[иі]нд[еэ]кс|postcode|zip(?: code)?))[ \u{a0}:.]*(?P<v>\d{5,6})\b",
+            ),
+        ),
         // A number after its label: «акт № 417», «матрикул 874120», "Student ID: 20214478".
         (
             Kind::DocNumber,
@@ -494,17 +500,32 @@ fn sums(text: &str, money: bool) -> Vec<Range<usize>> {
     static CENTS: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d+[.,]\d{2}\b"));
     static UNIT: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"^(?:[./:\d]|[ \u{a0}]*(?:%|°|(?i:процент|працэнт|відсот|кв|куб|м\b|м²|см|мм|км|кг|г\b|мг|мл|л\b|га\b|шт|час|гадз|годин|дн|дзён|дней|ммоль|kg|km|m\b|mm|cm|mg|ml|hours?|days?|sq|units?|per\b|ore\b|giorni|mq)))",
+            r"^(?:\.?\d|[/:]|[ \u{a0}]*(?:%|°|(?i:процент|працэнт|відсот|кв|куб|м\b|м²|см|мм|км|кг|г\b|мг|мл|л\b|га\b|шт|час|гадз|годин|дн|дзён|дней|ммоль|kg|km|m\b|mm|cm|mg|ml|hours?|days?|sq|units?|per\b|ore\b|giorni|mq)))",
         )
     });
+    // «Итого: 562,72.», "Total paid in: 2,836.21": no currency is needed.
+    static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+        re(&format!(
+            r"(?i)\b(?:итого|всего|усяго|разам|всього|разом|totale|total)\b(?:[ \u{{a0}}]\p{{L}}+){{0,3}}[ \u{{a0}}]*[:–-]?[ \u{{a0}}]*(?P<v>{VALUE})"
+        ))
+    });
+    static COUNTED: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?i)час|гадз|годин|кредит|крэдыт|балл|бал|hours|credit|points|ore\b|crediti|ECTS"));
     let mut out: Vec<Range<usize>> = Vec::new();
+    for c in TOTAL.captures_iter(text).filter(|c| !COUNTED.is_match(&c[0])) {
+        let cents = |v: &str| v.len() > 3 && matches!(v.as_bytes()[v.len() - 3], b'.' | b',');
+        out.extend(c.name("v").filter(|m| cents(m.as_str()) && !UNIT.is_match(&text[m.end()..])).map(|m| m.range()));
+    }
     for r in [&NEXT, &BEFORE] {
         // «2019 р. в.» is a year, not roubles.
         let year = |r: &Range<usize>| is_year(&text[r.clone()]) && text[r.end..].trim_start().starts_with("р.");
         out.extend(r.captures_iter(text).filter_map(|c| c.name("v")).map(|m| m.range()).filter(|r| !year(r)));
     }
-    let clear =
-        |m: &regex::Match| !UNIT.is_match(&text[m.end()..]) && !text[..m.start()].ends_with(['.', '/', ',', '-', ':']);
+    let clear = |m: &regex::Match| {
+        // «Пункт 3.10.» is a clause: a point behind a short number with a point.
+        let clause = text[m.end()..].starts_with('.') && m.len() < 6 && !m.as_str().contains(',');
+        !UNIT.is_match(&text[m.end()..]) && !text[..m.start()].ends_with(['.', '/', ',', '-', ':']) && !clause
+    };
     let grouped = GROUPED.captures_iter(text).filter(|c| money || c.name("cents").is_some());
     out.extend(grouped.filter_map(|c| c.get(0)).filter(clear).map(|m| m.range()));
     if money || !out.is_empty() {
@@ -615,6 +636,105 @@ pub fn titled(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
         (c.name("en").map_or(name.start, |t| t.start())..name.end, name)
     };
     TITLED.captures_iter(text).map(place).collect()
+}
+
+/// Numbers of a town, five to seven digits: "218 74 36", "61 04 19", «(017) 218-74-36».
+const TOWN_PHONE: &str = r"(?:\(\d{2,5}\)[ \u{a0}]?)?[1-9]\d{0,2}[ \u{a0}–-]\d{2}[ \u{a0}–-]\d{2}";
+/// Who prepared a letter: «Исп. Лось О.В.».
+const PREPARED: &str = r"(?i:\b(?:исп|исполнитель|исполнил|исполнила|вык|выканаўца|выканавец|выканаў|вик|виконавець|виконавиця|виконав|виконала)\b)[.: \u{a0}]*";
+const SIGNED: &str =
+    r"(?:\p{Lu}[\p{L}'’ʼ-]+[ \u{a0}]?(?:\p{Lu}\.[ \u{a0}]?){1,2}|(?:\p{Lu}\.[ \u{a0}]?){1,2}\p{Lu}[\p{L}'’ʼ-]+)";
+
+/// A number is not a phone when a sum, a unit or more digits follow.
+fn ends_like_phone(text: &str, end: usize) -> bool {
+    static TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^(?:[ \u{a0}]?\d|[.,/–-]\d|[ \u{a0}]*[%°$€£₽₴]|[ \u{a0}]*(?:руб|бел|рос|р\.|коп|кап|грн|грив|евро|еўра|євро|долл|дал|дол|тыс|тис|млн|шт|кв|куб|м\b|м²|кг|км|г\b|л\b|экз|лист|аркуш|BYN|RUB|UAH|USD|EUR))",
+        )
+    });
+    !TAIL.is_match(&text[end..])
+}
+
+/// The phone of the person who prepared a letter: after a label or right after a name with initials, on the same line
+/// or on the next one.
+pub fn town_phones(text: &str) -> Vec<Range<usize>> {
+    const GAP: &str = r"[ \u{a0}\t]*[,;]?[ \u{a0}\t]*\n?[ \u{a0}\t]*(?:(?:т|тел)\.?:?[ \u{a0}]*)?";
+    static LABELLED: LazyLock<Regex> = LazyLock::new(|| {
+        re(&format!(
+            r"{PREPARED}(?:(?:{SIGNED}|\p{{Lu}}[\p{{L}}'’ʼ-]+(?:[ \u{{a0}}]\p{{Lu}}[\p{{L}}'’ʼ-]+){{0,2}}){GAP})?(?P<v>{TOWN_PHONE}|[1-9]\d{{4,6}})\b"
+        ))
+    });
+    static AFTER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        re(&format!(r"(?:^|[^\p{{L}}]){SIGNED}{GAP}(?P<v>{TOWN_PHONE}|[1-9]\d{{4,6}}(?:[ \t]*(?:\n|$)))"))
+    });
+    let found = LABELLED.captures_iter(text).chain(AFTER_NAME.captures_iter(text)).filter_map(|c| c.name("v"));
+    let trimmed = found.map(|m| m.start()..m.start() + m.as_str().trim_end().len());
+    let laws = laws(text);
+    trimmed.filter(|r| ends_like_phone(text, r.end) && !laws.iter().any(|l| overlaps(l, r))).collect()
+}
+
+/// The whole text is such a number: the name may stand in the paragraph or cell beside it.
+pub fn is_town_phone(text: &str) -> bool {
+    static WHOLE: LazyLock<Regex> =
+        LazyLock::new(|| re(&format!(r"^\s*(?:(?:т|тел)\.?:?\s*)?(?:{TOWN_PHONE}|[1-9]\d{{4,6}})\s*$")));
+    WHOLE.is_match(text)
+}
+
+/// Whether a paragraph names who prepared the letter or ends with a name and initials.
+pub fn says_who_prepared(text: &str) -> bool {
+    static WHO: LazyLock<Regex> =
+        LazyLock::new(|| re(&format!(r"^\s*{PREPARED}(?:{SIGNED}|\p{{Lu}}|$)|(?:^|[^\p{{L}}]){SIGNED}\s*$")));
+    text.chars().count() < 90 && WHO.is_match(text)
+}
+
+/// Digits in groups of a town phone without any name near: a person decides.
+pub fn like_phones(text: &str) -> Vec<Range<usize>> {
+    static ALONE: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?:^|[^\d\p{L}.,/–-][ \u{a0}]?|\p{L}[.:]?[ \u{a0}])(?P<v>[1-9]\d{1,2}[ \u{a0}–-]\d{2}[ \u{a0}–-]\d{2})\b")
+    });
+    static CLAUSE: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?i)(?:\d|\b(?:ст|п|пп|арт|art|пункт\p{L}*|стат\p{L}+|артыкул\p{L}*)\.?)\s*$"));
+    let digit_before = |at: usize| CLAUSE.is_match(&text[..at]);
+    let found = ALONE.captures_iter(text).filter_map(|c| c.name("v")).map(|m| m.range());
+    let laws = laws(text);
+    found
+        .filter(|r| ends_like_phone(text, r.end) && !digit_before(r.start) && !laws.iter().any(|l| overlaps(l, r)))
+        .collect()
+}
+
+/// The series and the number of a paper: «свидетельство о регистрации MAA 716402», "patente di guida U1 4820917".
+pub fn papers(text: &str) -> Vec<Range<usize>> {
+    static PAPER: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i:\b(?:свидетельств|удостоверен|паспорт|аттестат|диплом|лиценз|сертификат|разрешени|полис|справк|пропуск|пасведчан|пасведчанн|пашпарт|атэстат|дыплом|ліцэнз|сертыфікат|дазвол|поліс|даведк|посвідчен|свідоцтв|атестат|ліценз|сертифікат|дозвіл|дозвол|довідк|certificat|passport|licen[cs]e|diploma|permit|policy|patente|passaporto|permesso|polizza|licenza|attestat|carta[ ]d))\p{L}*(?P<gap>[^\d\n.;]{0,60}?)[ \u{a0}:(№]+(?P<v>\p{Lu}{1,4}\d{0,2}[ \u{a0}№-]{0,3}\d{5,9})\b",
+        )
+    });
+    // The names of standards look the same: «сертификат СТБ 100230».
+    static STANDARD: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^(?:ISO|ИСО|ІСО|IEC|МЭК|EN|DIN|СТБ|ГОСТ|ДСТУ|ТУ|ТР|ОСТ|СП|UNI|BS|CEI|ТКП|СНиП)[^\p{L}]"));
+    let laws = laws(text);
+    let found = PAPER.captures_iter(text).filter_map(|c| c.name("v")).map(|m| m.range());
+    found.filter(|r| !STANDARD.is_match(&text[r.clone()]) && !laws.iter().any(|l| overlaps(l, r))).collect()
+}
+
+/// The head of a column or the name of a field that holds another date than one of birth.
+pub fn says_other_date(label: &str) -> bool {
+    static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i)\b(?:дат|data\b|date\b|назнач|назначан|призначен|принят|прийнят|прынят|nominat|выда|видан|issued|appointed|costitu|основан|заснав|засноўв|регистрац|рэгістрац|реєстрац|registra|действ|scadenza|rilasciat|expir|valid)",
+        )
+    });
+    OTHER.is_match(label) && !says_birth(label)
+}
+
+/// Heads of columns under which every longer number is private: papers, phones, accounts.
+pub fn labels_number(head: &str) -> bool {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i)\b(?:пас?порт|пашпарт|passport|passaporto|(?:личн|персональн|идентификационн|асабіст|ідэнтыфікацыйн|особист|ідентифікаційн)\p{L}*[ \u{a0}](?:номер|нумар|код|№)|personal[ ](?:no|number|code)|телефон|тэлефон|тел\b|phone|mobile|telefono|cellulare|сч[её]т\b|рахунок|рахунак|account|iban|снилс|инн\b|рнокпп|codice[ ]fiscale|national[ ]insurance)",
+        )
+    });
+    LABEL.is_match(head)
 }
 
 /// Candidates for organisations; the caller filters out roles in quotes («Продавец»).

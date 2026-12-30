@@ -1,10 +1,12 @@
 //! First half of the way: a document with findings → a document with mocks.
 
+use crate::comb::{self, View};
 use crate::detect;
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
 use crate::lang::{Lang, distance, is_cyrillic, plain_latin, skeleton, to_latin};
 use crate::mock::{Mocker, keeps, split};
 use crate::ocr::plain_digit;
+use crate::restore::{self, Source};
 use crate::rules::{self, Finding, Kind};
 use crate::sanitize::{self, Report};
 use crate::xml::{self, Scanner, TokenKind, splice};
@@ -31,6 +33,10 @@ pub struct Hidden {
     pub cleaned: Report,
     /// Paragraphs that still hold hidden data after replacement. Until this is empty, do not hand out the file.
     pub leaks: Vec<usize>,
+    /// Paragraphs that did not come back exactly when the file was restored on the spot. The person decides about them.
+    pub unsure: Vec<usize>,
+    /// The file could not be restored on the spot at all: nothing is known about it.
+    pub unchecked: bool,
 }
 
 /// A mock may happen to match real data from another place. Then we try other mocks.
@@ -48,14 +54,76 @@ pub fn hide_allowing(
     seed: u64,
     allowed: &BTreeSet<String>,
 ) -> Result<Hidden, DocxError> {
-    let mut best = hide_once(pkg, ps, findings, seed, allowed, false)?;
+    let mut keyed = BTreeSet::new();
+    let mut best = hide_safely(pkg, ps, findings, seed, allowed, &keyed)?;
+    for i in 1.. {
+        // A file that leaks is not handed out at all, so there is nothing to restore.
+        if !best.leaks.is_empty() {
+            break;
+        }
+        // The check may only help: a mistake in it must not stop the work.
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| not_back(pkg, ps, &best)));
+        let Ok(Ok(unsure)) = checked else {
+            best.unchecked = true;
+            break;
+        };
+        best.unsure = unsure;
+        if best.unsure.is_empty() || i > OTHER_WORDS + KEYED {
+            break;
+        }
+        // Other words first: they read better in a translation than a key. Then each value of the place is one key.
+        if i > OTHER_WORDS {
+            let places = best.replacements.iter().filter(|r| best.unsure.contains(&r.paragraph));
+            keyed.extend(places.map(|r| plain(&comb::solid(&r.original))));
+        }
+        let next = hide_safely(pkg, ps, findings, seed.wrapping_add(i.wrapping_mul(OTHER_SEED)), allowed, &keyed)?;
+        if next.leaks.is_empty() {
+            best = next;
+        }
+    }
+    Ok(best)
+}
+
+/// How many times other words are tried for a file that does not come back, and how many times keys are.
+const OTHER_WORDS: u64 = 2;
+const KEYED: u64 = 2;
+const OTHER_SEED: u64 = 0xd1b5_4a32_d192_ed03;
+
+/// The file is restored at once, untranslated, and compared with the original. Whatever is lost here would be lost
+/// after a translation too, and nobody would notice.
+pub(crate) fn not_back(pkg: &Package, ps: &[Paragraph], hidden: &Hidden) -> Result<Vec<usize>, DocxError> {
+    let list = &hidden.replacements;
+    if list.is_empty() {
+        return Ok(vec![]);
+    }
+    let source = Source { package: pkg, paragraphs: ps, replacements: list, lang: hidden.lang };
+    let words = restore::spellings(list, hidden.lang, hidden.lang, &mut restore::NoPhrases);
+    let back = restore::restore_with(&source, &Package::read(&hidden.file)?, hidden.lang, &words, &|_| (), false)?;
+    let back = Package::read(&back.file)?.paragraphs()?;
+    if back.len() != ps.len() {
+        return Ok(list.iter().map(|r| r.paragraph).collect::<BTreeSet<_>>().into_iter().collect());
+    }
+    // All paragraphs: an ordinary word taken for a mock changes a place where nothing was hidden.
+    Ok((0..ps.len()).filter(|i| back[*i].text != ps[*i].text).collect())
+}
+
+/// Tries other mocks while one of them happens to match real data.
+fn hide_safely(
+    pkg: &Package,
+    ps: &[Paragraph],
+    findings: &[Vec<Finding>],
+    seed: u64,
+    allowed: &BTreeSet<String>,
+    keyed: &BTreeSet<String>,
+) -> Result<Hidden, DocxError> {
+    let mut best = hide_once(pkg, ps, findings, seed, allowed, false, keyed)?;
     for i in 1..ATTEMPTS {
         if best.leaks.is_empty() {
             break;
         }
         let seed = seed.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         // The last attempt puts numbered keys where a mock still repeats real data, so there is always a way out.
-        let next = hide_once(pkg, ps, findings, seed, allowed, i + 1 == ATTEMPTS)?;
+        let next = hide_once(pkg, ps, findings, seed, allowed, i + 1 == ATTEMPTS, keyed)?;
         if next.leaks.len() < best.leaks.len() {
             best = next;
         }
@@ -65,6 +133,7 @@ pub fn hide_allowing(
 
 /// Every form in which a piece of text is compared with hidden data: each word and the whole without separators.
 pub fn forms(text: &str) -> Vec<String> {
+    let text = &comb::solid(text);
     let mut out: Vec<String> = tokens(text).into_iter().map(|(_, t)| t.to_lowercase()).collect();
     out.push(squash(text).into_iter().map(|(c, ..)| c).collect());
     out
@@ -72,6 +141,17 @@ pub fn forms(text: &str) -> Vec<String> {
 
 /// Visible places that repeat hidden data: the same word elsewhere, the same number in another notation.
 pub fn exposed(ps: &[Paragraph], findings: &[Vec<Finding>], allowed: &BTreeSet<String>) -> Vec<(usize, Range<usize>)> {
+    // «И В А Н О В» repeats a hidden name too.
+    let view = View::new(ps);
+    let found = exposed_words(&view.ps, &view.findings_there(findings), allowed);
+    found.into_iter().map(|(i, r)| (i, view.back(i, &r))).collect()
+}
+
+fn exposed_words(
+    ps: &[Paragraph],
+    findings: &[Vec<Finding>],
+    allowed: &BTreeSet<String>,
+) -> Vec<(usize, Range<usize>)> {
     let secrets = Secrets::new(&hidden(ps, findings), allowed);
     let mut out = Vec::new();
     for (i, p) in ps.iter().enumerate() {
@@ -128,7 +208,7 @@ fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 fn on_one_line(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<Vec<Finding>> {
     let split = |text: &str, f: &Finding| -> Vec<Finding> {
         let whole = !matches!(f.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other);
-        if whole || !text[f.range.clone()].contains(['\n', '\t']) {
+        if whole || !text[f.range.clone()].contains(['\n', '\t']) || comb::is_loose(&text[f.range.clone()]) {
             return vec![f.clone()];
         }
         let mut at = f.range.start;
@@ -145,6 +225,35 @@ fn on_one_line(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<Vec<Finding>>
     ps.iter().zip(findings).map(|(p, l)| l.iter().flat_map(|f| split(&p.text, f)).collect()).collect()
 }
 
+/// The language of each paragraph. Papers of two countries say everything twice, one half after the other; a short line
+/// belongs to the half it stands in.
+fn tongues(ps: &[Paragraph], whole: Lang) -> Vec<Lang> {
+    // Only letters that the other languages do not have count: a wrong guess would mix two spellings in one text.
+    let sure = |text: &str| -> Option<Lang> {
+        let text = text.to_lowercase();
+        let has = |list: &str| text.contains(|c: char| list.contains(c));
+        match (has("і"), has("и")) {
+            _ if text.chars().filter(|c| is_cyrillic(*c)).count() < 40 => None,
+            (true, false) if has("ўыэ") => Some(Lang::Be),
+            (true, true) if has("їєґ") || !has("ыэъў") => Some(Lang::Uk),
+            (false, true) if !has("ўїєґ") && has("ыэъёщ") => Some(Lang::Ru),
+            _ => None,
+        }
+    };
+    let found: Vec<Option<Lang>> = ps.iter().map(|p| sure(&p.text)).collect();
+    if !whole.is_slavic() || found.iter().flatten().all(|l| *l == whole) {
+        return vec![whole; ps.len()];
+    }
+    // The lines before the first long one belong to it.
+    let mut now = found.iter().flatten().next().copied().unwrap_or(whole);
+    let mut out = Vec::new();
+    for l in found {
+        now = l.unwrap_or(now);
+        out.push(now);
+    }
+    out
+}
+
 fn hide_once(
     pkg: &Package,
     ps: &[Paragraph],
@@ -152,35 +261,54 @@ fn hide_once(
     seed: u64,
     allowed: &BTreeSet<String>,
     keys: bool,
+    keyed: &BTreeSet<String>,
 ) -> Result<Hidden, DocxError> {
     let findings = &on_one_line(ps, findings)[..];
     let whole = ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
     let lang = Lang::detect(&whole);
     let mut mocker = Mocker::new(lang, seed, &whole);
     let surface = |i: usize, f: &Finding| ps[i].text[f.range.clone()].to_string();
-    let all: Vec<(Kind, String)> = findings
-        .iter()
-        .enumerate()
-        .flat_map(|(i, fs)| fs.iter().map(move |f| (f.kind, plain(&surface(i, f)))))
-        .collect();
-    mocker.learn(&all);
+    let word = |i: usize, f: &Finding| plain(&comb::solid(&ps[i].text[f.range.clone()]));
+    let tongues = tongues(ps, lang);
+    let all: Vec<(Kind, String)> =
+        findings.iter().enumerate().flat_map(|(i, fs)| fs.iter().map(move |f| (f.kind, word(i, f)))).collect();
+    let langs: Vec<Lang> = findings.iter().zip(&tongues).flat_map(|(fs, l)| fs.iter().map(|_| *l)).collect();
+    mocker.learn_in(&all, &langs);
     for (p, fs) in ps.iter().zip(findings) {
         mocker.stays_visible(&splice(&p.text, fs.iter().map(|f| (f.range.clone(), " ".to_string())).collect()));
     }
     let secrets = Secrets::new(&hidden(ps, findings), allowed);
 
-    let mut replacements = Vec::new();
+    let mut replacements: Vec<Replacement> = Vec::new();
     let mut edits = Vec::new();
+    let mut own_keys: BTreeMap<(Kind, String), String> = BTreeMap::new();
     for (paragraph, fs) in findings.iter().enumerate() {
+        mocker.speaks(tongues[paragraph]);
         let mut list = Vec::new();
         for f in fs {
             let original = surface(paragraph, f);
-            let mut mock = mocker.mock(f.kind, &plain(&original));
-            if keys && !secrets.hits(&mock, false).is_empty() {
-                mock = mocker.key(f.kind, &plain(&original));
+            let value = word(paragraph, f);
+            let own_key = own_keys.get(&(f.kind, value.clone())).cloned();
+            let mut mock = own_key.clone().unwrap_or_else(|| mocker.mock(f.kind, &value));
+            if ps[paragraph].comb || comb::is_loose(&original) {
+                // A box for every letter. The same letters must not stand for somebody else.
+                let good = |m: &String| {
+                    m.as_str() != original
+                        && comb::holds(m)
+                        && secrets.hits(&comb::solid(m), false).is_empty()
+                        && !replacements.iter().any(|r| r.original != original && r.mock == *m)
+                };
+                let shape = |n: usize| comb::shaped(&mock, &original, n);
+                mock = (0..60).map(shape).find(good).unwrap_or_else(|| shape(0));
+            } else {
+                let repeats = keys && !secrets.hits(&mock, false).is_empty();
+                if own_key.is_none() && (repeats || keyed.contains(&value)) {
+                    mock = mocker.key(f.kind, &value);
+                    own_keys.insert((f.kind, value), mock.clone());
+                }
+                // The break itself stays in the document after the mock.
+                mock = mock.replace(['\n', '\t'], " ");
             }
-            // The break itself stays in the document after the mock.
-            let mock = mock.replace(['\n', '\t'], " ");
             list.push((f.range.clone(), mock.clone()));
             replacements.push(Replacement { paragraph, range: f.range.clone(), kind: f.kind, original, mock });
         }
@@ -199,7 +327,7 @@ fn hide_once(
     leaks.extend(exposed(ps, findings, allowed).into_iter().map(|(i, _)| i));
     leaks.sort_unstable();
     leaks.dedup();
-    Ok(Hidden { file: out.write()?, lang, replacements, cleaned, leaks })
+    Ok(Hidden { file: out.write()?, lang, replacements, cleaned, leaks, unsure: vec![], unchecked: false })
 }
 
 /// Every hidden place must have its own mock and position in the record, and the document must hold exactly these
@@ -258,6 +386,7 @@ impl Secrets {
             s.allowed.insert(solid(a));
         }
         for r in replacements {
+            let r = &Replacement { original: comb::solid(&r.original), ..r.clone() };
             let person = matches!(r.kind, Kind::Person | Kind::City);
             let named = person || matches!(r.kind, Kind::Address | Kind::Other);
             let coded = matches!(r.kind, Kind::DocNumber | Kind::Account | Kind::Number | Kind::Amount);
@@ -538,7 +667,7 @@ fn squash(text: &str) -> Vec<(char, bool, bool, usize)> {
 /// Looks for the originals in the finished file: in the text, the properties and any attributes.
 fn leaks(pkg: &Package, replacements: &[Replacement], secrets: &Secrets) -> Result<Vec<usize>, DocxError> {
     let mut out: BTreeSet<usize> = replacements.iter().filter(|r| r.mock == r.original).map(|r| r.paragraph).collect();
-    for (i, p) in pkg.paragraphs()?.iter().enumerate() {
+    for (i, p) in View::new(&pkg.paragraphs()?).ps.iter().enumerate() {
         // Numbers and dates of laws stay visible by the owner's decision.
         let laws = rules::law_numbers(&p.text).into_iter().map(|l| (l, " | ".to_string())).collect();
         if secrets.in_text(&splice(&p.text, laws)) {

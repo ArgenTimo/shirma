@@ -31,7 +31,7 @@ Old `.doc` files are not opened: the program asks the user to save the file in W
 | Text with wrong or unknown letters | recognition |
 | Reliable text and a picture that looks like a scan or a screenshot | the text of the file, and recognition for the picture. A diagram, or a picture with little text, stays a picture: the text in it cannot be hidden |
 
-Every paragraph of the new document remembers the page it was read from (`blocks::Origin`), so a person is asked to check exactly the paragraphs of a page read with a confidence below 0.9, and of a picture inside an ordinary page read as poorly.
+Every paragraph of the new document remembers the page it was read from (`blocks::Origin`), and whether a letter in it was shaky, dropped, or cut out as a picture. A person is asked to check exactly those paragraphs. The whole page is asked when the average confidence of its letters is below 0.9, or when more than three paragraphs are doubtful and hold over half of the text; the same goes for a picture inside an ordinary page. A row that stayed a picture marks no paragraph: the note about pictures covers it. The doubt is saved with the page; a page saved before that is asked whole, as it was then.
 
 If recognition cannot run, the program does not accept a scan and names the page numbers. A PDF with a password or with more than 2000 pages is refused with an explanation.
 
@@ -67,7 +67,7 @@ A scanned page of a PDF, a photo from a phone or a multi-page TIFF take the same
 
 `shirma-cli pdf <file> <out.docx>` converts a PDF or a picture; `tests/tools` compares the result with the truth.
 
-The program reminds the person to compare digits and names with the original. A page read with a confidence below 0.9 must be read and confirmed before saving.
+The program reminds the person to compare digits and names with the original. The doubtful paragraphs, or the whole page when its confidence is below 0.9, must be read and confirmed before saving.
 
 Known limits:
 

@@ -14,3 +14,11 @@
 12. Several documents in a queue, parallel loading. Postponed by the owner; an unfinished branch `queue` exists.
 13. Processing modes a person understands at once: "faster" or "more exact, but longer" (more steps, more readers, a second look at doubtful places). Low priority. Separate from the speed modes, which are about heat.
 14. Very hard layouts: certificates with borders and backgrounds, comb fields, tables with diagonal cells, stamps over text, text on its side. Step by step: every page is cut into regions, every region gets the tool that suits it.
+15. Hiding and restoring, left after 0.4.1:
+    - A town whose own name ends in -ова (Орлова) loses its -а in the suggested spelling, because it looks like a genitive. A dictionary of towns, or the same town elsewhere in the document, should decide.
+    - In a paper in two languages a word without telling letters is romanised by the rules of the whole document: «Гродно» in the Russian half of a Belarusian paper becomes "Hrodno", the series «ГР» becomes "HR". The language of the paragraph should be kept in the record.
+    - An adjective of a region stands where the translator wrote a town: "Yasenevo Region" comes back as "Brestskaia Region", not "Brest Region".
+    - Initials: when a stamp hides the first one, the original has only the second, so "M.A. Danilyuk" comes back as "S. Kovalchuk".
+    - The same name in two languages is linked only by letters; names with different roots (Юрий, Георгий) are not linked. The list of first names has 43 rows.
+    - The branch that shows lines which would not come back has a test for its command, but no document is known that leads there.
+    - After the list of what stayed invented is read, the translation is assembled a second time. It could be kept.

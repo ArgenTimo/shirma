@@ -19,8 +19,9 @@ use std::sync::OnceLock;
 pub const SCALE: f32 = 200.0 / 72.0;
 /// Below this confidence a person should reread the page.
 pub const CLEAR: f32 = 0.9;
-/// A letter of a name or a digit read with less confidence makes the whole page unclear.
-const SHAKY: f32 = 0.5;
+/// A paragraph with a letter of a name or a digit read with less confidence is shown to a person. On the invented
+/// documents 27 right names and numbers of 1247 are below it, and 11 of 31 wrong ones.
+const SHAKY: f32 = 0.9;
 /// A row read less surely than this is read again by the larger model.
 const SURE: f32 = 0.95;
 
@@ -540,7 +541,7 @@ fn surely_latin(own: &[Letter], other: &[Letter]) -> bool {
         || other.len() >= 5 && other.iter().all(|l| l.ch.is_ascii_uppercase()) && other.iter().any(strange)
 }
 
-/// A name or a number with a letter that the model all but guessed.
+/// A name or a number with a letter that the model was not sure of.
 fn shaky(word: &[Letter]) -> bool {
     let important = word.iter().any(|l| l.ch.is_ascii_digit())
         || word.iter().filter(|l| l.ch.is_alphabetic()).count() > 1 && word.iter().any(|l| l.ch.is_uppercase());
@@ -570,10 +571,17 @@ fn suspicious(glyphs: &[Glyph]) -> bool {
         let sizes: Vec<usize> = w.split(|c: char| !c.is_ascii_digit()).map(str::len).collect();
         matches!(sizes[..], [1 | 2, 2, 4]) && signs[0] != signs[1]
     };
+    // «3Y64»: a letter of the country became a digit. A group inside a longer number may look the same.
+    let code = |w: &String| w.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let misread = |from: usize| {
+        let start = &words[from].as_bytes()[..2];
+        let inside = from > 0 && code(&words[from - 1]) && words[from - 1].contains(|c: char| c.is_ascii_digit());
+        code(&words[from]) && start.iter().any(u8::is_ascii_uppercase) && !inside
+    };
     let account = |from: usize| {
         let start = words[from].as_bytes();
         if start.len() < 4
-            || !start[..2].iter().all(u8::is_ascii_uppercase)
+            || !(start[..2].iter().all(u8::is_ascii_uppercase) || misread(from))
             || !start[2..4].iter().all(u8::is_ascii_digit)
         {
             return false;
@@ -736,7 +744,9 @@ impl Eyes {
         page.turned.clear();
         page.images.clear();
         page.quality = Quality::Seen;
-        page.blocks = Some(scan_page::page(seen));
+        let (mut blocks, margins) = scan_page::page(seen);
+        let sure = scan_page::sure(&mut blocks, sure);
+        page.blocks = Some((blocks, margins));
         Some(sure)
     }
 
@@ -758,7 +768,12 @@ impl Eyes {
         let picture = fitting.as_ref().unwrap_or(picture);
         let scale = picture.width as f32 / (place.right - place.left).max(1.0);
         let (seen, _, sure) = self.see(picture, scale)?;
-        if sure < 0.8 { None } else { Some((scan_page::inset(seen, place)?, sure)) }
+        if sure < 0.8 {
+            return None;
+        }
+        let mut blocks = scan_page::inset(seen, place)?;
+        let sure = scan_page::sure(&mut blocks, sure);
+        Some((blocks, sure))
     }
 
     /// Everything on a straight sheet: rows of text, tables, rules, and pictures of what is not text.
@@ -914,7 +929,7 @@ impl Eyes {
         let mut heights: Vec<f32> = read.iter().map(|r| r.0.bottom - r.0.top).collect();
         heights.sort_by(f32::total_cmp);
         let usual_high = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
-        let (mut sure, mut count, mut doubt) = (0.0, 0usize, false);
+        let (mut sure, mut count) = (0.0, 0usize);
         for (area, own, mut line) in read {
             let latin = line.letters.iter().any(|l| l.ch.is_ascii_alphabetic());
             if russian && latin && line.trust < CLEAR && !line.foreign {
@@ -944,7 +959,7 @@ impl Eyes {
             let lost: f32 = line.split.iter().map(|s| s.1 - s.0 + 0.02).sum();
             let hand = pen || slanted(if own { &bare } else { &black }, &area, 150.0);
             let doubted = hand && lost > if pen { 0.0 } else { 0.3 };
-            doubt |= !line.split.is_empty();
+            let mut doubt = !line.split.is_empty();
             // A dash in a cell of a table means «nothing».
             let dash = line.trust > 0.85
                 && matches!(&line.letters[..], [l] if "-–—".contains(l.ch))
@@ -967,12 +982,11 @@ impl Eyes {
                     italic: false,
                     color: None,
                     soiled: false,
+                    doubt,
                 });
                 taken.push((area, own));
                 continue;
             }
-            // There is text here, and it could not be read.
-            doubt |= !stamped && !hand && nonsense(&line.letters);
             if stamped || doubted || !printed(&line.letters, line.trust, pen) {
                 // Handwriting, a stamp, dirt: a picture says more than guessed letters.
                 whole.push(area);
@@ -980,7 +994,7 @@ impl Eyes {
             }
             sure += line.trust * shown as f32;
             count += shown;
-            doubt |= line.letters.split(|l| l.ch == ' ').any(shaky);
+            doubt |= nonsense(&line.letters) || line.letters.split(|l| l.ch == ' ').any(shaky);
             let sheet = if own { &bare } else { &black };
             let mut row = place(sheet, &area, line.letters, scale);
             if russian {
@@ -1020,6 +1034,8 @@ impl Eyes {
                 !split(w) && !tick(w) && !swallowed(w) && (own || seal || w.text.chars().count() > 4 || dyed(w) < 0.45)
             };
             let mut good: Vec<bool> = found.words.iter().map(print).collect();
+            // A word that leaves the row as a picture leaves a hole in a sentence; a box with a tick does not.
+            doubt |= found.words.iter().zip(&good).any(|(w, good)| !good && !tick(w));
             // A number stays whole: «1 318», a phone. So does a s p a c e d word.
             let one = |a: &scan_page::Word, b: &scan_page::Word| {
                 let number = |w: &scan_page::Word| {
@@ -1089,6 +1105,7 @@ impl Eyes {
                 taken.push((place(left, right, ends), own));
             }
             if !found.words.is_empty() {
+                found.doubt = doubt;
                 out.rows.push(found);
             }
         }
@@ -1149,8 +1166,7 @@ impl Eyes {
             }
         }
         let mean = if count == 0 { 0.0 } else { sure / count as f32 };
-        // One wrong digit does not lower the average of a page, yet a person must hear about it.
-        Some((out, glyphs, if doubt { mean.min(CLEAR - 0.01) } else { mean }))
+        Some((out, glyphs, mean))
     }
 
     /// Boxes of rows, one row in each: not across the border of a cell, not two rows at once, nothing twice.
@@ -1911,6 +1927,7 @@ fn words(picture: &Picture, area: &Rect, row: &Placed, color: Option<[u8; 3]>, s
         italic: slanted(picture, area, black.midpoint(paper)),
         color,
         soiled: false,
+        doubt: false,
     }
 }
 
@@ -2446,7 +2463,7 @@ mod tests {
     fn doubtful_names_and_numbers_are_noticed() {
         let word = |s: &str, sure: f32| s.chars().map(|ch| Letter { ch, sure, at: 0.0 }).collect::<Vec<_>>();
         assert!(shaky(&word("1985", 0.4)) && shaky(&word("Лапшина", 0.4)));
-        assert!(!shaky(&word("договор", 0.4)) && !shaky(&word("1985", 0.8)));
+        assert!(!shaky(&word("договор", 0.4)) && !shaky(&word("1985", 0.95)));
         assert!(suspicious(&row("паспорт МР 284756¹ выдан")) && suspicious(&row("от 14.07.198⁵")));
         assert!(!suspicious(&row("белорусских рублей¹.")));
         assert!(suspicious(&row("от 01,12.2024")) && !suspicious(&row("от 01.12.2024 на 1,275.50")));
@@ -2456,6 +2473,10 @@ mod tests {
         let bottom = format!("P<BLRSURNAME<<NAME{}", "<".repeat(26));
         assert!(!suspicious(&row(&bottom)) && suspicious(&row(&bottom[1..])));
         assert!(suspicious(&row("счёт GB29NWBK60161331926818")) && suspicious(&row("GB29 NWBK 6016 1331 9268 18")));
+        assert!(
+            suspicious(&row("счёт 6B29NWBK60161331926819")) && suspicious(&row("IBAN 6B29 NWBK 6016 1331 9268 19"))
+        );
+        assert!(!suspicious(&row("IT60 X054 2811 1010 0000 0123 456")), "a group inside is not a beginning");
     }
 
     #[test]

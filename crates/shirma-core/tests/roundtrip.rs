@@ -87,3 +87,46 @@ fn acts_keep_their_numbers() {
     assert!(detect::chosen(&d.findings, Kind::hidden_by_default)[0].is_empty(), "{:?}", d.findings);
     assert_eq!(rules::laws(text).len(), 1);
 }
+
+/// How long hiding and the check after it take for about 100 pages: cargo test --release -- --ignored --nocapture
+#[test]
+#[ignore = "a measurement"]
+fn time_for_a_hundred_pages() {
+    let names = ["Кулик Андрей Викторович", "Жилинская Елена Сергеевна", "Ващенко Пётр Ильич", "Мороз Анна Юрьевна"];
+    let towns = ["Волковыск", "Кобрин", "Слоним", "Орша"];
+    let (mut lines, mut finds) = (vec![], vec![]);
+    for i in 0..2500 {
+        let mut text = format!("{i}. Настоящим подтверждается, что ");
+        let mut found = vec![];
+        let mut add = |text: &mut String, value: &str, kind: Kind| {
+            found.push(rules::Finding::new(text.len()..text.len() + value.len(), kind));
+            text.push_str(value);
+        };
+        if i % 2 == 0 {
+            // A document this long has many people, not four.
+            add(&mut text, &format!("{}ов {}", ["Бар", "Громыч", "Лос", "Зубр"][i % 4], names[i % 4]), Kind::Person);
+            text.push_str(", проживающий в городе ");
+            add(&mut text, towns[i / 2 % 4], Kind::City);
+            text.push_str(", уплатил по квитанции ");
+            add(&mut text, &format!("{}", 1_000_000 + i * 7919), Kind::DocNumber);
+        }
+        text.push_str(" в полном объёме исполнил обязанности, предусмотренные настоящим соглашением сторон.");
+        lines.push(text);
+        finds.push(found);
+    }
+    let package = Package::plain(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    let ps = package.paragraphs().unwrap();
+    let start = std::time::Instant::now();
+    let h = hide::hide(&package, &ps, &finds, 1).unwrap();
+    let all = start.elapsed();
+    let list = spellings(&h.replacements, h.lang, h.lang, &mut NoPhrases);
+    let source = Source { package: &package, paragraphs: &ps, replacements: &h.replacements, lang: h.lang };
+    let start = std::time::Instant::now();
+    restore(&source, &Package::read(&h.file).unwrap(), h.lang, &list).unwrap();
+    println!(
+        "hidden and checked: {all:.1?}, one full restore: {:.1?}, unsure: {:?}, leaks: {:?}",
+        start.elapsed(),
+        h.unsure,
+        h.leaks
+    );
+}

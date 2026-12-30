@@ -3068,4 +3068,28 @@ mod tests {
         let old: Page = serde_json::from_value(saved).unwrap();
         assert_eq!(asked(&[old], &[]), [["Паспорт"]], "nobody knows how well it was read");
     }
+
+    #[test]
+    fn a_doubt_is_saved_with_its_paragraph() {
+        let scan = || {
+            let para = |text: &str, doubt| {
+                let runs = vec![Run { text: text.into(), style: Style::default() }];
+                Block::Para(Para { runs, origin: Origin { pages: None, doubt }, ..Para::default() })
+            };
+            let blocks = vec![para("Договор.", false), para("Паспорт МР 1234567", true), para("Подписи", false)];
+            Page { blocks: Some((blocks, [50.0; 4])), quality: Quality::Seen, ..sheet() }
+        };
+        let again = |saved: serde_json::Value| -> Page { serde_json::from_value(saved).unwrap() };
+        let mut saved = serde_json::to_value(scan()).unwrap();
+        assert_eq!(asked(&[scan(), scan()], &[]).len(), 2);
+        assert_eq!(asked(&[again(saved.clone())], &[]), [["Паспорт МР 1234567"]]);
+        let whole = ["Договор.", "Паспорт МР 1234567", "Подписи"];
+        assert_eq!(asked(&[scan()], &[0]), [whole], "a page read poorly is asked whole and once");
+        // 0.4.0 saved no doubt with a paragraph: it called the whole page poor.
+        for block in saved["blocks"][0].as_array_mut().unwrap() {
+            block["Para"].as_object_mut().unwrap().remove("origin").unwrap();
+        }
+        assert_eq!(asked(&[again(saved.clone())], &[0]), [whole]);
+        assert!(asked(&[again(saved)], &[]).is_empty());
+    }
 }

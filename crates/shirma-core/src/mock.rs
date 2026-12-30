@@ -7,10 +7,12 @@
 use crate::lang::year_word;
 use crate::lang::{Date, Lang, date_in_words, dates, distance, is_cyrillic, like_case, plain_date, skeleton};
 use crate::rules::{Kind, numerals, written_dates};
+use crate::sound;
 use crate::xml::splice;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 /// A simple generator: picking words needs no cryptographic strength, but tests need repeatability.
@@ -178,9 +180,11 @@ pub fn split(word: &str, given: bool) -> (Class, String, String) {
         }
     }
     cut(Class::Adjective, &["ськ", "цьк", "зьк", "ск", "цк", "зк"], &adjective)
+        // «Бондаренкові» has nothing to do with -ов.
+        .or_else(|| cut(Class::Ko, &["енк", "анк", "ейк", "энк"], &["ові"]))
         .or_else(|| cut(Class::Ov, &["ов", "ев", "ёв", "ав", "яв", "аў", "оў", "еў", "ёў"], &possessive))
         .or_else(|| cut(Class::In, &["ин", "ын", "ін", "їн"], &possessive))
-        .or_else(|| cut(Class::Ko, &["енк", "анк", "ейк", "энк"], &["о", "а"]))
+        .or_else(|| cut(Class::Ko, &["енк", "анк", "ейк", "энк"], &["о", "а", "у", "ом"]))
         .unwrap_or_else(|| {
             for (class, endings) in [
                 (Class::Soft, &["ь"][..]),
@@ -648,6 +652,10 @@ pub struct Mocker {
     stems: BTreeMap<String, String>,
     /// The declension inferred from all forms of the word in the document.
     classes: BTreeMap<String, Class>,
+    /// In which language a stem was met: a paper in two languages names the same people twice.
+    tongues: BTreeMap<String, Lang>,
+    /// Long runs of digits and the letters of a series → what they became: one certificate has one number.
+    runs: BTreeMap<String, String>,
     initials: BTreeMap<char, char>,
     used: BTreeSet<String>,
     used_skeletons: BTreeSet<String>,
@@ -687,6 +695,8 @@ impl Mocker {
             done: BTreeMap::new(),
             stems: BTreeMap::new(),
             classes: BTreeMap::new(),
+            tongues: BTreeMap::new(),
+            runs: BTreeMap::new(),
             initials: BTreeMap::new(),
             used: BTreeSet::new(),
             used_skeletons,
@@ -698,6 +708,52 @@ impl Mocker {
             document: document.to_lowercase(),
             taken,
             counter: 0,
+        }
+    }
+
+    /// The language of the text that is hidden next.
+    pub fn speaks(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    /// The mock of the same name met in another language, spelled in this one: «Кулік» and «Кулик» are one man, so
+    /// they become «Семянюк» and «Семенюк».
+    fn twin(&self, stem: &str, class: Class) -> Option<String> {
+        let other = |k: &&String| self.tongues.get(*k).is_some_and(|l| *l != self.lang) && sound::akin(k, stem);
+        let mock = &self.stems[self.stems.keys().find(other)?];
+        let own = pool(class, self.lang).into_iter().find(|w| sound::akin(w, mock));
+        Some(own.unwrap_or_else(|| mock.clone()))
+    }
+
+    /// Puts the digits and letters that the same number got elsewhere: «1-ГР № 0527318» and «I-ГР № 0527318».
+    fn same_runs(&mut self, original: &str, mock: String) -> String {
+        let (from, to) = (alnum_runs(original), alnum_runs(&mock));
+        let shapes = from.iter().zip(&to).all(|(a, b)| original[a.clone()].len() == mock[b.clone()].len());
+        if from.len() != to.len() || !shapes {
+            return mock;
+        }
+        let long = |t: &str| t.len() >= 5 && t.chars().all(|c| c.is_ascii_digit());
+        let known = from.iter().any(|a| long(&original[a.clone()]) && self.runs.contains_key(&original[a.clone()]));
+        let mut out = String::new();
+        let mut end = 0;
+        for (a, b) in from.iter().zip(&to) {
+            let (real, new) = (&original[a.clone()], &mock[b.clone()]);
+            out.push_str(&mock[end..b.start]);
+            end = b.end;
+            let letters = real.chars().count() >= 2 && real.chars().all(char::is_uppercase);
+            let new = self.runs.get(real).filter(|_| known && (letters || long(real))).map_or(new, String::as_str);
+            out.push_str(new);
+        }
+        out.push_str(&mock[end..]);
+        out
+    }
+
+    fn remember_runs(&mut self, original: &str, mock: &str) {
+        let (from, to) = (alnum_runs(original), alnum_runs(mock));
+        if from.len() == to.len() && from.iter().any(|r| r.len() >= 5) {
+            for (a, b) in from.into_iter().zip(to) {
+                self.runs.entry(original[a].to_string()).or_insert_with(|| mock[b].to_string());
+            }
         }
     }
 
@@ -777,8 +833,14 @@ impl Mocker {
 
     /// Looks at all names in advance: «Шульга» alone does not reveal the declension, «Шульгой» does.
     pub fn learn(&mut self, surfaces: &[(Kind, String)]) {
+        self.learn_in(surfaces, &[]);
+    }
+
+    /// The same with the language of each surface.
+    pub fn learn_in(&mut self, surfaces: &[(Kind, String)], langs: &[Lang]) {
         self.learn_dates(surfaces);
-        for (kind, s) in surfaces {
+        for (i, (kind, s)) in surfaces.iter().enumerate() {
+            self.lang = langs.get(i).copied().unwrap_or(self.lang);
             if !matches!(kind, Kind::Person | Kind::City | Kind::Address | Kind::Org) {
                 continue;
             }
@@ -852,7 +914,11 @@ impl Mocker {
                         self.written_number(original)
                     }
                 }
-                Kind::Account | Kind::DocNumber | Kind::Phone => self.digits(original, true),
+                Kind::Account | Kind::DocNumber => {
+                    let new = self.digits(original, true);
+                    self.same_runs(original, new)
+                }
+                Kind::Phone => self.digits(original, true),
                 Kind::Email => {
                     self.counter += 1;
                     self.domain().map_or_else(String::new, |d| format!("contact{}@{d}", self.counter))
@@ -889,6 +955,9 @@ impl Mocker {
                 self.numbers.extend(pairs);
             } else {
                 self.numbers.insert(solid(&mock), solid(original));
+                if matches!(kind, Kind::Account | Kind::DocNumber) {
+                    self.remember_runs(original, &mock);
+                }
             }
         }
         self.done.insert(key, mock.clone());
@@ -1004,8 +1073,10 @@ impl Mocker {
             (_, c) => c,
         };
         if !self.stems.contains_key(&stem) {
-            let m = self.fresh(class, &stem);
+            let m = self.twin(&stem, class).unwrap_or_else(|| self.fresh(class, &stem));
+            self.used.insert(m.to_lowercase());
             self.stems.insert(stem.clone(), m);
+            self.tongues.insert(stem.clone(), self.lang);
         }
         let mock_stem = self.stems[&stem].clone();
         let sample = if short_u { stem.trim_end_matches('в').to_string() + "ў" } else { stem };
@@ -1389,6 +1460,22 @@ fn root(stem: String) -> String {
         Some(s) => format!("{s}в"),
         None => stem,
     }
+}
+
+/// Runs of digits and runs of letters: «I-ГР № 0527318» has three.
+fn alnum_runs(text: &str) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut last = None;
+    for (i, c) in text.char_indices() {
+        let sort = c.is_alphanumeric().then_some(c.is_ascii_digit());
+        match out.last_mut() {
+            Some(r) if sort.is_some() && sort == last => r.end = i + c.len_utf8(),
+            _ if sort.is_some() => out.push(i..i + c.len_utf8()),
+            _ => {}
+        }
+        last = sort;
+    }
+    out
 }
 
 /// Letters and digits only.

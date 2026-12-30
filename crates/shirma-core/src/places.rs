@@ -193,7 +193,7 @@ mod tests {
     }
 
     fn package(text: &str) -> Package {
-        let mut p = Package { entries: vec![] };
+        let mut p = Package { entries: vec![], apart: false };
         p.add(PART, text.as_bytes().to_vec());
         p
     }

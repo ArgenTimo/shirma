@@ -5,6 +5,7 @@ fn package() -> Package {
     let e = |n: &str, d: &str| Entry { name: n.into(), data: d.as_bytes().to_vec() };
     let w = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
     Package {
+        apart: false,
         entries: vec![
             e(
                 "[Content_Types].xml",

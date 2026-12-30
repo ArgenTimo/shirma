@@ -60,6 +60,8 @@ pub(crate) enum Line {
 #[derive(Clone)]
 pub struct Package {
     pub entries: Vec<Entry>,
+    /// Boxes with one letter each are read apart, as in version 0.4.0: the marks of its documents count so.
+    pub apart: bool,
 }
 
 impl Package {
@@ -121,6 +123,7 @@ impl Package {
         let part =
             |name: &str, data: String| Entry { name: name.to_string(), data: format!("{head}{data}").into_bytes() };
         Self {
+            apart: false,
             entries: vec![
                 part(
                     "[Content_Types].xml",
@@ -173,7 +176,7 @@ impl Package {
             left = left.checked_sub(data.len() as u64).ok_or(DocxError::TooLarge)?;
             entries.push(Entry { name, data });
         }
-        let mut pkg = Self { entries };
+        let mut pkg = Self { entries, apart: false };
         if pkg.get("[Content_Types].xml").is_none() || pkg.main_part().is_none() {
             return Err(DocxError::NotDocx);
         }
@@ -220,7 +223,14 @@ impl Package {
         let mut out = Vec::new();
         for part in self.text_parts() {
             let text = self.part_str(&part)?;
-            out.extend(scan_part(&part, text)?);
+            let mut list = scan_part(&part, text)?;
+            for (p, place) in &mut list {
+                p.cell = place.cell;
+            }
+            if !self.apart {
+                crate::comb::join(text, &mut list);
+            }
+            out.extend(list);
         }
         Ok(out)
     }
@@ -527,6 +537,29 @@ impl Segment {
         self.xml.is_none()
     }
 
+    pub(crate) fn place(&self) -> Option<Range<usize>> {
+        self.xml.clone()
+    }
+
+    /// The same segment without the blanks around its only letter; `None` if the letter cannot be changed alone.
+    pub(crate) fn narrowed(&self, src: &str, letter: char) -> Option<Segment> {
+        let xml = self.xml.clone()?;
+        let plain = self.role == Role::Plain && !self.deleted && !self.math && self.text_tag.is_none();
+        let raw = &src[xml.clone()];
+        let at = raw.find(letter).filter(|_| plain && !raw.contains('&'))?;
+        let start = xml.start + at;
+        Some(Segment { xml: Some(start..start + letter.len_utf8()), ..self.clone() })
+    }
+
+    pub(crate) fn moved(self, text: Range<usize>) -> Segment {
+        Segment { text, ..self }
+    }
+
+    /// An empty box between two words.
+    pub(crate) fn blank(&self, at: usize) -> Segment {
+        Segment { text: at..at + 1, xml: None, ..self.clone() }
+    }
+
     pub(crate) fn is_code(&self) -> bool {
         matches!(self.role, Role::Code { .. })
     }
@@ -591,7 +624,7 @@ pub(crate) fn table_end(src: &str, at: usize) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Cell {
+pub struct Cell {
     pub table: usize,
     pub row: usize,
     pub column: usize,
@@ -610,6 +643,10 @@ pub struct Paragraph {
     pub segments: Vec<Segment>,
     /// Pictures that stand in this paragraph: their relationship ids in the part.
     pub pictures: Vec<String>,
+    /// A word written in boxes: every letter has its own cell, and the text of all of them stands here.
+    pub comb: bool,
+    /// Where it stands in a table: the head of its column tells what it is.
+    pub cell: Option<Cell>,
 }
 
 pub struct ParagraphEdit {
@@ -789,6 +826,9 @@ impl Paragraph {
     }
 
     fn xml_edits(&self, replacements: &[(Range<usize>, String)]) -> Vec<(Range<usize>, String)> {
+        if self.comb {
+            return crate::comb::deal(self, &xml::splice(&self.text, replacements.to_vec()));
+        }
         let mut edits = Vec::new();
         let mut placed = vec![false; replacements.len()];
         for seg in &self.segments {
@@ -1039,6 +1079,8 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<(Paragraph, Place)>, DocxError
                 page_break_before: b.page_break,
                 segments: b.segments,
                 pictures: b.pictures,
+                comb: false,
+                cell: None,
             },
             b.place,
         ));
@@ -1080,6 +1122,8 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<(Paragraph, Place)>, DocxError
                         page_break_before: false,
                         segments,
                         pictures: Vec::new(),
+                        comb: false,
+                        cell: None,
                     },
                     Place { cell: tables.last().copied(), ..Place::default() },
                 ));

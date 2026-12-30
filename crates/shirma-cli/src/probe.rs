@@ -18,6 +18,7 @@ pub fn package(lines: &[&str]) -> Package {
     let ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     let entry = |n: &str, d: String| Entry { name: n.into(), data: d.into_bytes() };
     Package {
+        apart: false,
         entries: vec![
             entry("[Content_Types].xml", "<Types></Types>".into()),
             entry("word/document.xml", format!("<w:document xmlns:w=\"{ns}\"><w:body>{body}</w:body></w:document>")),

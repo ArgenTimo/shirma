@@ -9,6 +9,7 @@ const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 fn package(body: &str) -> Package {
     let e = |n: &str, d: String| Entry { name: n.into(), data: d.into_bytes() };
     Package {
+        apart: false,
         entries: vec![
             e("[Content_Types].xml", "<Types/>".into()),
             e(

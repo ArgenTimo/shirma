@@ -15,10 +15,10 @@ Three layers add up: rules, the model, and a search across the whole document. T
 Everything with a shape or a label is found without the model, so it does not depend on its mood.
 
 - Accounts: IBAN, BIC, cards, sort codes, numbers after `р/с`, "account". The date and the last digits of a card.
-- Numbers of documents: known shapes (personal number, codice fiscale, passports, plates, HRB) and any code after `№`, `номер`, "ref", `УНП`, "VIN". A number after `школа №`, `таблица №`, `протокол №` is only counted and stays. A code without a label counts if it has seven digits or mixes capitals with digits.
-- Phones, email, links, logins, passwords and door codes after their label or by their look.
-- Dates in digits and words. A date is one of **birth or death** if the words around say so (`родилась`, `г.р.`, "born on"), if the cell before is such a label, if it follows a name and is old enough, or if the same day is a birth date elsewhere in the document.
-- Sums: next to a currency, or with two decimals where the table speaks of money.
+- Numbers of documents: known shapes (personal number, codice fiscale, passports, plates, HRB) and any code after `№`, `номер`, "ref", `УНП`, "VIN". A number after `школа №`, `таблица №`, `протокол №` is only counted and stays. A code without a label counts if it has seven digits or mixes capitals with digits. A series of up to four letters and five or more digits is taken after any word for a paper («свидетельство о регистрации MAA 716402»), without a `№`; names of standards are not a series.
+- Phones, email, links, logins, passwords and door codes after their label or by their look. A town number of five to seven digits («218 74 36») is a phone after «Исп.», «Вык.», «Вик.» or right after a name with initials, on the same line, on the next one or in the cell beside; with nobody near, it is a question.
+- Dates in digits and words. A date is one of **birth or death** if the words around say so (`родилась`, `г.р.`, "born on"), if the cell before is such a label, if it follows a name and is old enough, or if the same day is a birth date elsewhere in the document. The head of a column is a label too: under "Nato a / il" the dates are births, under «Дата основания» or "Nominato il" they are not.
+- Sums: next to a currency, or with two decimals where the table speaks of money. After «Итого», "Total", "Totale" two decimals are enough.
 - Addresses, postcodes, towns after `г.`, before a street, a postcode or a province in brackets.
 - People: initials with a surname, a name with a patronymic, a name after a title ("Mr", "Sig.ra") or after a label (`ФИО:`, "Cognome" in the cell before).
 - Organisations: a legal form with a name, a title in quotation marks after `предприятие`, an institution named after a place.
@@ -26,6 +26,14 @@ Everything with a shape or a label is found without the model, so it does not de
 There is no net for "any word with a digit" any more: it hid marks, hours and tables. Checksums are not verified, so a typo in a number does not cancel a finding.
 
 **References to laws** are recognised by the kind of act next to a number and a date. Names of people, phones and accounts are hidden even inside a reference.
+
+### Words written letter by letter (`comb.rs`)
+
+Forms have a box for every letter. A row of four or more cells with one letter or digit each is read as one word that stands in the paragraph of its first cell; the lists, the rules, the model, the window and the leak check see the word. Not words: the heads of columns (1 2 3 4, А Б В Г), equal letters, grids of marks.
+
+Letters with blanks between them («К О В А Л Ь», also with tabs, no-break spaces or in separate runs) stay as they are in the paragraph, but every search also looks at the text with the blanks taken out.
+
+A word written like this that no rule and no list explains is a question for the person, unless all of it is ordinary words («Д О Г О В О Р»).
 
 ### The name inside an organisation
 
@@ -53,13 +61,15 @@ The document text is passed as data. Instructions inside it have no force: the m
 ## Layer 3. Consolidation across the document
 
 - What the rules or the model found on one page is searched for on all the others, including other grammatical cases, the other alphabet, initials and logins: `Мельникова Ольга Павловна`, `Мельниковой О.П.`, "melnikova85".
+- Heads of columns, labels and courses are in `heads.txt` and compared letter by letter (by the base "Marco" would be the "marca" of a stamp); abbreviations of numbers and registers (`ЄКТС`, "CCIAA") are in `codes.txt` and count in capitals only: "Rea" is a surname.
+- `nouns.txt` (Italian, 97 000 forms, 1.1 MB, from the lexemes of Wikidata, CC0, made by `tests/tools/nouns.py`) has no word that Wikidata knows as a surname, a first name or a settlement. If the model gives a name of such words alone, without quotation marks, a legal form, initials, a first name or a number, a person is asked: neither hidden nor passed over in silence. For Ukrainian and Belarusian there is no such free list (Wikidata has 390 and 49 nouns), so only `heads.txt` helps.
 - An ordinary word that is also a surname (`Мороз`) is hidden only next to the rest of the name or where it is a name for sure.
 
 ## Doubts and unchecked pages
 
 A doubt is a word the person must decide about. It is asked only if a name is likely: a capitalised word that is not an ordinary one and has the form of a surname or a first name, or stands next to another such word, after a label or inside a sentence. Also words from distorted answers of the model, and a lonely number of five or six digits in a sentence.
 
-A page is unchecked if the model gave no usable answer, or if a scan was read with a confidence below 0.9. The person reads it and confirms.
+A page is unchecked if the model gave no usable answer, or if a scan was read with a confidence below 0.9; on a better scan only the paragraphs with shaky letters are ([06-documents.md](06-documents.md)). The person reads it and confirms.
 
 An empty or very poor answer on a page with visible names is not trusted: the page is asked again, framed as data. If three or more name-like words are still unnamed, the person has to read the page; one or two are shown as doubts.
 
