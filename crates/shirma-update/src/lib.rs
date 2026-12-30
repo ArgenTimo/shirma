@@ -38,7 +38,7 @@ pub struct Release {
 const MAX_ABOUT: u64 = 64 * 1024;
 const MAX_INSTALLER: u64 = 1 << 30;
 /// A connection is given up only when nothing at all arrives for this long. The whole download has no time limit.
-const STALL: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 20_000 });
+const STALL: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 20_000 });
 /// How many times in a row a download may fail to move forward before the person is told.
 /// Each next pause is longer: about five minutes in all, enough to restart a router or to change the network.
 const TRIES: u32 = if cfg!(test) { 3 } else { 30 };

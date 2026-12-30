@@ -18,11 +18,11 @@ import numpy as np
 import pymupdf
 from playwright.sync_api import sync_playwright
 
-from . import docs, holdout, ink, spoil
+from . import docs, holdout, papers, ink, spoil
 from .model import READ, Doc, Img, P, Page, settle, to_docx, to_html
 
 MM = 72 / 25.4
-BUILDERS = docs.ALL + holdout.ALL
+BUILDERS = docs.ALL + holdout.ALL + papers.ALL
 
 
 def raster(pdf, dpi):

@@ -65,7 +65,7 @@ A scanned page of a PDF, a photo from a phone or a multi-page TIFF take the same
 
 `layout.onnx` (seals and logos) and `letters-medium.onnx` (second reading) are optional: without them the page is read a little worse. Without `letters-small.onnx` the earlier `letters.onnx` is used. The choice of models is explained in [12-models](12-models.md) and [ADR-006](adr/README.md).
 
-`shirma-cli pdf <file> <out.docx>` converts a PDF or a picture; `tests/tools` compares the result with the truth.
+`shirma-cli pdf <file> <out.docx> [text|copy]` converts a PDF or a picture; `tests/tools` compares the result with the truth.
 
 The program reminds the person to compare digits and names with the original. The doubtful paragraphs, or the whole page when its confidence is below 0.9, must be read and confirmed before saving.
 
@@ -76,7 +76,35 @@ Known limits:
 - Fonts are only told apart as with and without serifs. Painted grounds are kept in cells of tables with borders only.
 - A decimal point that the reader drops leaves two numbers («11 20») without a mark.
 - In blurred photos small print and pale lines may stay pictures.
+- In the exact copy of a scan, a line to sign on that a stamp covers may keep only a short piece, and that piece may run through the name behind it.
 - HEIC photos are not accepted.
+
+## The two forms
+
+`vault::Form` says what a document made from a PDF, a scan or a photo looks like. `plain.rs` turns the blocks of the full copy into the text form as the last step, so nothing is read twice.
+
+**Text** (default): running paragraphs, headings and real tables, as translators hand a document in. The layout of the sheet is not kept. There is no drawing, no text box, no tab, no line to write on and no table that only places text.
+
+- One font, Times New Roman 12; a title is 14, bold and in the middle, a heading 12. The rest stands at the left with one distance between paragraphs. Underlining, slant and colour that come from a form or a pen go.
+- `plain/flow.rs` is the last step. Rows of one sentence, broken only by the end of a row, are one paragraph; a value stands behind its label («Label: value» when it stood below); a word cut by a hyphen is whole. Each who signs has a row of their own.
+- Small print in brackets under a line, «(подпись)», is left out, and so is the number of a page. `LeftOut` says where. What is not surely a caption stays as a row.
+- A table is one when at least two of its rows have words in two cells. A frame around the page or a line between two halves is none and leaves no mark. A borderless list in columns stays a table.
+- Two pages on one lying sheet follow each other on upright sheets. The head of a table that has no rule above it goes back into its columns (`head_rows`).
+- A new page of the original begins on a new sheet. A sentence that runs over the end of a page stays whole on the sheet where it began.
+- A picture is «[логотип/картинка]» at its place, in the language of the document (`named.rs`). Parts of one picture give one such mark. Rules, frames and grounds give none.
+- A signature is «[подпись]» in one row with its post and name, also when these stood in three columns. Ink is a signature when it crosses a line to write on, stands before a name with initials, or has the caption «(подпись)» under it. An unsigned post stands alone.
+- A word that was not read and stands level with a row takes its place in that row (`scan_page::for_text`) before the page is laid out, so fields and columns keep together. The paragraph is marked as doubtful.
+- Handwriting and words that a row left out are read once more, each cut out alone (`Eyes::alone`). Such a word is always marked as doubtful, unless the other text of a paper in two languages has it too. Under a stamp nothing is read again.
+- A paper that says the same in two languages gives one text (`twice.rs`): halves side by side, one text under the other, or paragraph by paragraph. It counts as the same only when words with a common root, names and numbers agree; otherwise everything stays. A part that only one text has is kept. A number or a date that was not read is taken from the other text and marked as doubtful, and so is a paragraph whose numbers differ. The better read text is taken, Russian when they are about equal. When one half of a lying sheet stays, the page stands upright. Labels in pairs («Фамилия / Surname») are said once when there are three or more of them and both sides begin with a known word; a pair of values («МАРИНА / MARYNA») always stays whole.
+- A row with two alphabets around a stroke («ЗАРЕЧЬЕ / ZARECHYE») is read in two halves, each by the reader of its alphabet (`Eyes::two_alphabets`); this helps the copy too.
+- A stamp is left out: its letters are not in the file and nothing stands in its place. `LeftOut` tells the window how many there were and where. Only what is surely a stamp goes: a round rim where the model sees a seal, a coloured seal of any shape, or a blue ring in an ordinary PDF. Everything doubtful becomes the mark of a picture. What runs out over the rim, usually a signature, is told apart by the circle and gets its own mark. A word of the document that the stamp made unreadable is said to be illegible.
+- What stands in a row of writing and is no higher than it is never called a picture.
+- The box of a row may end at the rim of a stamp: a phone «308-44-12» was read as «308-44». Ink that goes on from the last or first letter of a row under a stamp gives «[неразборчиво]» right there, and the paragraph is marked as doubtful, in the copy too. This may give a mark where nothing is missing. A row that lies wholly inside a black rim and that the finder did not see is not noticed.
+- One drawing may cover several rows: a signature with a date under it, two signatures and a stamp. Each row that has its ink gets one mark (`Plain::each_row`): before a name or between a post and a name «[подпись]», in a row with a date or a number «[рукописный текст]», elsewhere «[неразборчиво]». A mark answers for one row only (`row_of`). The tail of a signature that hangs into the next row gives none. Ink that may as well be a letter of the stamp gives the mark and a doubt. Under the stamp of a scan the reader looks itself. In a table, ink under «Подпись» or «Роспись» is a signature.
+- A repeated head and the number of a page are left out after the first page and counted as captions.
+- A row of handwriting that was not read is «[рукописный текст]», unread print is «[неразборчиво]», a box of a form is ☐ or ☒.
+
+**Copy**: every thing in its place, as described above.
 
 ## Quality measure
 

@@ -57,16 +57,29 @@ def look(p, x, y, percent):
     w.read(g, w.contract(w.documents / "Договор.docx"))
     time.sleep(1)
     w.screen(name)
+    assert g.evaluate("document.documentElement.scrollWidth <= innerWidth"), "the review is wider than the window"
     origin = win32gui.ClientToScreen(h, (0, 0))
     ratio = g.evaluate("devicePixelRatio")
-    b = w.button(g, "save").bounding_box()
-    bottom = round(origin[1] + (b["y"] + b["height"]) * ratio)
     floor = work[3]
+
+    def bottom_of(key):
+        b = w.button(g, key).bounding_box()
+        return round(origin[1] + (b["y"] + b["height"]) * ratio)
+
+    bottom = bottom_of("save")
     assert whole[3] - floor >= bar, f"no room is reserved for the taskbar: {work} of {whole}"
     facts = f"dpi {dpi}, pixel ratio {ratio}, work area {work}, window {box}, the save button ends at {bottom}, the taskbar begins at {floor}"
     assert dpi == 96 * percent // 100, facts
     assert bottom <= floor, "the main button is under the taskbar: " + facts
     assert box[1] >= whole[1] - round(8 * percent / 100) - 2, "the title is above the screen: " + facts
+    # The table of a returned translation, with its page beside it.
+    w.table(g, w.save(g))
+    time.sleep(1)
+    w.screen(name + "-table")
+    assert bottom_of("backSave") <= floor, "the button of the table is under the taskbar: " + facts
+    assert g.evaluate("document.documentElement.scrollWidth <= innerWidth"), "the table is wider than the window"
+    page = g.locator(".paper-view .view").bounding_box()
+    assert page["height"] > 150, f"the page beside the table has {page['height']:.0f} points"
     return facts
 
 

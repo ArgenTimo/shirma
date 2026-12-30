@@ -9,6 +9,7 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - One original, one mock across the whole document.
 - A mock is a natural word of the same kind, never a made-up mix of syllables. Surnames, first names, patronymics, towns and streets come from hand-made lists with ready case forms; an adjective stays an adjective (`Полесский` → `Боровский`), and a title of a firm becomes an ordinary short title (`«Медный фонарь»`). Only when a list runs out are two parts of real names joined.
 - Generic words of an organisation are not replaced at all (see [Finding data](04-detection.md)), so its kind is translated naturally.
+- Words of addresses are names too: the person "J. R. Lane", "12 Court Lane", «ул. Город», "Lane Logistics Ltd" get a stand-in for that word; the kind of the street and the legal form stay. "7 Lane" alone keeps the word: nothing tells whether it is a name. On the way back a word that has changed is a name, whatever the list says.
 - Numbers keep their shape: digits and the letters of a series change, the country code of an IBAN stays. The mock is random: its checksum is not made wrong on purpose, and phones do not come from ranges reserved for examples.
 - Email at `example.org`, links to `https://example.org/`, or another example domain when the document mentions this one.
 - Dates of birth (and any other dates, if their switch is on) are shifted by a random number of days: the order of events is preserved and the year stays plausible. Dates separated by five years or more (a birth, an old passport) get different shifts, so a period that is easy to guess does not reveal them; time spans are exact only between close dates. The same date in digits and in words gets one mock.
@@ -41,7 +42,7 @@ The translation is accepted as a Word file or as pasted text.
 
 1. The program finds the document: the one whose mocks occur most in the translation. If fewer than about a third of them do, it says that the translation does not belong to any document.
 2. Paragraphs of the original and the translation are matched by order, digits, mocks, length and place in a table; one paragraph may match up to six, and a whole cell written as one paragraph takes all paragraphs of that cell (`align.rs`). Nothing in this depends on the language. Paragraphs that moved, such as a header put into the text, are matched afterwards by what they share.
-3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Between Cyrillic and Latin every letter has a list of its spellings (passports of Belarus, Russia and Ukraine, ISO 9, BGN, everyday habits), and first names and patronymics are known in all three languages (`sound.rs`); each part of a name is looked for by itself. Exact kinds go first, names and short numbers last.
+3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Between Cyrillic and Latin every letter has a list of its spellings (passports of Belarus, Russia and Ukraine, ISO 9, BGN, everyday habits), and first names and patronymics are known in all three languages (`sound.rs`); each part of a name is looked for by itself. A Latin stand-in in a Cyrillic translation is looked for by its sound (`foreign.rs`): every group of letters has the ways a translator may hear it, «Грысдэйл» for "Grisdale", «К. Г.» for "C. G.", with the endings of the cases, and the real name takes the same case. A visible name of the document that sounds as close is never taken. Exact kinds go first, names and short numbers last.
    A paragraph sent back unchanged is not searched at all: every mock stands where it was put, and the paragraph returns letter for letter, whatever the language of the rest.
 4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
 5. Real data that already stands in the translation is reported as such: the translation was probably made from the original.
@@ -66,6 +67,8 @@ Returning the source string is not enough: `Мельниковой О.П.` canno
 
 | Type | What we do |
 |---|---|
+| English and Italian names in Belarusian, Russian, Ukrainian | By the sound: "Crane" is «Крэйн», «Крейн». `foreign.txt` has names, towns, titles and words of addresses with a spelling of their own ("Mr" is «спадар»). The local model is asked for a second opinion for at most 20 seconds; it is shown only if it sounds like the name, and never replaces the rules |
+| Postcodes, codes, user names | Never changed: "WR9 4ZZ", "KDM-418-2057" |
 | Names | Nominative case and transliteration. The spelling in the passport may differ, so the field is always shown |
 | Russian names in Belarusian | First names, patronymics and towns by tradition («Николай» → «Мікалай»), other words by the rules that need no stress («Притыцкого» → «Прытыцкага»). «о» and «е» that may be without stress stay as they are. The field is always marked for a look |
 | A name in a Slavic translation | The form matching the mock's case in that place |
@@ -75,6 +78,8 @@ Returning the source string is not enough: `Мельниковой О.П.` canno
 | Cities and addresses | Dictionary of known cities, otherwise transliteration |
 | Organisations | The name is transliterated; quotation marks and legal form stay as in the translation |
 | Document numbers, accounts, phones, email | Unchanged; not in the table. The letters of a series become Latin in an English or Italian text, but not in the half that stayed in Cyrillic |
+
+The person sees all this as one table (`desk/returning.rs`): the original, the stand-in, the result, and every place in both texts. A row is "missing" when a value has no place in the translation, "check" when the program is not certain (the spelling comes from rules or the model, a word was found by a sound that is not the only one, a number was put by its place), and "ready" otherwise. The person changes a result, accepts a row, puts a value on a word or takes it away; each step is stored in the case at once and one step can be undone. A file is not saved while a value is missing or a word looks like a stand-in, unless the person says so; unchecked rows are mentioned once.
 
 Confirmed spellings are stored only in the case. Shared memory between documents is in the backlog: it would be a separate store of personal data.
 

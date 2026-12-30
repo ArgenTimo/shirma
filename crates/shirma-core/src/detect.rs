@@ -4,6 +4,7 @@
 //! word by word in `judge`: an ordinary word is never hidden because a small model took it for a name.
 
 pub mod ask;
+mod evidence;
 mod judge;
 mod labels;
 
@@ -132,11 +133,25 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
             sure[i].push(f);
         }
     }
+    // Beside initials, a title or a label an ordinary word is a name too, or at least a question.
+    let mut maybe: Vec<(usize, Range<usize>)> = Vec::new();
+    for (i, r, certain) in evidence::look(ps, &sure) {
+        if certain {
+            sure[i].push(Finding::new(r, Kind::Person));
+        } else {
+            maybe.push((i, r));
+        }
+    }
     let mut d = Detection { findings: vec![Vec::new(); ps.len()], ..Default::default() };
     let mut heard = Heard::default();
     // Names found by the rules are recognised in other forms too, and the model is not asked about them.
     for (p, list) in ps.iter().zip(&sure) {
-        for f in list.iter().filter(|f| matches!(f.kind, Kind::Person | Kind::City)) {
+        // Of "Mr March" the date «5 March» knows nothing: ordinary words are looked for later, with care.
+        let named = |f: &&Finding| {
+            let own = &p.text[f.range.clone()];
+            f.kind == Kind::City || f.kind == Kind::Person && !words(own).into_iter().all(|w| is_common(&own[w]))
+        };
+        for f in list.iter().filter(named) {
             heard.quotes.entry(p.text[f.range.clone()].to_string()).or_insert(f.kind);
         }
     }
@@ -168,7 +183,6 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
     let stems = name_stems(&heard.quotes);
     let firms = firm_names(ps, &heard.quotes);
     // Lower-case spellings and firm names that may be ordinary words: a person decides.
-    let mut maybe: Vec<(usize, Range<usize>)> = Vec::new();
     for (i, p) in ps.iter().enumerate() {
         let mut found = sure[i].clone();
         for (q, kind) in &heard.quotes {
@@ -263,6 +277,9 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
         let shut = without_addresses(&p.text, join_names(&p.text, merge(&p.text, shut)));
         d.findings[i] = around(&p.text, shut, open);
     }
+    for (i, p) in ps.iter().enumerate() {
+        maybe.extend(evidence::beside_first_name(&p.text, &d.findings[i]).into_iter().map(|r| (i, r)));
+    }
     mark_births(ps, &mut d.findings);
     let cells: Vec<(bool, &str)> = ps.iter().map(|p| (p.in_table, p.text.as_str())).collect();
     for i in rules::column_numbers(&cells) {
@@ -272,6 +289,7 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
     maybe.extend(hide_repeats(ps, &mut d.findings, &lower));
     let labels = Labels::new(ps);
     maybe.extend(lone_capitals(ps, &d.findings, &lower, &labels));
+    maybe.extend(lone_latin(ps, &d.findings, &lower, &labels));
     d.doubts = doubts(ps, &d.findings, &lower, &labels);
     for (i, r) in maybe {
         d.ask(i, r);
@@ -321,7 +339,13 @@ fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) 
         let again = crate::hide::exposed(ps, &on, &BTreeSet::new());
         let sure = |(i, r): &(usize, Range<usize>)| {
             let word = &ps[*i].text[r.clone()];
-            word.contains(|c: char| c.is_uppercase() || !c.is_alphabetic()) && !lower.has(word)
+            word.contains(|c: char| c.is_uppercase() || !c.is_alphabetic())
+                // «Липеня» inside a sentence is Mr Липень, though «липень» is a word of the paper.
+                && match (is_common(word), is_cyrillic(word)) {
+                    (true, true) => !may_be_a_word(&ps[*i].text, r),
+                    (true, false) => !lower.has(word) && !may_be_a_word(&ps[*i].text, r),
+                    _ => !lower.has(word),
+                }
         };
         let (again, rest): (Vec<_>, Vec<_>) = again.into_iter().partition(sure);
         small = rest;
@@ -355,6 +379,14 @@ fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) 
         }
     }
     small
+}
+
+/// «Май» at the start of a sentence, "Purchase Price": when Mr Price is hidden, this may still be the word.
+fn may_be_a_word(text: &str, r: &Range<usize>) -> bool {
+    let word = &text[r.clone()];
+    let all = words(text);
+    let beside = all.iter().any(|w| *w != *r && is_near(text, w, r) && is_common(&text[w.clone()]));
+    starts_sentence(text, r.start) || is_shouting(text) || !is_cyrillic(word) && beside
 }
 
 /// One column gets one treatment: where a sum is hidden, the other sums under the same head are hidden too.
@@ -455,6 +487,83 @@ fn number_parts(ps: &[Paragraph], findings: &mut [Vec<Finding>]) -> Vec<(usize, 
         }
     }
     asked
+}
+
+/// "ROSSETTI" or "Clara" alone in a cell, or alone in the line after a label. The form of a Latin word does not tell a
+/// surname, so every one that no list of ordinary words knows is a question. «Липень» is one only where a name is asked
+/// for: «Подпись | Липень».
+fn lone_latin(
+    ps: &[Paragraph],
+    findings: &[Vec<Finding>],
+    lower: &Lower,
+    labels: &Labels,
+) -> Vec<(usize, Range<usize>)> {
+    let mut cells: BTreeMap<(&str, usize, usize, usize), usize> = BTreeMap::new();
+    let mut widths: BTreeMap<(&str, usize), usize> = BTreeMap::new();
+    let mut lines: Vec<usize> = Vec::new();
+    for (i, p) in ps.iter().enumerate().filter(|(_, p)| !p.text.trim().is_empty()) {
+        if let Some(c) = p.cell {
+            cells.entry((&p.part, c.table, c.row, c.column)).or_insert(i);
+            let width = widths.entry((&p.part, c.table)).or_default();
+            *width = c.column.max(*width);
+        }
+        lines.push(i);
+    }
+    let text = |i: usize| ps[i].text.trim();
+    let mut out = Vec::new();
+    for (n, &i) in lines.iter().enumerate() {
+        let p = &ps[i];
+        let [w] = &words(&p.text)[..] else { continue };
+        let word = &p.text[w.clone()];
+        let alone = p.text.trim().trim_matches(['.', ',', ';', '"', '*']) == word;
+        let long = word.chars().count() >= 3;
+        let hidden = findings[i].iter().any(|f| f.kind.hidden_by_default() && overlaps(&f.range, w));
+        if !alone || !long || hidden || labels.is_label(i) || !is_capitalised(word) {
+            continue;
+        }
+        let line = |n: Option<usize>| n.and_then(|n| lines.get(n)).copied().filter(|j| ps[*j].part == p.part);
+        let (before, after, head) = match p.cell {
+            Some(c) => {
+                let cell = |row: usize, column: usize| cells.get(&(p.part.as_str(), c.table, row, column)).copied();
+                // «Surname | Thornby» in the first row is an answer, not the heads of two columns.
+                let width = widths.get(&(p.part.as_str(), c.table)).copied().unwrap_or(0);
+                let head = |k: usize| {
+                    cell(1, k)
+                        .is_none_or(|j| labels.is_label(j) || labels::asks_name(text(j)) || labels::is_plain(text(j)))
+                };
+                let headed = c.row > 1 && (1..=width).all(head);
+                (cell(c.row, c.column.wrapping_sub(1)), cell(c.row, c.column + 1), cell(1, c.column).filter(|_| headed))
+            }
+            None => (line(n.checked_sub(1)), line(Some(n + 1)), None),
+        };
+        let label = before.map_or("", text);
+        let labelled = label.ends_with(':') || labels::label(label).is_some() || labels::asks_name(label);
+        if p.cell.is_none() && !p.in_table && !labelled {
+            continue;
+        }
+        let asked = |j: Option<usize>| j.is_some_and(|j| labels::asks_name(text(j)));
+        let named = |j: Option<usize>| j.is_some_and(|j| findings[j].iter().any(|f| f.kind == Kind::Person));
+        let titled = before.is_some_and(|j| mock::is_title(text(j).trim_end_matches('.')));
+        if is_cyrillic(word) && !((asked(before) || asked(head)) && evidence::can_be_name(word)) {
+            continue;
+        }
+        if is_rubbish(word) && !asked(before) && !asked(head) {
+            continue;
+        }
+        let known = if asked(before) || asked(head) {
+            // "Surname | Price" is a person. Only another label or «none» is not.
+            labels::asks_name(word) || labels::label(word) == Some(Label::Personal) || is_none(word)
+        } else {
+            let ordinary = labels::is_known(word) || lower.has(word) || CURRENCIES.contains(&word);
+            let other = !labels::is_surname(word) && !is_name_like(word, lower);
+            let person = titled || named(before) || named(after);
+            ordinary || other || !person && labels::is_english(word)
+        };
+        if !known && !rules::public(&p.text).iter().any(|x| overlaps(&x.range, w)) {
+            out.push((i, w.clone()));
+        }
+    }
+    out
 }
 
 /// A town or a street in capitals alone in its cell, with nothing around that says so, and the postcode of the same
@@ -1523,7 +1632,7 @@ fn loose_words(text: &str) -> Vec<(Range<usize>, String)> {
         let ((a, x), (b, y)) = (&pair[0], &pair[1]);
         let gap = &text[a.end..b.start];
         if gap.starts_with(['-', '‐', '‑'])
-            && gap[1..].chars().skip_while(|c| !c.is_whitespace()).all(char::is_whitespace)
+            && gap.chars().skip(1).skip_while(|c| !c.is_whitespace()).all(char::is_whitespace)
             && gap.chars().any(char::is_whitespace)
             && y.starts_with(char::is_lowercase)
         {
@@ -1921,6 +2030,17 @@ mod tests {
                 t
             })
             .collect()
+    }
+
+    /// «кто‑то» copied from a web page: its hyphen takes three bytes, and the search must not stop there.
+    #[test]
+    fn a_typographic_hyphen_does_not_stop_the_search() {
+        for hyphen in ['-', '\u{2010}', '\u{2011}'] {
+            let text = format!("Если кто{hyphen}то спросит, звоните: Рогаль{hyphen} Бобёр, Роз{hyphen} марина.");
+            let words: Vec<String> = loose_words(&text).into_iter().map(|(_, w)| w).collect();
+            assert!(words.contains(&"спросит".to_string()), "{hyphen:?}: {words:?}");
+            assert!(words.contains(&"Розмарина".to_string()), "a word over two lines, {hyphen:?}: {words:?}");
+        }
     }
 
     #[test]

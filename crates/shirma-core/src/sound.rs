@@ -4,6 +4,7 @@
 //! alone fails exactly where they differ: «Антонаўна» is "Antonauna", with no trace of «ў». Here every letter of the
 //! name has a list of its spellings, and the word must consist of them from the first letter to the last.
 
+use crate::foreign;
 use crate::lang::{is_cyrillic, plain_latin};
 use crate::mock::split;
 use regex::Regex;
@@ -209,7 +210,10 @@ thread_local! {
 
 /// Whether `latin` is the Cyrillic word `name` in any usual spelling.
 pub(crate) fn written(name: &str, latin: &str, given: bool) -> bool {
-    if !name.chars().any(is_cyrillic) || latin.chars().any(is_cyrillic) {
+    if !name.chars().any(is_cyrillic) {
+        return foreign::heard(name, latin).is_some();
+    }
+    if latin.chars().any(is_cyrillic) {
         return false;
     }
     KNOWN.with_borrow_mut(|known| {

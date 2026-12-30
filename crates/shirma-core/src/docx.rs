@@ -658,11 +658,6 @@ pub struct ParagraphEdit {
 type Edits = Vec<(Range<usize>, String)>;
 
 impl Paragraph {
-    /// Where its text begins in the XML of the part.
-    pub(crate) fn start(&self) -> Option<usize> {
-        self.segments.iter().find_map(|s| s.xml.as_ref()).map(|x| x.start)
-    }
-
     /// Where the field codes are in the text, and whether the code starts there: a field inside a field cuts the
     /// outer code. Word may also cut one code into several runs.
     pub(crate) fn codes(&self) -> Vec<(Range<usize>, Piece)> {

@@ -29,6 +29,8 @@ pub(crate) struct Row {
     pub color: Option<Color>,
     /// A stamp or a pen went over it, so its measures are not to be trusted.
     pub soiled: bool,
+    /// Coloured letters inside a stamp.
+    pub stamp: bool,
     /// Letters in it are uncertain or missing. The average of a page does not show one wrong digit, so the paragraph
     /// made of the row is shown to a person.
     pub doubt: bool,
@@ -38,6 +40,7 @@ pub(crate) struct Row {
 pub(crate) type Rule = Rect;
 
 /// Everything seen on the sheet.
+#[derive(Clone)]
 pub(crate) struct Seen {
     pub width: f32,
     pub height: f32,
@@ -46,6 +49,368 @@ pub(crate) struct Seen {
     /// Lines of forms and separators.
     pub rules: Vec<Rule>,
     pub cuts: Vec<Picture>,
+    /// Places that the rows left out, seen once more and alone.
+    pub fields: Vec<Alone>,
+}
+
+/// A place of handwriting, or of a word that was not read in its row.
+#[derive(Clone)]
+pub(crate) struct Alone {
+    pub at: Rect,
+    /// What it says. Never surely: a pen is read too easily as something else.
+    pub text: Option<String>,
+    pub pen: bool,
+    /// Where the ink of the text is: a place of handwriting may be as long as its line.
+    pub ink: Option<[f32; 4]>,
+}
+
+/// Stand in a row for words that were not read, one for about every half of the size, until the text form says them in
+/// the language of the document.
+pub(crate) const HAND: char = '\u{E0F1}';
+/// Stands before a word that was read, but is only believed when the other text of the paper says it too.
+pub(crate) const GUESS: char = '\u{E0F3}';
+pub(crate) const UNREAD: char = '\u{E0F2}';
+
+/// Is there a rule of a table between these two places of a row?
+fn walled(seen: &Seen, from: f32, to: f32, y: f32) -> bool {
+    let between = |x: &f32| *x > from.min(to) - 2.0 && *x < to.max(from) + 2.0;
+    seen.grids
+        .iter()
+        .any(|g| y > g.top() && y < g.bottom() && g.xs.iter().any(|x| between(x) && g.wall(true, *x, y, y)))
+}
+
+/// A row that runs into a stamp takes letters of its rim along: «по звукуА * ЗАР». Only what a stamp explains goes:
+/// capitals inside of it beside a star, or stuck to a word in small letters.
+fn without_rim(r: &mut Row, rings: &[[i16; 4]]) {
+    let y = r.base - 0.3 * r.size;
+    let inside = |w: &Word| {
+        rings.iter().any(|s| {
+            let [left, top, right, bottom] = s.map(f32::from);
+            y > top - 3.0 && y < bottom + 3.0 && w.right > left - 3.0 && w.left < right + 3.0
+        })
+    };
+    let star = |w: &Word| !w.text.is_empty() && w.text.chars().all(|c| "*★☆•·✶".contains(c));
+    let rim = |w: &Word| inside(w) && w.text.chars().all(|c| c.is_uppercase() || !c.is_alphanumeric());
+    let stars: Vec<usize> = (0..r.words.len()).filter(|&i| star(&r.words[i]) && inside(&r.words[i])).collect();
+    let mut gone = vec![false; r.words.len()];
+    for i in stars {
+        gone[i] = true;
+        (i + 1..r.words.len()).take_while(|&n| rim(&r.words[n])).for_each(|n| gone[n] = true);
+        (0..i).rev().take_while(|&n| rim(&r.words[n])).for_each(|n| gone[n] = true);
+    }
+    let mut own = gone.into_iter();
+    r.words.retain(|_| !own.next().unwrap_or(false));
+    for w in r.words.iter_mut().filter(|w| inside(w)) {
+        let small = w.text.trim_end_matches(char::is_uppercase);
+        let tail = w.text.chars().count() - small.chars().count();
+        if (1..4).contains(&tail) && small.chars().count() > 2 && small.ends_with(char::is_lowercase) {
+            w.text.truncate(small.len());
+        }
+    }
+}
+
+/// What was seen as the text form needs it: no rows of a stamp, and the words that were not read stand in their rows,
+/// so that the rows keep together. `None` when that changes nothing.
+pub(crate) fn for_text(seen: &Seen) -> Option<Seen> {
+    let mut out = seen.clone();
+    out.rows.retain(|r| !r.stamp);
+    let rings: Vec<[i16; 4]> = seen.cuts.iter().filter_map(|c| c.what.stamp).collect();
+    out.rows.iter_mut().for_each(|r| without_rim(r, &rings));
+    out.rows.retain(|r| !r.words.is_empty());
+    // Two readings of one place, where a stamp lies over a part of the row: the one that has more letters stays.
+    let letters = |r: &Row| r.words.iter().map(|w| w.text.chars().count()).sum::<usize>();
+    let rows = out.rows.clone();
+    for (i, r) in out.rows.iter_mut().enumerate() {
+        let over = |o: &Row, w: &Word| {
+            let common = |v: &Word| v.right.min(w.right) - v.left.max(w.left);
+            o.words.iter().any(|v| common(v) > 0.5 * (w.right - w.left))
+        };
+        let better = |(n, o): (usize, &Row)| (letters(o), i) > (letters(&rows[i]), n);
+        let near: Vec<&Row> = rows
+            .iter()
+            .enumerate()
+            .filter(|(n, o)| *n != i && (o.base - r.base).abs() < 0.4 * r.size && better((*n, o)))
+            .map(|o| o.1)
+            .collect();
+        r.words.retain(|w| !near.iter().any(|o| over(o, w)));
+    }
+    out.rows.retain(|r| !r.words.is_empty());
+    // The edge of a stamp cuts a row in two: they are one when no more than a space is between them.
+    let mut i = 0;
+    while i < out.rows.len() {
+        let next = |a: &Row, b: &Row| {
+            let gap = b.words[0].left - a.words[a.words.len() - 1].right;
+            let same = (a.base - b.base).abs() < 0.3 * a.size && (a.size - b.size).abs() < 0.15 * a.size;
+            // A value on its line behind «№» or a label is larger than print and has the colour of a pen.
+            let (from, to) = (b.words[0].left, b.words[b.words.len() - 1].right);
+            let line = |l: &Rule| {
+                let level = l.bottom - l.top < 1.0 && (l.top - b.base).abs() < 0.6 * b.size;
+                level && l.left < from + a.size && l.right > to - a.size && l.left > a.words[0].left + a.size
+            };
+            let value = (a.base - b.base).abs() < 0.45 * a.size
+                && (-0.3 * a.size..3.5 * a.size).contains(&gap)
+                && (seen.rules.iter().any(line) || a.words[a.words.len() - 1].text.ends_with('№'));
+            let torn = same && a.color == b.color && (-0.9 * a.size..0.55 * a.size).contains(&gap);
+            (torn || value) && !walled(seen, a.words[a.words.len() - 1].right, from, a.base - 0.3 * a.size)
+        };
+        let Some(n) = (0..out.rows.len()).find(|n| *n != i && next(&out.rows[i], &out.rows[*n])) else {
+            i += 1;
+            continue;
+        };
+        let mut more = out.rows.remove(n);
+        let i_now = if n < i { i - 1 } else { i };
+        // Without a line under it a value far behind «№» would be taken for a column.
+        let end = out.rows[i_now].words.last().map(|w| (w.right, w.text.ends_with('№')));
+        if let (Some((end, true)), Some(from)) = (end, more.words.first().map(|w| w.left)) {
+            let off = (from - end - 0.3 * out.rows[i_now].size).max(0.0);
+            more.words.iter_mut().for_each(|w| (w.left, w.right) = (w.left - off, w.right - off));
+        }
+        out.rows[i_now].words.extend(more.words);
+        out.rows[i_now].doubt |= more.doubt;
+        i = i_now;
+    }
+    let joined = out.rows.len() < seen.rows.iter().filter(|r| !r.stamp).count();
+    let count = |rows: &[Row]| rows.iter().map(|r| r.words.len()).sum::<usize>();
+    let mut changed = joined || count(&out.rows) < count(&seen.rows);
+    let mut put = |rows: &mut Vec<Row>, at: Rect, mark: char| {
+        let (middle_x, middle) = (at.left.midpoint(at.right), at.top.midpoint(at.bottom));
+        let away = |r: &Row| {
+            let (left, right) = (r.words.first()?.left, r.words.last()?.right);
+            let level = middle < r.base + 0.1 * r.size && middle > r.base - 0.85 * r.size;
+            // Higher strokes may be a signature.
+            let word = at.bottom - at.top < 1.7 * r.size && at.right - at.left > 0.4 * r.size;
+            let away = (at.left - right).max(left - at.right).max(0.0);
+            let (from, to) = if at.left > right { (right, at.left) } else { (at.right, left) };
+            let word = word && !walled(seen, from, to, middle);
+            (level && word && away < 12.0 * r.size).then_some(away)
+        };
+        let row = rows.iter_mut().filter_map(|r| Some((away(r)?, r))).min_by(|a, b| a.0.total_cmp(&b.0));
+        let same = |a: &Rect| {
+            let off = |x: f32, y: f32| (x - y).abs() < 1.5;
+            off(a.left, at.left) && off(a.right, at.right) && off(a.top, at.top) && off(a.bottom, at.bottom)
+        };
+        let alone = seen.fields.iter().find(|f| same(&f.at));
+        let Some((_, r)) = row else {
+            // A row of its own that was read only when it was seen alone.
+            let Some(text) = alone.and_then(|a| a.text.as_deref()) else { return false };
+            let ink = alone.and_then(|a| a.ink);
+            let at = ink.map_or(at, |[left, top, right, bottom]| Rect { left, top, right, bottom });
+            // A signature may look like a few letters.
+            let line = |l: &Rule| {
+                l.bottom - l.top < 1.0
+                    && l.left < at.right
+                    && l.right > at.left
+                    && (at.top..at.bottom + 4.0).contains(&l.top)
+            };
+            let cell = seen.grids.iter().any(|g| g.holds(middle_x, middle));
+            let least = if cell {
+                1
+            } else if seen.rules.iter().any(line) {
+                6
+            } else {
+                4
+            };
+            // The head of the column with the numbers is «№» and nothing else.
+            if text.chars().filter(|c| c.is_alphanumeric()).count() < least && !(cell && text == "№") {
+                return false;
+            }
+            let (high, step) = (at.bottom - at.top, (at.right - at.left) / text.chars().count().max(1) as f32);
+            let mut left = at.left;
+            let mut words = Vec::new();
+            // Alone nothing says how high the letters are: in a title they are capitals.
+            let mut usual: Vec<f32> = rows.iter().map(|r| r.size).collect();
+            usual.sort_by(f32::total_cmp);
+            let title = !cell && usual.get(usual.len() / 2).is_some_and(|u| 0.8 * high > 1.5 * u);
+            let text = if title && !text.contains(' ') { text.to_uppercase() } else { text.to_string() };
+            for w in text.split(' ') {
+                let right = left + step * w.chars().count() as f32;
+                words.push(Word { text: format!("{GUESS}{w}"), left, right, ink: 0.1 * high * (right - left) });
+                left = right + step;
+            }
+            let row = Row {
+                words,
+                base: at.bottom - 0.25 * high,
+                size: (0.8 * high).clamp(7.0, 20.0),
+                italic: false,
+                color: None,
+                soiled: false,
+                stamp: false,
+                doubt: false,
+            };
+            rows.push(row);
+            changed = true;
+            return true;
+        };
+        // Nothing may lie over a word that was read.
+        let used = |w: &Word| w.left < at.right - 0.3 * r.size && w.right > at.left + 0.3 * r.size;
+        if let Some(w) = r.words.iter().find(|w| used(w)) {
+            // Two pictures may hold a piece of the same word.
+            return w.text.contains([HAND, UNREAD]);
+        }
+        // Strokes on a line to sign on are left to the text form.
+        let side = |after: bool| {
+            let level = seen.rows.iter().filter(|o| !o.stamp && (o.base - r.base).abs() < 0.6 * r.size);
+            let mut own: Vec<&Word> = level.flat_map(|o| &o.words).filter(|w| (w.left > middle_x) == after).collect();
+            own.sort_by(|a, b| a.left.total_cmp(&b.left));
+            own.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+        };
+        let on_line = seen.rules.iter().any(|l| {
+            let flat = l.bottom - l.top < 1.0 && (l.top - r.base).abs() < 0.6 * r.size;
+            flat && l.left < at.right && l.right > at.left
+        });
+        let (before, after) = (side(false), side(true));
+        // The line itself may be hidden under a stamp.
+        let signed = crate::plain::may_sign(&before, &after);
+        if signed && (on_line || crate::plain::may_sign(&before, "") && !after.is_empty()) {
+            return false;
+        }
+        // What stands on a line in a form was written there.
+        let mark = if on_line || alone.is_some_and(|a| a.pen) { HAND } else { mark };
+        let n = ((at.right - at.left) / (0.5 * r.size)).round().max(1.0);
+        let usual = |w: &Word| w.ink / (w.right - w.left).max(1.0);
+        let ink = r.words.iter().map(usual).sum::<f32>() / r.words.len() as f32 * (at.right - at.left);
+        let place = r.words.iter().position(|w| w.left > at.left).unwrap_or(r.words.len());
+        let text = match alone.and_then(|a| a.text.as_deref()) {
+            Some(text) => text.split_whitespace().map(|w| format!("{GUESS}{w}")).collect::<Vec<_>>().join(" "),
+            None => {
+                r.doubt = true;
+                std::iter::repeat_n(mark, n as usize).collect()
+            }
+        };
+        r.words.insert(place, Word { text, left: at.left, right: at.right, ink });
+        changed = true;
+        true
+    };
+    let rect = |a: &[i16; 4]| {
+        let [left, top, right, bottom] = a.map(f32::from);
+        Rect { left, top, right, bottom }
+    };
+    let rows = &mut out.rows;
+    out.cuts.retain_mut(|c| {
+        c.what.lost.retain(|a| !put(rows, rect(a), UNREAD));
+        c.what.hand.retain(|a| !put(rows, rect(a), HAND));
+        let mark = match c.what.kind {
+            crate::blocks::Shows::Hand => HAND,
+            crate::blocks::Shows::Unread => UNREAD,
+            _ => return true,
+        };
+        let crate::blocks::Place::OnPage { left, top, .. } = c.place else { return true };
+        !put(rows, Rect { left, top, right: left + c.width, bottom: top + c.height }, mark)
+    });
+    changed.then_some(out)
+}
+
+/// Two halves in two languages, side by side: each is laid out alone, however close their rows come to each other.
+/// Lists of labels and values look the same on the sheet, so only the languages decide.
+pub(crate) fn spread(seen: &Seen) -> Option<(Vec<Block>, [f32; 4])> {
+    let mut rows: Vec<&Row> = seen.rows.iter().filter(|r| !r.words.is_empty()).collect();
+    rows.sort_by(|a, b| a.base.total_cmp(&b.base));
+    // The longest run of rows that no word crosses.
+    let mut best: Option<(usize, f32, f32, usize, usize)> = None;
+    let steps = (0.3 * seen.width / 2.0) as usize;
+    for x in (0..steps).map(|i| 0.35 * seen.width + 2.0 * i as f32) {
+        let free = |r: &&Row| {
+            let before = r.words.iter().map(|w| w.right).filter(|v| *v < x + 1.0).fold(f32::MIN, f32::max);
+            let after = r.words.iter().map(|w| w.left).filter(|v| *v > x - 1.0).fold(f32::MAX, f32::min);
+            // A line to sign on that goes on from the left words into the right half: a row that both halves share.
+            let shared = |l: &Rule| {
+                let level = l.bottom - l.top < 1.0 && (l.top - r.base).abs() < 0.6 * r.size;
+                level && l.right > x && l.left > before - 2.0 && l.left < before + 2.0 * r.size
+            };
+            if seen.rules.iter().any(shared) {
+                return false;
+            }
+            // Between two words of one row the room is narrower.
+            !r.words.iter().any(|w| w.left < x + 1.0 && w.right > x - 1.0) && after - before > 0.6 * r.size
+        };
+        let mut from = 0;
+        // A line across the sheet ends the columns.
+        let crossed = |a: &Row, b: &Row| {
+            let flat =
+                |l: &&Rule| l.bottom - l.top < 1.0 && l.left < x - 0.1 * seen.width && l.right > x + 0.1 * seen.width;
+            seen.rules.iter().filter(flat).any(|l| l.top > a.base && l.top < b.base)
+        };
+        for run in rows.chunk_by(|a, b| free(a) == free(b) && !crossed(a, b)) {
+            let to = from + run.len();
+            if free(&run[0]) {
+                // Of all free places the middle of the widest one.
+                let words = run.iter().flat_map(|r| &r.words);
+                let room = words.map(|w| (w.left - x).max(x - w.right)).fold(f32::MAX, f32::min);
+                if best.is_none_or(|b| (run.len(), room) > (b.0, b.1)) {
+                    best = Some((run.len(), room, x, from, to));
+                }
+            }
+            from = to;
+        }
+    }
+    let (_, _, x, from, to) = best?;
+    let (top, bottom) = (rows[from].base - rows[from].size, rows[to - 1].base + 0.1 * rows[to - 1].size);
+    let text = |right: bool| {
+        let words = rows[from..to].iter().flat_map(|r| &r.words).filter(|w| (w.left > x) == right);
+        words.map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+    };
+    let count = |right: bool| rows[from..to].iter().filter(|r| r.words.iter().any(|w| (w.left > x) == right)).count();
+    let langs = (crate::twice::tongue(&text(false))?, crate::twice::tongue(&text(true))?);
+    // A few labels say too little about their language.
+    let words = |right: bool| text(right).split_whitespace().count();
+    if langs.0 == langs.1 || count(false).min(count(true)) < 5 || words(false).min(words(true)) < 12 {
+        return None;
+    }
+    // A frame around both halves has no rules between its rows, a table has.
+    let grid = |g: &Grid| {
+        let table = g.ys.len() > 3 && g.bottom() > top;
+        g.xs[0] < x && g.right() > x && g.top() < bottom && (g.top() > top || table)
+    };
+    if seen.grids.iter().any(grid) {
+        return None;
+    }
+    let part = |own: &dyn Fn(f32, f32) -> bool| {
+        let words = |r: &Row| {
+            let middle = r.base - 0.3 * r.size;
+            let words = r.words.iter().filter(|w| own(w.left.midpoint(w.right), middle)).cloned().collect();
+            Row { words, ..r.clone() }
+        };
+        Seen {
+            rows: seen.rows.iter().map(words).filter(|r| !r.words.is_empty()).collect(),
+            grids: seen.grids.iter().filter(|g| own(g.xs[0] + 1.0, g.top() + 1.0)).cloned().collect(),
+            rules: seen.rules.iter().filter(|r| own(r.left.midpoint(r.right), r.top - 3.0)).copied().collect(),
+            cuts: Vec::new(),
+            fields: Vec::new(),
+            ..*seen
+        }
+    };
+    let above = page(part(&|_, y| y < top)).0;
+    let below = page(part(&|_, y| y > bottom)).0;
+    // Each half is a sheet of its own, so that a line in its middle is seen to be centred.
+    let half = |right: bool| {
+        let mut own = part(&|px, y| (px > x) == right && y >= top && y <= bottom);
+        let shift = if right { x } else { 0.0 };
+        own.width = if right { seen.width - x } else { x };
+        own.rows
+            .iter_mut()
+            .flat_map(|r| &mut r.words)
+            .for_each(|w| (w.left, w.right) = (w.left - shift, w.right - shift));
+        own.rules
+            .iter_mut()
+            .for_each(|r| (r.left, r.right) = ((r.left - shift).max(0.0), (r.right - shift).min(own.width)));
+        own.grids.iter_mut().for_each(|g| g.shift(-shift));
+        let mut blocks = page(own).0;
+        moved(&mut blocks, shift, 0.0);
+        Cell { span: 1, blocks, ..Cell::default() }
+    };
+    let table = Table {
+        widths: vec![x, seen.width - x],
+        rows: vec![vec![half(false), half(true)]],
+        heights: vec![bottom - top],
+        ..Table::default()
+    };
+    // Pictures and margins are those of the whole sheet.
+    let (all, margins) = page(seen.clone());
+    let mut out: Vec<Block> = all.into_iter().filter(|b| matches!(b, Block::Picture(_))).collect();
+    out.extend(above);
+    out.push(Block::Table(table));
+    out.extend(below);
+    Some((out, margins))
 }
 
 const SERIF: &str = "Times New Roman";
@@ -634,6 +999,12 @@ fn joined(mut rules: Vec<Rule>, flat: bool) -> Vec<Rule> {
 }
 
 impl Grid {
+    fn shift(&mut self, by: f32) {
+        self.xs.iter_mut().for_each(|x| *x += by);
+        self.lines.iter_mut().for_each(|l| (l.left, l.right) = (l.left + by, l.right + by));
+        self.pictures.iter_mut().for_each(|p| p.0.0 += by);
+    }
+
     pub(crate) fn top(&self) -> f32 {
         self.ys[0]
     }
@@ -781,7 +1152,15 @@ impl Grid {
         let steps = |v: &[f32]| v.windows(2).map(|w| w[1] - w[0]).collect::<Vec<f32>>();
         // The border itself takes room too.
         let heights = steps(&self.ys).iter().map(|h| (h - 0.5).max(1.0)).collect();
-        Block::Table(Table { widths: steps(&self.xs), rows: out, heights, left: self.xs[0] - x0, ..Table::default() })
+        let at = Some([self.xs[0], self.ys[0]]);
+        Block::Table(Table {
+            widths: steps(&self.xs),
+            rows: out,
+            heights,
+            left: self.xs[0] - x0,
+            at,
+            ..Table::default()
+        })
     }
 }
 
@@ -1475,6 +1854,7 @@ fn cell_text(lines: Vec<Line>, x0: f32, x1: f32, side: &Side, cursor: &mut f32) 
     }
     p.runs = runs;
     p.origin.doubt = lines.iter().any(|l| l.doubt);
+    p.origin.at = place_of(&lines);
     let pitch = if n > 1 { (lines[n - 1].base - lines[0].base) / (n - 1) as f32 } else { size * 1.15 };
     stand(&mut p, lines[0].base, pitch, n, cursor);
     vec![Block::Para(p)]
@@ -1572,11 +1952,19 @@ fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block
     groups.into_iter().map(|g| Block::Para(one(&g, x0, x1, justified && full(&g), cursor))).collect()
 }
 
+/// Where these lines stand on the sheet, with their fields.
+fn place_of(lines: &[Line]) -> Option<[i16; 4]> {
+    let one =
+        |l: &Line| Rect { left: l.left(), top: l.base - 0.8 * l.size, right: l.right(), bottom: l.base + 0.2 * l.size };
+    lines.iter().map(one).reduce(|a, b| a.union(&b)).map(|r| crate::blocks::spot(&r))
+}
+
 /// One paragraph from its lines.
 fn one(g: &[Line], x0: f32, x1: f32, justified: bool, cursor: &mut f32) -> Para {
     let (first, n) = (&g[0], g.len());
     let mut p = Para::default();
     p.origin.doubt = g.iter().any(|l| l.doubt);
+    p.origin.at = place_of(g);
     let mut lines = n;
     if n == 1 && first.pieces.is_empty() && first.fields.len() == 1 {
         // A rule across the page or an empty line of a form: the lower border of an empty paragraph.
@@ -1980,8 +2368,31 @@ pub(crate) fn inset(mut seen: Seen, place: &Rect) -> Option<Vec<Block>> {
         blocks.push(Block::Picture(cut));
     }
     let mut cursor = 0.0;
-    blocks.extend(flow(rows, seen.grids, seen.rules, 0.0, seen.width, &mut cursor));
+    let mut text = flow(rows, seen.grids, seen.rules, 0.0, seen.width, &mut cursor);
+    moved(&mut text, place.left, place.top);
+    blocks.extend(text);
     Some(blocks)
+}
+
+/// What was read inside a picture stands where the picture does.
+fn moved(blocks: &mut [Block], x: f32, y: f32) {
+    let (dx, dy) = (x.round() as i16, y.round() as i16);
+    for b in blocks {
+        match b {
+            Block::Para(p) => {
+                if let Some([l, t, r, b]) = &mut p.origin.at {
+                    for (v, d) in [(l, dx), (t, dy), (r, dx), (b, dy)] {
+                        *v = v.saturating_add(d);
+                    }
+                }
+            }
+            Block::Table(t) => {
+                t.at = t.at.map(|at| [at[0] + x, at[1] + y]);
+                t.rows.iter_mut().flatten().for_each(|c| moved(&mut c.blocks, x, y));
+            }
+            Block::Picture(_) => {}
+        }
+    }
 }
 
 /// How sure the whole page is, `mean` being the average of its letters. When most of the text stands in doubtful
@@ -2070,12 +2481,80 @@ mod tests {
             let ink = w.chars().map(|c| shape(c)[3]).sum::<f32>() * size * size / 10000.0;
             Word { text: w.to_string(), left, right, ink }
         });
-        Row { words: words.collect(), base, size, italic: false, color: None, soiled: false, doubt: false }
+        Row {
+            words: words.collect(),
+            base,
+            size,
+            italic: false,
+            color: None,
+            soiled: false,
+            stamp: false,
+            doubt: false,
+        }
     }
 
     fn sheet(rows: Vec<Row>, rules: &[Rule]) -> (Vec<Block>, [f32; 4]) {
         let (grids, rules) = grids(rules, (595.0, 842.0));
-        page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts: Vec::new() })
+        page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts: Vec::new(), fields: vec![] })
+    }
+
+    #[test]
+    fn a_table_of_names_and_values_is_not_two_halves() {
+        let left = ["Имя и фамилия", "Дата рождения", "Место рождения", "Гражданство", "Номер паспорта", "Отец и мать"];
+        let right =
+            ["Chiara Bertolazzi", "The ninth of March", "In the town of Bergamo", "Italian", "None", "Both known"];
+        let mut rows: Vec<Row> = Vec::new();
+        for (i, (a, b)) in left.iter().zip(right).enumerate() {
+            let mut whole = row(65.0, 211.0 + 18.0 * i as f32, 11.0, a);
+            whole.words.extend(row(330.0, 0.0, 11.0, b).words);
+            rows.push(whole);
+        }
+        let flat = |y: f32| Rule { left: 60.0, right: 545.0, top: y, bottom: y + 0.5 };
+        let down = |x: f32, to: f32| Rule { left: x, right: x + 0.5, top: 197.0, bottom: to };
+        let made = |rules: Vec<Rule>| {
+            let (grids, rules) = grids(&rules, (595.0, 842.0));
+            spread(&Seen {
+                width: 595.0,
+                height: 842.0,
+                rows: rows.clone(),
+                grids,
+                rules,
+                cuts: vec![],
+                fields: vec![],
+            })
+        };
+        assert!(made(Vec::new()).is_some());
+        let mut rules: Vec<Rule> = (0..7).map(|i| flat(197.0 + 18.0 * i as f32)).collect();
+        rules.extend([60.0, 300.0, 545.0].map(|x| down(x, 305.0)));
+        assert!(made(rules).is_none());
+    }
+
+    #[test]
+    fn letters_of_a_rim_leave_the_row_and_its_own_words_stay() {
+        let words = |list: &[(&str, f32)]| -> Vec<Word> {
+            let word = |(t, left): &(&str, f32)| Word { text: (*t).into(), left: *left, right: left + 30.0, ink: 1.0 };
+            list.iter().map(word).collect()
+        };
+        let row = |list: &[(&str, f32)]| Row {
+            words: words(list),
+            base: 100.0,
+            size: 11.0,
+            italic: false,
+            color: None,
+            soiled: false,
+            stamp: false,
+            doubt: false,
+        };
+        let left = |list: &[(&str, f32)], ring: [i16; 4]| {
+            let mut r = row(list);
+            without_rim(&mut r, &[ring]);
+            r.words.into_iter().map(|w| w.text).collect::<Vec<_>>().join(" ")
+        };
+        let torn = [("по", 40.0), ("звукуА", 80.0), ("*", 120.0), ("ЗАР", 160.0)];
+        assert_eq!(left(&torn, [100, 50, 220, 170]), "по звуку");
+        // Without a stamp there nothing is taken, and a sum in capitals under a stamp stays.
+        assert_eq!(left(&torn, [300, 50, 400, 170]), "по звукуА * ЗАР");
+        assert_eq!(left(&[("УНП", 110.0), ("ОАО", 150.0)], [100, 50, 220, 170]), "УНП ОАО");
     }
 
     #[test]
@@ -2112,11 +2591,12 @@ mod tests {
             width: 6.0,
             height: 11.0,
             place: crate::blocks::Place::OnPage { left, top, behind: true },
+            what: crate::blocks::Content::default(),
         };
         // The second has a neighbour in its cell, the third lies under the table.
         let cuts = vec![cut(248.0, 115.5), cut(180.0, 129.5), cut(100.0, 300.0)];
         let rows = (0..3).map(|i| row(55.0, 111.0 + 14.0 * i as f32, 10.0, "Physics")).collect();
-        let (blocks, _) = page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts });
+        let (blocks, _) = page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts, fields: vec![] });
         assert_eq!(blocks.iter().filter(|b| matches!(b, Block::Picture(_))).count(), 2);
         let Some(Block::Table(t)) = blocks.iter().find(|b| matches!(b, Block::Table(_))) else { panic!() };
         let own = |r: usize| t.rows[r][1].blocks.iter().filter(|b| matches!(b, Block::Picture(_))).count();
@@ -2314,7 +2794,15 @@ mod tests {
             rows.push(row(50.0, y, 11.0, "Левая сторона бланка"));
             rows.push(row(480.0, y, 11.0, "Правая сторона бланка"));
         }
-        let (blocks, _) = page(Seen { width: 842.0, height: 595.0, rows, grids: vec![], rules: vec![], cuts: vec![] });
+        let (blocks, _) = page(Seen {
+            width: 842.0,
+            height: 595.0,
+            rows,
+            grids: vec![],
+            rules: vec![],
+            cuts: vec![],
+            fields: vec![],
+        });
         let all = texts(&blocks);
         assert_eq!(all.len(), 1, "{all:?}");
         let (left, right) = all[0].split_once('|').unwrap();
@@ -2347,7 +2835,15 @@ mod tests {
                 rows.push(row(320.0, y + 5.0, 10.0, "справа совсем другой текст о реке"));
             }
         }
-        let (blocks, _) = page(Seen { width: 595.0, height: 842.0, rows, grids: vec![], rules: vec![], cuts: vec![] });
+        let (blocks, _) = page(Seen {
+            width: 595.0,
+            height: 842.0,
+            rows,
+            grids: vec![],
+            rules: vec![],
+            cuts: vec![],
+            fields: vec![],
+        });
         let sides = blocks.iter().find_map(|b| match b {
             Block::Table(t) => Some(t.rows[0].iter().map(|c| texts(&c.blocks).join(" ")).collect::<Vec<_>>()),
             _ => None,

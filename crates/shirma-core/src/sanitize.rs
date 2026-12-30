@@ -98,7 +98,52 @@ pub(crate) fn ordinary_document(pkg: &mut Package) -> Result<(), DocxError> {
         pkg.set(types, new.into_bytes());
     }
     // Whatever the document calls itself.
-    drop_parts(pkg, |n| n.starts_with("word/vba") || n.starts_with("word/_rels/vba"))
+    drop_parts(pkg, |n| n.starts_with("word/vba") || n.starts_with("word/_rels/vba"))?;
+    disarm(pkg)
+}
+
+/// Word itself loads some things from outside when a document is opened: a template with its macros, linked objects
+/// and frames, pictures in a shared folder (which also tells that computer who is asking). Our copy is a new file
+/// without the mark "from the internet", so Word would no longer be careful with it. A template never shows on the
+/// page; links that a person has to click, and ordinary linked pictures, stay.
+fn disarm(pkg: &mut Package) -> Result<(), DocxError> {
+    let has = |pkg: &Package, end: &str, word: &[u8]| -> Vec<String> {
+        let found = |e: &&crate::docx::Entry| e.name.ends_with(end) && e.data.windows(word.len()).any(|w| w == word);
+        pkg.entries.iter().filter(found).map(|e| e.name.clone()).collect()
+    };
+    for part in has(pkg, "settings.xml", b"attachedTemplate") {
+        remove_tags(pkg, &part, "attachedTemplate", |_| true)?;
+    }
+    for rel in has(pkg, ".rels", b"External") {
+        let is = |a: &[(&str, String)], key: &str, end: &str| a.iter().any(|(k, v)| *k == key && v.ends_with(end));
+        remove_tags(pkg, &rel, "Relationship", |a| is(a, "Type", "/attachedTemplate"))?;
+        let src = pkg.part_str(&rel)?;
+        let mut edits = Vec::new();
+        for t in tokens(src, &rel)? {
+            let at = xml::attributes(src, t.range.clone());
+            let a: Vec<_> = at.iter().map(|(k, r)| (*k, xml::unescape(&src[r.clone()]))).collect();
+            let target = a.iter().find(|(k, _)| *k == "Target").map_or("", |(_, v)| v.as_str());
+            let harmless = is(&a, "Type", "/hyperlink") || is(&a, "Type", "/image") && !shared_folder(target);
+            if is(&a, "TargetMode", "External") && !harmless {
+                let targets = at.into_iter().filter(|(k, _)| *k == "Target");
+                edits.extend(targets.map(|(_, r)| (r, "file:///C:/removed".to_string())));
+            }
+        }
+        if !edits.is_empty() {
+            let new = xml::splice(src, edits);
+            pkg.set(&rel, new.into_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// `//server/folder` in any of its spellings; a file on a disk of this computer is not one.
+fn shared_folder(target: &str) -> bool {
+    let target = target.trim().replace('\\', "/").to_lowercase();
+    let path = target.strip_prefix("file:").unwrap_or(&target);
+    let inner = path.trim_start_matches('/');
+    let disk = inner.as_bytes().get(1) == Some(&b':') && inner.starts_with(|c: char| c.is_ascii_alphabetic());
+    path.starts_with("//") && !disk
 }
 
 /// New names for bookmarks, styles, lists and shapes: a number says nothing about the old name, and one name always
@@ -591,6 +636,52 @@ fn replace_media(pkg: &mut Package, report: &mut Report) -> Result<(), DocxError
         }
     }
     Ok(())
+}
+
+/// Pictures that the person has deleted go out of the file as well: what is not seen any more must not be found in it.
+/// `before` is the document without the changes; what was unused there already is not touched.
+pub(crate) fn drop_deleted(pkg: &mut Package, before: &Package) -> Result<(), DocxError> {
+    let used = |p: &Package, part: &str, id: &str| {
+        p.part_str(part).is_ok_and(|s| s.contains(&format!("\"{id}\"")) || s.contains(&format!("'{id}'")))
+    };
+    let mut gone = BTreeSet::new();
+    let rels: Vec<String> = pkg.entries.iter().map(|e| e.name.clone()).filter(|n| n.ends_with(".rels")).collect();
+    for rel in &rels {
+        let Some((folder, file)) = rel.split_once("_rels/") else { continue };
+        let part = format!("{folder}{}", file.trim_end_matches(".rels"));
+        if pkg.get(&part) == before.get(&part) {
+            continue;
+        }
+        let (now, new) = (&*pkg, std::cell::RefCell::new(Vec::new()));
+        let mut copy = Package { entries: vec![], apart: false };
+        copy.add(rel, now.get(rel).unwrap_or_default().to_vec());
+        remove_tags(&mut copy, rel, "Relationship", |a| {
+            let value = |k: &str| a.iter().find(|(name, _)| *name == k).map_or("", |(_, v)| v.as_str());
+            let id = value("Id");
+            let lost = value("Type").ends_with("/image") && used(before, &part, id) && !used(now, &part, id);
+            if lost {
+                new.borrow_mut().push(resolve(folder, value("Target")));
+            }
+            lost
+        })?;
+        gone.extend(new.into_inner());
+        let data = copy.get(rel).unwrap_or_default().to_vec();
+        pkg.set(rel, data);
+    }
+    // The same picture may stand somewhere else.
+    for rel in &rels {
+        let folder = rel.split_once("_rels/").map_or("", |(f, _)| f);
+        let src = pkg.part_str(rel)?;
+        for t in tokens(src, rel)? {
+            for (_, r) in xml::attributes(src, t.range.clone()).into_iter().filter(|(k, _)| *k == "Target") {
+                gone.remove(&resolve(folder, &src[r]));
+            }
+        }
+    }
+    pkg.entries.retain(|e| !gone.contains(&e.name));
+    remove_tags(pkg, "[Content_Types].xml", "Override", |a| {
+        a.iter().any(|(k, v)| *k == "PartName" && gone.contains(v.trim_start_matches('/')))
+    })
 }
 
 /// The way back for a file that was rebuilt by the translator: its grey dots become the pictures of the original.

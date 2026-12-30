@@ -11,6 +11,7 @@ use crate::sound;
 use crate::xml::splice;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -490,6 +491,49 @@ pub(crate) fn keeps(word: &str) -> bool {
     ALL.contains(word.to_lowercase().as_str())
 }
 
+/// Titles and particles stay in a name. "Lane" and «Город» are surnames there and no parts of an address.
+/// `whole`: the hidden place. With a number it has an address inside, and the words of the address stay.
+pub(crate) fn keeps_in_name(word: &str, whole: &str) -> bool {
+    if whole.contains(|c: char| c.is_ascii_digit()) {
+        return keeps(word);
+    }
+    let low = word.to_lowercase();
+    let part = word.chars().count() <= 3 && !["суд", "дом", "way"].contains(&low.as_str()) || low == "della";
+    keeps(word) && (part || word.starts_with(char::is_lowercase) || is_title(word))
+}
+
+/// "Lane", "Court": kinds of streets, which are names too: "12 Court Lane", "Lane Logistics Ltd".
+fn is_street_kind(word: &str) -> bool {
+    const LIST: &str = " lane close court square way place street road avenue drive terrace quay piazza via viale corso \
+        largo vicolo ул улица улице вул вуліца вуліцы вулиця вулиці ";
+    LIST.contains(&format!(" {} ", word.to_lowercase()))
+}
+
+/// The words of an address that are its name though they are words of addresses: «ул. Город», "Court Lane".
+fn named_by_kind(parts: &[&str]) -> Vec<usize> {
+    let word = |i: usize| parts.get(i).copied().filter(|p| p.starts_with(char::is_alphabetic));
+    let mut out = Vec::new();
+    for i in 0..parts.len() {
+        let next = (i + 1..parts.len()).find(|n| word(*n).is_some());
+        let (Some(a), Some(b)) = (word(i), next.and_then(word)) else { continue };
+        let near = parts[i + 1..next.unwrap_or(i + 1)].concat();
+        if !matches!(near.as_str(), " " | "\u{a0}" | ". " | ".") || !keeps(a) || !keeps(b) {
+            continue;
+        }
+        let first = a.chars().any(is_cyrillic)
+            || ["via", "viale", "piazza", "corso", "largo", "vicolo"].contains(&a.to_lowercase().as_str());
+        let named = |w: &str| w.starts_with(char::is_uppercase) && w.chars().count() > 2;
+        match (first, is_street_kind(a), is_street_kind(b)) {
+            (true, true, _) if named(b) => out.extend(next),
+            (false, _, true) if named(a) && !["flat", "apt", "suite", "unit"].contains(&a.to_lowercase().as_str()) => {
+                out.push(i)
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// «Пан», "Ms.": a word before a name that says nothing about the person.
 pub(crate) fn is_title(word: &str) -> bool {
     const TITLES: &str = " гр гражданин гражданина гражданину гражданином гражданке гражданка гражданки гражданку \
@@ -687,9 +731,14 @@ pub struct Mocker {
     initials: BTreeMap<char, char>,
     used: BTreeSet<String>,
     used_skeletons: BTreeSet<String>,
+    /// Consonants of the words of the document that begin with a capital letter.
+    name_skeletons: BTreeSet<String>,
     mock_skeletons: BTreeSet<String>,
     /// Number of a mock → its original: two originals must not share it.
     numbers: BTreeMap<String, String>,
+    /// Numbers that are hidden, whole, and the runs of digits in them: no mock may show one of them anywhere.
+    real: BTreeSet<String>,
+    real_runs: BTreeSet<String>,
     /// Numbers that stay visible in the document: a short mock must differ from them.
     visible: BTreeSet<String>,
     /// Dates that stay visible: a mock must not be taken for one of them.
@@ -715,6 +764,12 @@ impl Mocker {
             .map(str::to_lowercase)
             .collect();
         let used_skeletons = taken.iter().map(|w| skeleton(w)).collect();
+        let name_skeletons = document
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| w.chars().count() > 2 && w.starts_with(char::is_uppercase))
+            .flat_map(|w| [skeleton(w), skeleton(&split(w, false).1)])
+            .filter(|s| s.chars().count() >= 4)
+            .collect();
         Self {
             lang,
             rng,
@@ -728,7 +783,10 @@ impl Mocker {
             initials: BTreeMap::new(),
             used: BTreeSet::new(),
             used_skeletons,
+            name_skeletons,
             mock_skeletons: BTreeSet::new(),
+            real: BTreeSet::new(),
+            real_runs: BTreeSet::new(),
             numbers: BTreeMap::new(),
             visible: BTreeSet::new(),
             open_dates: BTreeSet::new(),
@@ -845,6 +903,20 @@ impl Mocker {
         })
     }
 
+    /// Whether the mock holds a hidden number: at first any run of its digits counts, then long ones, then whole numbers.
+    fn shows_real(&self, kind: Kind, mock: &str, attempt: usize, most: usize) -> bool {
+        let least = if attempt < most / 3 { 2 } else { 3 };
+        let run = attempt < 2 * most / 3
+            && has_own_numbers(kind)
+            && digit_runs(mock).any(|n| n.len() >= least && self.real_runs.contains(n));
+        run || self.is_real(kind, mock)
+    }
+
+    /// Whether a whole number of the mock is hidden somewhere in the document.
+    pub fn is_real(&self, kind: Kind, mock: &str) -> bool {
+        whole_numbers(kind, mock).any(|n| self.real.contains(&n))
+    }
+
     /// A numbered key: it hides the data when no plausible mock can be made.
     pub fn key(&mut self, kind: Kind, original: &str) -> String {
         loop {
@@ -872,6 +944,10 @@ impl Mocker {
     /// The same with the language of each surface.
     pub fn learn_in(&mut self, surfaces: &[(Kind, String)], langs: &[Lang]) {
         self.learn_dates(surfaces);
+        for (kind, s) in surfaces {
+            self.real.extend(whole_numbers(*kind, s));
+            self.real_runs.extend(digit_runs(s).map(str::to_string));
+        }
         for (i, (kind, s)) in surfaces.iter().enumerate() {
             self.lang = langs.get(i).copied().unwrap_or(self.lang);
             if !matches!(kind, Kind::Person | Kind::City | Kind::Address | Kind::Org) {
@@ -970,6 +1046,9 @@ impl Mocker {
                     .zip(&number_groups(original))
                     .any(|(m, o)| m == o && !o.starts_with('0'));
             let clear = clear && !same;
+            // «5491, 4014» → «4014, 1009» would show a real number. In a long table of sums short runs repeat in any
+            // case, so they are avoided only as long as there is a choice.
+            let clear = clear && !self.shows_real(kind, &mock, attempt, if numeric { 300 } else { 20 });
             // Two ways to write one date have one mock.
             let date = matches!(kind, Kind::Date | Kind::Birth) && !dates(&mock).is_empty();
             if mock != original && clear && (is_wordy(kind) || self.used.insert(mock.clone()) || date) {
@@ -979,7 +1058,8 @@ impl Mocker {
         }
         // Nothing plausible came out: a plain numbered key hides the data just as well and is found again.
         // An address keeps its invented street even when a house number repeats: the street tells them apart.
-        if mock == original || mock.trim().is_empty() || !unique && !is_wordy(kind) && kind != Kind::Address {
+        let shown = self.is_real(kind, &mock);
+        if mock == original || mock.trim().is_empty() || shown || !unique && !is_wordy(kind) && kind != Kind::Address {
             return self.key(kind, original);
         }
         if numeric {
@@ -1007,26 +1087,40 @@ impl Mocker {
             let s = skeleton(w);
             self.mock_skeletons.iter().any(|m| distance(m, &s) <= 1)
         };
+        let begins: BTreeSet<String> = self.used.iter().map(|u| begin(u)).collect();
         let ok = |w: &String, strict: bool| {
+            // The cheapest question first: thousands of words are asked when the dictionary is over.
+            if strict && begins.contains(&begin(w)) {
+                return false;
+            }
             let l = w.to_lowercase();
             l != avoid.to_lowercase()
                 && !self.used.contains(&l)
-                && !self.taken.iter().any(|t| t.starts_with(&l))
-                && (!strict
-                    || !self.used_skeletons.contains(&skeleton(w))
-                        && !near(w)
-                        && !self.used.iter().any(|u| begin(u) == begin(w)))
+                && !self.taken.range(l.clone()..).next().is_some_and(|t| t.starts_with(&l))
+                && (!strict || !self.used_skeletons.contains(&skeleton(w)) && !near(w))
         };
+        // The rule by which a translation is searched: such a word of the document would be taken for the mock.
+        let like_real = |w: &str| {
+            let s = skeleton(w);
+            let same_start = |n: &&String| n.chars().next() == s.chars().next();
+            self.used_skeletons.contains(&s)
+                || self.name_skeletons.iter().filter(same_start).any(|n| n.starts_with(&s) || distance(n, &s) <= 1)
+        };
+        let made = OnceCell::new();
+        let pairs = || made.get_or_init(|| made_of_two(class, self.lang));
         // «Дмитрий» → «Даниил» would leave the initial of the real name in «Д. Мельников».
         let first = |w: &str| w.to_lowercase().chars().next();
         let word = order
             .iter()
-            .find(|w| ok(w, true) && first(w) != first(avoid))
-            .or_else(|| order.iter().find(|w| ok(w, true)))
-            .or_else(|| order.iter().find(|w| ok(w, false)))
+            .find(|w| ok(w, true) && !like_real(w) && first(w) != first(avoid))
+            .or_else(|| order.iter().find(|w| ok(w, true) && !like_real(w)))
             .map(|w| (*w).clone())
+            .or_else(|| pairs().iter().find(|w| ok(w, true) && !like_real(w)).cloned())
+            .or_else(|| order.iter().find(|w| ok(w, true)).map(|w| (*w).clone()))
+            .or_else(|| pairs().iter().find(|w| ok(w, false) && !like_real(w)).cloned())
+            .or_else(|| order.iter().find(|w| ok(w, false)).map(|w| (*w).clone()))
             // The dictionary is over: two people must never share a mock, so the word is made of two roots.
-            .or_else(|| made_of_two(class, self.lang).into_iter().find(|w| ok(w, false)))
+            .or_else(|| pairs().iter().find(|w| ok(w, false)).cloned())
             .unwrap_or_else(|| list[start].clone());
         self.mock_skeletons.insert(skeleton(&word));
         self.used.insert(word.to_lowercase());
@@ -1158,7 +1252,7 @@ impl Mocker {
             let count = piece.chars().count();
             // «Д. Иванов»: a capital letter alone is an initial and not the «д.» of an address.
             let initial = count == 1 && piece.starts_with(char::is_uppercase);
-            if !piece.chars().next().is_some_and(char::is_alphabetic) || keeps(piece) && !initial {
+            if !piece.chars().next().is_some_and(char::is_alphabetic) || keeps_in_name(piece, original) && !initial {
                 out.push_str(piece);
                 continue;
             }
@@ -1244,6 +1338,7 @@ impl Mocker {
         let mut out = String::new();
         let mut changed = false;
         let parts = pieces(original);
+        let by_kind = if matches!(sort, Sort::Person | Sort::Firm) { Vec::new() } else { named_by_kind(&parts) };
         for (i, piece) in parts.iter().enumerate() {
             let upper = piece.chars().next().is_some_and(char::is_uppercase);
             // «г. Минск, ул. Садовая»: the label before a word says what it is.
@@ -1258,7 +1353,7 @@ impl Mocker {
             if upper && code {
                 out.push_str(&self.digits(piece, true));
                 changed = true;
-            } else if upper && piece.chars().count() > 1 && !keeps(piece) {
+            } else if upper && piece.chars().count() > 1 && (!keeps(piece) || by_kind.contains(&i)) {
                 out.push_str(&self.word(piece, false, latin, sort));
                 changed = true;
             } else {
@@ -1312,7 +1407,7 @@ impl Mocker {
             // Only the legal form at the very end stays; everything before it is replaced whole.
             let tail = legal_form(original);
             let head = &original[..original.len() - tail.len()];
-            let first = name_words(head).first().is_some_and(|w| !keeps(w));
+            let first = name_words(head).first().is_some_and(|w| !keeps(w) || !tail.is_empty() && is_street_kind(w));
             if first {
                 return format!("{}{tail}", like_case_latin_or_same(head, &self.org_name()));
             }
@@ -1573,6 +1668,28 @@ fn solid(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase).collect()
 }
 
+/// Years and days of dates repeat by their nature, and addresses on the internet are numbered by us.
+fn has_own_numbers(kind: Kind) -> bool {
+    !matches!(kind, Kind::Date | Kind::Birth | Kind::Email | Kind::Url)
+}
+
+fn digit_runs(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty())
+}
+
+/// The numbers of a value from three digits on: «1 250,00» is one number, an address has several.
+fn whole_numbers(kind: Kind, text: &str) -> impl Iterator<Item = String> {
+    let one = matches!(kind, Kind::Amount | Kind::Number | Kind::Account | Kind::DocNumber | Kind::Phone);
+    let list: Vec<String> = if !has_own_numbers(kind) {
+        vec![]
+    } else if one {
+        vec![text.chars().filter(char::is_ascii_digit).collect()]
+    } else {
+        digit_runs(text).map(str::to_string).collect()
+    };
+    list.into_iter().filter(|n| n.len() > 2)
+}
+
 fn number_groups(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|t| t.contains(|c: char| c.is_ascii_digit())).map(solid).collect()
 }
@@ -1672,7 +1789,34 @@ mod tests {
         m
     }
 
+    /// "Lane" and «Город» are words of addresses and surnames: a person with such a name gets a stand-in.
+    #[test]
+    fn a_surname_that_is_a_word_of_addresses_changes() {
+        for (name, gone) in
+            [("J. R. Lane", "Lane"), ("В. Р. Город", "Город"), ("PLACE", "PLACE"), ("Mr Court", "Court")]
+        {
+            let mock = Mocker::new(Lang::Ru, 7, name).person(name);
+            assert!(!mock.contains(gone), "{name}: {mock}");
+        }
+        assert!(Mocker::new(Lang::En, 7, "Mr Dean").person("Mr Dean").starts_with("Mr "));
+    }
+
     /// Both halves of a Belarusian and Russian paper show one invented town, each in its own spelling.
+    /// A translator who writes «Новгород» of the document must not be understood as «Новоград».
+    #[test]
+    fn a_new_name_does_not_resemble_a_word_of_the_document() {
+        let text = "Брест, Новгород, Миргорода, Зеленоград, Светлогорск, Вышгород, Краснобров, Старобин";
+        for seed in 0..200 {
+            let mut m = Mocker::new(Lang::Ru, seed, text);
+            m.learn(&[(Kind::City, "Брест".to_string())]);
+            let mock = m.mock(Kind::City, "Брест");
+            let s = skeleton(&mock);
+            for word in text.split(", ").skip(1) {
+                assert!(distance(&s, &skeleton(&split(word, false).1)) > 1, "seed {seed}: «{mock}» and «{word}»");
+            }
+        }
+    }
+
     #[test]
     fn every_invented_town_has_a_twin_that_sounds_like_it() {
         for class in [Class::TownSk, Class::TownHard, Class::TownSoft, Class::TownA, Class::TownPlural] {
@@ -1783,6 +1927,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Ordinary words and words of addresses are names as well: no kind of data may carry one into the stand-in.
+    #[test]
+    fn no_stand_in_keeps_a_name_that_is_a_word() {
+        let latin = ["Lane", "Court", "Place", "Price", "March", "Marzo", "Way"];
+        let cyrillic = ["Липень", "Май", "Город", "Суд", "Ліпень", "Цвет"];
+        let forms: [(Kind, &[&str], &[&str]); 7] = [
+            (
+                Kind::Person,
+                &["{}", "J. R. {}", "Mr {}", "John {}", "{U}"],
+                &["{}", "В. Р. {}", "{} Игорь Сергеевич", "{U}"],
+            ),
+            (Kind::Org, &["{} Ltd", "{} Logistics Ltd", "The {} Company"], &["ООО «{}»", "«{} Плюс»"]),
+            (Kind::Address, &["12 {} Road", "Flat 3, 12 {} Street", "{} Lane, 7"], &["ул. {}, 12", "вул. {}, 7-3"]),
+            (Kind::Other, &["{l}4310"], &[]),
+            (Kind::Email, &["{l}@mail.example", "j.{l}@mail.example"], &[]),
+            (Kind::Url, &["www.{l}.example"], &[]),
+            (Kind::Position, &["{} manager"], &["{} директор"]),
+        ];
+        let mut kept = Vec::new();
+        for (kind, west, east) in forms {
+            for (words, list) in [(&latin[..], west), (&cyrillic[..], east)] {
+                for (w, form) in words.iter().flat_map(|w| list.iter().map(move |f| (w, f))) {
+                    let small = w.to_lowercase();
+                    let value = form.replace("{U}", &w.to_uppercase()).replace("{l}", &small).replace("{}", w);
+                    for seed in 0..5 {
+                        let lang = if w.is_ascii() { Lang::En } else { Lang::Ru };
+                        let mock = Mocker::new(lang, seed, &value).mock(kind, &value);
+                        let own = value.to_lowercase().matches(&small).count();
+                        // "Lane Lane": the kind of the street stays, its name does not.
+                        if mock.to_lowercase().matches(&small).count() >= own.max(1) {
+                            kept.push(format!("{kind:?} {value} → {mock}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(kept.is_empty(), "{}", kept.join("\n"));
     }
 
     #[test]

@@ -14,6 +14,17 @@ pub enum Lang {
     It,
 }
 
+/// Which text of a paper that says the same in two languages goes into the document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Take {
+    /// The program chooses.
+    #[default]
+    Auto,
+    Both,
+    Only(Lang),
+}
+
 pub const LANGS: [Lang; 5] = [Lang::Be, Lang::Ru, Lang::Uk, Lang::En, Lang::It];
 
 impl Lang {
@@ -74,6 +85,14 @@ pub fn is_cyrillic(c: char) -> bool {
 }
 
 // ---------------------------------------------------------------- dates
+
+/// The name of a month in another language, as it stands after a day.
+pub(crate) fn month_in(word: &str, lang: Lang) -> Option<&'static str> {
+    let w = word.to_lowercase();
+    let find = |m: &[(&str, &str); 12]| m.iter().position(|(a, b)| *a == w || *b == w);
+    let n = MONTHS.iter().find_map(|(_, m)| find(m))?;
+    MONTHS.iter().find(|(l, _)| *l == lang).map(|(_, m)| m[n].1)
+}
 
 /// Months: nominative and genitive. Where the forms are the same, the string is repeated.
 const MONTHS: [(Lang, [(&str, &str); 12]); 5] = [

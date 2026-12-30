@@ -49,6 +49,38 @@ const Sheets = (() => {
     };
   }
 
+  /* Everything drawn carries the number of its thing among those of the same kind in the part: a paragraph `n`, a table
+     `t`, a row `r`, a drawing `d`. The core counts them in the same way. */
+  function named(e, kind, of, make) {
+    const gone = of.closest("[ghost]");
+    // A removed thing has no number: it is only shown where it was.
+    if (gone) e.dataset.gone = gone.getAttribute("ghost"); else { e.dataset[kind] = make.numbers.get(of); e.dataset.part = make.part; }
+    return e;
+  }
+  /* What was removed. On the sheet it is drawn at its place, to be seen as an outline; in the text only the line is
+     marked before which it stood, so nothing moves. The core has left a mark with its number in the document. */
+  function ghosts(doc, name, gone) {
+    const marks = [], all = doc.createNodeIterator(doc, NodeFilter.SHOW_PROCESSING_INSTRUCTION);
+    for (let m = all.nextNode(); m; m = all.nextNode()) if (/^sh-(gone|away)$/.test(m.target)) marks.push(m);
+    const spaces = [...doc.documentElement.attributes].filter(a => a.name.startsWith("xmlns")).map(a => `${a.name}="${a.value}"`).join(" ");
+    for (const m of marks) {
+      const g = gone.find(g => g.id === +m.data && g.part === name);
+      if (!g) continue;
+      if (g.away) {
+        const e = new DOMParser().parseFromString(`<a ${spaces}>${g.xml}</a>`, "application/xml").documentElement;
+        if (e.localName !== "a" || e.getElementsByTagName("parsererror").length) continue;
+        for (const c of [...e.children]) { c.setAttribute("ghost", g.id); m.parentNode.insertBefore(doc.importNode(c, true), m); }
+        continue;
+      }
+      const first = e => !e ? null : e.localName === "p" ? e : e.getElementsByTagNameNS(W, "p")[0];
+      let near = m.nextSibling, last = m.previousSibling;
+      while (near && !(near.nodeType === 1 && first(near))) near = near.nextSibling;
+      while (last && !(last.nodeType === 1 && first(last))) last = last.previousSibling;
+      const inside = m.parentNode.closest("p"), p = inside || first(near) || first(last);
+      if (p) p.setAttribute(!inside && !near ? "ends" : "was", `${p.getAttribute(!inside && !near ? "ends" : "was") || ""} ${g.id}`.trim());
+    }
+  }
+
   /* `make.part` is the part being drawn, `make.width` the room for its text. */
   function paragraph(p, make) {
     const pPr = kid(p, "pPr"), ind = kid(pPr, "ind"), gaps = kid(pPr, "spacing");
@@ -76,6 +108,7 @@ const Sheets = (() => {
         else if (c.localName === "cr") list.push({ l, end: true });
         else if (c.localName === "noBreakHyphen") list.push({ l, text: "\u2011" });
         else if (c.localName === "drawing") list.push({ l, drawing: c.firstElementChild });
+        else if (c.localName === "AlternateContent") { const d = kid(kid(c, "Choice"), "drawing")?.firstElementChild; if (d) list.push({ l, drawing: d }); }
       }
     }
     const written = list.filter(x => x.text);
@@ -120,9 +153,14 @@ const Sheets = (() => {
     // Word makes the spaces of a full line a little narrower when one more word fits in then.
     if (!fits && align === "both") out.style.wordSpacing = "-.07em";
     if (!written.length && !list.some(x => x.drawing?.localName === "inline")) out.append(node("br"));
-    out.dataset.n = make.numbers.get(p);
-    out.dataset.part = make.part;
-    return out;
+    for (const [side, name] of [["top", "was"], ["bottom", "ends"]]) for (const id of p.getAttribute(name)?.split(" ") || []) {
+      const strip = node("i", { position: "absolute", left: 0, right: 0, [side]: 0, height: 0, textIndent: 0 });
+      strip.dataset.gone = id;
+      strip.className = "strip";
+      out.style.position = "relative";
+      out.append(strip);
+    }
+    return named(out, "n", p, make);
   }
   function border(b) {
     const kind = at(b, "val");
@@ -135,6 +173,7 @@ const Sheets = (() => {
     // A frame with text, or a shape: only its place is shown and what is written there.
     const img = node(link ? "img" : "div", { width: px(w), height: px(h) }, ...link ? [] : blocks(d.getElementsByTagNameNS(W, "txbxContent")[0] || node("i"), { ...make, width: w }));
     if (link) { img.alt = ""; Object.assign(img.dataset, { part: make.part, link }); } else Object.assign(img.style, { display: "inline-block", textIndent: 0, outline: "1px solid #999" });
+    named(img, "d", d.parentNode, make).dataset.name = kid(d, "docPr")?.getAttribute("name") || "";
     if (d.localName === "inline") { out.append(img); return w; }
     const place = name => emu(kid(kid(d, name), "posOffset")?.textContent), from = name => [kid(d, name)?.getAttribute("relativeFrom"), kid(kid(d, name), "align")?.textContent];
     const mark = node("i");
@@ -150,7 +189,7 @@ const Sheets = (() => {
     out.append(node("colgroup", {}, ...widths.map(w => node("col", { width: px(w) }))));
     const head = node("thead"), body = node("tbody"), merged = new Map();
     for (const r of kids(t, "tr")) {
-      const trPr = kid(r, "trPr"), height = twips(val(trPr, "trHeight")), row = node("tr", { height: height ? px(height) : "" });
+      const trPr = kid(r, "trPr"), height = twips(val(trPr, "trHeight")), row = named(node("tr", { height: height ? px(height) : "" }), "r", r, make);
       let col = +val(trPr, "gridBefore") || 0;
       if (col) { row.append(node("td")); row.firstChild.colSpan = col; }
       for (const c of kids(r, "tc")) {
@@ -176,6 +215,7 @@ const Sheets = (() => {
     }
     if (head.children.length) out.append(head);
     out.append(body);
+    named(out, "t", t, make);
     const place = kid(pr, "tblpPr");
     if (!place) return out;
     const mark = node("div");
@@ -318,12 +358,56 @@ const Sheets = (() => {
     };
   }
 
+  // ---- one run of sheets
+
+  const writer = new XMLSerializer(), COUNTED = { p: "n", tbl: "t", tr: "r", drawing: "d" };
+  /* The first number of each kind among these blocks. */
+  function firsts(group, numbers) {
+    const out = {};
+    for (const [name, key] of Object.entries(COUNTED)) for (const b of group) {
+      const e = [b, ...b.getElementsByTagNameNS(W, name)].find(e => e.localName === name && numbers.has(e));
+      if (e) { out[key] = numbers.get(e); break; }
+    }
+    return out;
+  }
+  /* A run drawn before stands behind another number of things now. */
+  function renumber(g, first) {
+    for (const key of Object.values(COUNTED)) {
+      const by = first[key] - g.first?.[key];
+      if (by) for (const root of [g.flow, ...g.loose.map(l => l.x.what)]) for (const e of [root, ...root.querySelectorAll(`[data-${key}]`)]) if (e.dataset[key] !== undefined) e.dataset[key] = +e.dataset[key] + by;
+    }
+    g.first = first;
+  }
+  function arrange(group, { numbers, holder, width, height, room, top, bottom, left, step }) {
+    const loose = [], holds = node("w"), make = { part: "word/document.xml", numbers, width: room, loose };
+    group.forEach(b => holds.append(...b.localName === "p" ? [paragraph(b, make)] : b.localName === "tbl" ? [table(b, make)] : []));
+    const flow = node("div", { position: "absolute", left: px(left), top: px(top), width: px(room), height: px(Math.max(20, height - top - bottom)), columnWidth: px(room), columnGap: px(width), columnFill: "auto", widows: 1, orphans: 1 }, ...holds.childNodes);
+    holder.append(flow);
+    const start = flow.getBoundingClientRect();
+    const count = Math.max(1, Math.round((flow.scrollWidth + width * U) / step));
+    const column = r => Math.min(Math.max(0, Math.floor((r.left - start.left + step / 2 - room * U / 2) / step + .25)), count - 1);
+    const lines = [...flow.querySelectorAll("p")].map(p => [p, [...new Set([...p.getClientRects()].map(column))]]), placed = [];
+    for (const x of loose) {
+      const mark = x.next ? x.mark.nextElementSibling || x.mark : x.mark, r = mark.getClientRects()[0], i = r ? column(r) : 0;
+      settle(x, { left, room, width, top, high: height - top - bottom, height }, r ? top + (r.top - start.top) / U : top);
+      placed.push({ x, i });
+      for (const p of x.what.querySelectorAll("p")) lines.push([p, [i]]);
+    }
+    const images = [...flow.querySelectorAll("img")].map(img => [img, column(img.getClientRects()[0] || start)]);
+    const fields = [...flow.querySelectorAll("[data-field]")].map(f => [f, column(f.getClientRects()[0] || start)]);
+    flow.remove();
+    return { flow, count, lines, loose: placed, images, fields };
+  }
+
   /* `under` is a hidden place in the window: sizes are known only for what stands in it.
-     Returns the sheets; `open(n)` gives a sheet to show, `where` tells on which sheets a paragraph stands. */
-  function lay(parts, under) {
+     Returns the sheets; `open(n)` gives a sheet to show, `where` tells on which sheets a paragraph stands.
+     `before` is the last answer for the same document: sheets that have not changed are taken from it.
+     `gone` are the removed things that can come back. */
+  function lay(parts, under, before, gone = []) {
     const say = plainly(parts);
     const read = name => {
-      const d = new DOMParser().parseFromString(parts[name], "application/xml"), numbers = new Map([...d.getElementsByTagNameNS(W, "p")].map((p, i) => [p, i]));
+      const d = new DOMParser().parseFromString(parts[name], "application/xml"), numbers = new Map(["p", "tbl", "tr", "drawing"].flatMap(name => [...d.getElementsByTagNameNS(W, name)].map((e, i) => [e, i])));
+      ghosts(d, name, gone);
       say(d.documentElement);
       return { root: d.documentElement, numbers };
     };
@@ -341,16 +425,17 @@ const Sheets = (() => {
     if (main.root.localName === "document" && some.length && !sections.some(s => s.some === some)) sections.push({ pr: null, some });
     // A section that goes on in the middle of a sheet is drawn with the one before it.
     for (let i = sections.length - 1; i > 0; i--) if (val(sections[i].pr, "type") === "continuous") { sections[i - 1].some.push(...sections[i].some); sections.splice(i, 1); }
+    const known = before?.cache || new Map(), cache = new Map();
     const sheets = [], where = new Map(), holder = node("div", { position: "absolute", left: 0, top: 0, visibility: "hidden" });
     holder.className = "leaf";
     under.append(holder);
-    const note = (p, n) => { const k = `${p.dataset.part} ${p.dataset.n}`; if (!where.has(k)) where.set(k, new Set()); where.get(k).add(n); };
-    let number = 0, before = {};
+    const note = (p, n) => { if (p.dataset.n === undefined) return; const k = `${p.dataset.part} ${p.dataset.n}`; if (!where.has(k)) where.set(k, new Set()); where.get(k).add(n); };
+    let number = 0, last = {};
     for (const { pr, some } of sections) {
       const size = kid(pr, "pgSz"), mar = kid(pr, "pgMar"), of = k => twips(at(mar, k));
       const width = twips(at(size, "w")) || 595, height = twips(at(size, "h")) || 842, room = width - of("left") - of("right");
       // A section without its own headers has those of the section before.
-      const edges = { ...before };
+      const edges = { ...last };
       for (const kind of ["header", "footer"]) for (const ref of kids(pr, `${kind}Reference`)) {
         const name = targets[ref.getAttributeNS(R, "id")];
         if (!parts[name]) continue;
@@ -362,32 +447,30 @@ const Sheets = (() => {
         for (const x of loose) settle(x, { left: of("left"), room, width, top: of("top"), high: height - of("top") - of("bottom"), height }, kind === "header" ? of(kind) : height - of(kind) - box.offsetHeight / U);
         box.remove();
       }
-      if (parts["word/styles.xml"]) before = edges;
+      if (parts["word/styles.xml"]) last = edges;
       const high = kind => Math.max(0, ...["default", "first"].map(t => edges[kind + t]?.high || 0));
       // A tall header moves the text down, as in Word.
       const top = Math.max(of("top"), high("header") > 2 ? of("header") + high("header") : 0), bottom = Math.max(of("bottom"), high("footer") > 2 ? of("footer") + high("footer") : 0);
-      const loose = [], holds = node("w"), make = { part: "word/document.xml", numbers: main.numbers, width: room, loose };
-      some.forEach(b => holds.append(...b.localName === "p" ? [paragraph(b, make)] : b.localName === "tbl" ? [table(b, make)] : []));
-      const flow = node("div", { position: "absolute", left: px(of("left")), top: px(top), width: px(room), height: px(Math.max(20, height - top - bottom)), columnWidth: px(room), columnGap: px(width), columnFill: "auto", widows: 1, orphans: 1 }, ...holds.childNodes);
-      holder.append(flow);
-      const step = (room + width) * U, start = flow.getBoundingClientRect().left;
-      const column = r => Math.max(0, Math.floor((r.left - start + step / 2 - room * U / 2) / step + .25));
-      const base = sheets.length, count = Math.max(1, Math.round((flow.scrollWidth + width * U) / step));
-      const from = at(kid(pr, "pgNumType"), "start");
+      const from = at(kid(pr, "pgNumType"), "start"), step = (room + width) * U;
       if (from) number = +from - 1;
-      for (let i = 0; i < count; i++) sheets.push({ width, height, flow, shift: i * step, left: px(of("left")), number: ++number, over: [], behind: [], edges: ["header", "footer"].map(k => edges[k + (i === 0 && kid(pr, "titlePg") ? "first" : "default")]).filter(Boolean) });
-      const last = r => Math.min(base + column(r), sheets.length - 1);
-      for (const p of flow.querySelectorAll("p")) for (const r of p.getClientRects()) note(p, last(r));
-      for (const x of loose) {
-        const mark = x.next ? x.mark.nextElementSibling || x.mark : x.mark, r = mark.getClientRects()[0], n = r ? last(r) : base;
-        settle(x, { left: of("left"), room, width, top, high: height - top - bottom, height }, r ? top + (r.top - flow.getBoundingClientRect().top) / U : top);
-        sheets[n][x.behind ? "behind" : "over"].push(x.what);
-        for (const p of x.what.querySelectorAll("p")) note(p, n);
-      }
-      for (const img of flow.querySelectorAll("img")) img.dataset.sheet = last(img.getClientRects()[0] || flow.getBoundingClientRect());
-      for (let i = base; i < sheets.length; i++) for (const e of sheets[i].edges) for (const p of e.box.querySelectorAll("p")) note(p, i);
-      for (const f of flow.querySelectorAll("[data-field]")) f.textContent = f.dataset.field === "PAGE" ? sheets[last(f.getClientRects()[0])].number : f.dataset.field;
-      flow.remove();
+      // What begins on a new sheet does not depend on what stands before it, and is laid out by itself.
+      const groups = [];
+      for (const b of some) if (!groups.length || b.localName === "p" && kid(kid(b, "pPr"), "pageBreakBefore")) groups.push([b]); else groups.at(-1).push(b);
+      if (!groups.length) groups.push([]);
+      groups.forEach((group, k) => {
+        const name = [width, height, room, top, bottom, of("left"), ...group.map(b => writer.serializeToString(b))].join("\n"), first = firsts(group, main.numbers);
+        const g = known.get(name)?.pop() || arrange(group, { numbers: main.numbers, holder, width, height, room, top, bottom, left: of("left"), step });
+        renumber(g, first);
+        if (!cache.has(name)) cache.set(name, []);
+        cache.get(name).push(g);
+        const base = sheets.length;
+        for (let i = 0; i < g.count; i++) sheets.push({ width, height, flow: g.flow, shift: i * step, left: px(of("left")), number: ++number, over: [], behind: [], edges: ["header", "footer"].map(e => edges[e + (k === 0 && i === 0 && kid(pr, "titlePg") ? "first" : "default")]).filter(Boolean) });
+        for (const [p, list] of g.lines) for (const i of list) note(p, base + i);
+        for (const { x, i } of g.loose) sheets[base + i][x.behind ? "behind" : "over"].push(x.what);
+        for (const [img, i] of g.images) img.dataset.sheet = base + i;
+        for (const [f, i] of g.fields) f.textContent = f.dataset.field === "PAGE" ? sheets[base + i].number : f.dataset.field;
+        for (let i = base; i < sheets.length; i++) for (const e of sheets[i].edges) for (const p of e.box.querySelectorAll("p")) note(p, i);
+      });
     }
     if (!sheets.length) throw new Error("no sheets"); // damaged XML: the caller goes on without the picture
     for (const s of sheets) for (const f of s.flow.querySelectorAll("[data-field=NUMPAGES]")) f.textContent = sheets.length;
@@ -407,7 +490,7 @@ const Sheets = (() => {
       box.pictures = [...leaf.querySelectorAll("img")].filter(i => i.dataset.sheet === undefined || +i.dataset.sheet === n);
       return box;
     };
-    return { sheets, where, open };
+    return { sheets, where, open, cache };
   }
   return { lay };
 })();

@@ -4,7 +4,9 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 parts="$root/target/linux-app/lib/shirma/llama"
-mkdir -p "$root/target/linux-app/bin" "$parts"
+notices="$root/target/linux-app/lib/shirma/licenses"
+mkdir -p "$root/target/linux-app/bin" "$parts" "$notices"
+cp --remove-destination "$root"/packaging/licenses/* "$notices/"
 tar xzf "$root/models/dl/onnxruntime-linux-x64-1.32.0.tgz" -C "$parts" --strip-components=2 --wildcards '*/lib/libonnxruntime.so.1.32.0'
 mv -f "$parts/libonnxruntime.so.1.32.0" "$parts/libonnxruntime.so"
 cp -a --remove-destination "$LLAMA"/lib*.so* "$LLAMA/llama-server" "$parts/"

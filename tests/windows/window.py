@@ -160,21 +160,61 @@ def text(path):
     return "\n".join([x.text for x in d.paragraphs] + cells)
 
 
+def go_on(g):
+    """The button of the card "You stopped here"."""
+    g.locator(".go button").first.click()
+
+
+def open_case(g):
+    """The next step of the first document in the list."""
+    g.locator(".cases li").first.locator("button").first.click()
+
+
+def words(g):
+    """The text of the document under review, all pages of it."""
+    return g.evaluate("current.lines.map(l => l.text).join('\\n')")
+
+
+def count(g, what):
+    """How many places are hidden, doubtful or unchecked, on all pages."""
+    test = {
+        "hidden": "p.pieces.filter(x => x.kind && x.kind !== 'Doubt' && !x.open).length",
+        "doubts": "p.pieces.filter(x => x.kind === 'Doubt').length",
+        "unchecked": "(p.unchecked ? 1 : 0)",
+    }[what]
+    return g.evaluate(f"current.paragraphs.reduce((n, p) => n + {test}, 0)")
+
+
 def begin(g, path):
     g.evaluate("p => { run(() => openDocument(p)) }", str(path))
+
+
+def correct(g):
+    """Deletes a paragraph on the page by its button and takes that back."""
+    text = lambda: g.locator(".side-two .leaf").first.inner_text()
+    before = text()
+    g.locator(".side-two .leaf p").filter(has_text="а").nth(2).click()
+    button(g, "shapeDelete").click()
+    assert until(lambda: len(text()) < len(before)), "the paragraph was not deleted"
+    assert until(lambda: button(g, "shapeUndo").is_enabled()), "the change cannot be taken back"
+    button(g, "shapeUndo").click()
+    assert until(lambda: text() == before), "the paragraph did not come back"
+    say("a paragraph deleted and taken back")
 
 
 def compare(g, shot=None):
     """The pages of a PDF or a scan next to the Word document: looks at each one and agrees. Returns how many."""
     pages = g.evaluate("comparing.c.pages")
     for n in range(1, pages + 1):
-        shown = f"comparing.page === {n} && document.querySelector('.shot img')?.naturalWidth > 0"
+        shown = f"comparing.c.page === {n} && document.querySelector('.shot img')?.naturalWidth > 0"
         assert until(lambda: g.evaluate(shown), 60), f"page {n} is not shown"
         assert g.locator(".leaf p").count(), f"page {n} is empty"
         drawn = "[...document.querySelectorAll('.leaf .kept')].every(i => i.naturalWidth > 0)"
         assert until(lambda: g.evaluate(drawn), 30), f"pictures of page {n} are not shown"
         if shot:
             g.screenshot(path=shots / f"{shot}-compare-{n}.png")
+        if n == 1:
+            correct(g)
         button(g, "allGood").click()
     return pages
 
@@ -194,34 +234,42 @@ def as_word(g, expect, shot=None):
         assert value in have, "not in the Word file: " + value
     button(g, "again").click()
     g.wait_for_selector(".go", timeout=60000)
-    button(g, "goOn").first.click()
+    go_on(g)
     # The start screen has cards too, so wait for this very button.
     assert until(lambda: button(g, "choiceHide").count(), 60), "the document did not return to the choice"
     return path
 
 
-def read(g, path, shot=None, limit=1200, word=None):
-    """`word`: words of the document; the Word file is taken on the way and must hold them."""
+def read(g, path, shot=None, limit=1200, word=None, asks=False):
+    """`word`: words of the document; the Word file is taken on the way and must hold them.
+    `asks`: a translation is awaited, so the program must ask first whether this Word file is a new document."""
     begin(g, path)
-    g.wait_for_selector(".sheet, .leaf, #notice:not([hidden])", timeout=limit * 1000)
+    if asks:
+        g.wait_for_selector("#notice:not([hidden])", timeout=60000)
+        said, name = g.locator("#notice p").first.inner_text(), pathlib.Path(path).name
+        assert name in said and button(g, "maybeNew").count() == 1, "not the question about a new document: " + said
+        button(g, "maybeNew").click()
+        assert until(lambda: g.locator("#notice[hidden]").count(), 20), "the question stays"
+    g.wait_for_selector(".review, .compare, #notice:not([hidden])", timeout=limit * 1000)
     paper = pathlib.Path(path).suffix.lower() != ".docx"
-    if g.locator(".leaf").count():
+    if g.locator(".compare").count():
         assert paper, "a Word document must not be compared"
         say("compared pages:", compare(g, shot))
         # Not wait_for_function: it needs eval in the page, and the window forbids it.
-        chosen = "!!document.querySelector('.card') && !document.querySelector('.leaf')"
+        chosen = "!!document.querySelector('.card') && !document.querySelector('.compare')"
         assert until(lambda: g.evaluate(chosen), 60), "the choice after comparing is not shown"
         if word:
             say("Word file:", as_word(g, word, shot).name)
         button(g, "choiceHide").click()
-        g.wait_for_selector(".sheet, #notice:not([hidden])", timeout=limit * 1000)
+        g.wait_for_selector(".review, #notice:not([hidden])", timeout=limit * 1000)
     else:
         assert not paper or g.locator("#notice:not([hidden])").count(), "the pages were not shown for comparing"
     if shot:
         g.screenshot(path=shots / f"{shot}.png")
-    assert g.locator(".sheet").count(), "message: " + g.locator("#notice p").first.inner_text()
-    return (f"hidden {g.locator('mark:not(.Doubt):not(.open)').count()}, doubts {g.locator('mark.Doubt').count()}, "
-            f"unchecked {g.locator('p.unchecked').count()}")
+    assert g.locator(".review").count(), "message: " + g.locator("#notice p").first.inner_text()
+    if g.locator(".sheet").count():
+        say("the pages cannot be drawn, the paragraphs are listed")
+    return f"hidden {count(g, 'hidden')}, doubts {count(g, 'doubts')}, unchecked {count(g, 'unchecked')}"
 
 
 def save(g):
@@ -241,14 +289,26 @@ def save(g):
     return g.locator(".path").inner_text().strip()
 
 
-def back(g, translated):
+def table(g, translated, dropped=False):
+    """Opens a translation, from its document or dropped on the window, and waits for the table."""
+    way = "dropped(p)" if dropped else "openTranslation(p)"
+    g.evaluate(f"p => {{ run(() => {way}) }}", str(translated))
+    until(lambda: g.locator(".back table").count() or g.locator("#notice:not([hidden])").count(), limit=600)
+    assert g.locator(".back table").count(), "message: " + g.locator("#notice p").first.inner_text()
+
+
+def back(g, translated, dropped=False, shot=None):
     """The file itself stands in for a translation: this checks restoring, not the translator."""
-    g.evaluate("p => { run(() => openTranslation(p)) }", str(translated))
-    # The screen before this one has a row of buttons too, so wait for this very button.
-    until(lambda: button(g, "finish").count() or g.locator("#notice:not([hidden])").count(), limit=600)
-    assert button(g, "finish").count(), "message: " + g.locator("#notice p").first.inner_text()
-    button(g, "finish").click()
-    g.wait_for_selector(".path", timeout=60000)
+    table(g, translated, dropped)
+    if shot:
+        g.screenshot(path=shots / f"{shot}-table.png")
+    button(g, "backSave").click()
+    g.wait_for_selector(".path, #notice:not([hidden])", timeout=60000)
+    if not g.locator(".path").count():
+        # Rows that nobody has looked at are named once; they do not forbid saving.
+        say("asked before saving:", g.locator("#notice p").first.inner_text())
+        g.locator("#notice").get_by_role("button", name=g.evaluate("T.backLeftSave"), exact=True).click()
+        g.wait_for_selector(".path", timeout=60000)
     return g.locator(".path").inner_text().strip()
 
 
@@ -257,7 +317,7 @@ def there_and_back(g, path, shot):
     masked = save(g)
     left = [s for s in SECRETS if s in text(masked)]
     assert not left, "real data is left in the file"
-    final = text(back(g, masked))
+    final = text(back(g, masked, shot=shot))
     lost = [s for s in SECRETS if s not in final]
     assert not lost, f"did not come back: {lost}"
     g.screenshot(path=shots / f"{shot}-back.png")

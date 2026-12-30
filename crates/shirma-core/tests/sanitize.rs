@@ -305,3 +305,52 @@ fn packed_copies_of_shapes_and_formulas_are_removed() {
     assert!(!doc.contains("PRI") && !doc.contains("VATE") && !doc.contains("gfxdata"), "{doc}");
     assert!(doc.contains("style=\"x\"") && doc.contains("<w:t>text</w:t>"), "{doc}");
 }
+
+#[test]
+fn word_loads_nothing_from_outside_by_itself() {
+    let e = |n: &str, d: &str| Entry { name: n.into(), data: d.as_bytes().to_vec() };
+    let link = |id: &str, kind: &str, to: &str| {
+        format!(
+            "<Relationship Id=\"{id}\" Type=\"http://x/relationships/{kind}\" Target=\"{to}\" TargetMode=\"External\"/>"
+        )
+    };
+    let links = [
+        link("r1", "hyperlink", "https://a.example/page"),
+        link("r2", "image", "https://a.example/a.png"),
+        link("r3", "image", "file:///C:/pictures/a.png"),
+        link("r4", "image", r"\\evil\share\a.png"),
+        link("r5", "image", "file://evil/share/a.png"),
+        link("r6", "oleObject", "https://evil/a.xlsx"),
+        link("r7", "frame", "https://evil/a.html"),
+    ];
+    let rels =
+        format!("<Relationships>{}<Relationship Id=\"r8\" Target=\"styles.xml\"/></Relationships>", links.concat());
+    let template = link("r1", "attachedTemplate", "https://evil/a.dotm");
+    let made = Package {
+        apart: false,
+        entries: vec![
+            e("[Content_Types].xml", "<Types/>"),
+            e(
+                "_rels/.rels",
+                "<Relationships><Relationship Id=\"r1\" Type=\"http://x/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
+            ),
+            e("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>"),
+            e("word/_rels/document.xml.rels", &rels),
+            e(
+                "word/settings.xml",
+                "<w:settings><w:zoom w:percent=\"100\"/><w:attachedTemplate r:id=\"r1\"/></w:settings>",
+            ),
+            e("word/_rels/settings.xml.rels", &format!("<Relationships>{template}</Relationships>")),
+        ],
+    };
+    let read = Package::read(&made.write().unwrap()).unwrap();
+    let part = |n: &str| String::from_utf8(read.entries.iter().find(|e| e.name == n).unwrap().data.clone()).unwrap();
+    assert_eq!(part("word/settings.xml"), "<w:settings><w:zoom w:percent=\"100\"/></w:settings>");
+    assert_eq!(part("word/_rels/settings.xml.rels"), "<Relationships></Relationships>");
+    let now = part("word/_rels/document.xml.rels");
+    assert!(!now.contains("evil"), "{now}");
+    for kept in ["https://a.example/page", "https://a.example/a.png", "file:///C:/pictures/a.png", "styles.xml"] {
+        assert!(now.contains(kept), "{kept}: {now}");
+    }
+    assert_eq!(now.matches("<Relationship ").count(), 8, "every reference in the text still has its target");
+}

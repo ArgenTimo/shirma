@@ -1,7 +1,7 @@
 """Ordinary life with the program: closing, crashes, locked files, moved folders, installing over."""
 import person  # noqa: F401
 import os, pathlib, shutil, subprocess, sys, time, winreg
-import win32con, win32file, win32gui
+import psutil, win32con, win32file, win32gui
 from playwright.sync_api import sync_playwright
 import window as w
 
@@ -90,8 +90,8 @@ with sync_playwright() as p:
         h = win32file.CreateFile(str(word), win32con.GENERIC_READ | win32con.GENERIC_WRITE, share, None, win32con.OPEN_EXISTING, 0, None)
         try:
             w.begin(g, word)
-            g.wait_for_selector(".sheet, #notice:not([hidden])", timeout=600000)
-            opened = bool(g.locator(".sheet").count())
+            g.wait_for_selector(".review, #notice:not([hidden])", timeout=600000)
+            opened = bool(g.locator(".review").count())
             said = "opened" if opened else message(g)
         finally:
             h.Close()
@@ -139,7 +139,7 @@ with sync_playwright() as p:
         # The program offers to go on, and going on does not begin from the first page again.
         case = next(c for c in g.evaluate("core('home')")["cases"] if c["state"] == "reading")
         assert g.locator(".go").count() == 1 and case["page"] >= page["page"], case
-        w.button(g, "goOn").first.click()
+        w.go_on(g)
         on = w.until(lambda: (lambda s: s if s.get("step") == "reading" and s.get("page", 0) >= case["page"] else None)(g.evaluate("core('status')")), 60)
         w.button(g, "cancel").click()
         g.wait_for_selector(".card", timeout=60000)
@@ -172,19 +172,19 @@ with sync_playwright() as p:
     def survive():
         global g
         w.read(g, word)
-        marks = g.locator("mark:not(.Doubt):not(.open)").count()
+        marks = w.count(g, "hidden")
         g.locator("mark:not(.Doubt):not(.open)").first.click()
         w.button(g, "showIt").first.click()
         time.sleep(1)
-        after = g.locator("mark:not(.Doubt):not(.open)").count()
+        after = w.count(g, "hidden")
         kill()
         w.until(lambda: not w.running(), 20)
         time.sleep(1)
         g = w.launch(p)
         assert word.name in titles(g), titles(g)
-        w.button(g, "openCase").first.click()
-        g.wait_for_selector(".sheet", timeout=60000)
-        now = g.locator("mark:not(.Doubt):not(.open)").count()
+        w.open_case(g)
+        g.wait_for_selector(".review", timeout=60000)
+        now = w.count(g, "hidden")
         assert now == after and after < marks, (marks, after, now)
         refresh(g)
         return "the document and the last mark are there"
@@ -222,14 +222,14 @@ with sync_playwright() as p:
             kill()
             w.until(lambda: not w.running(), 20)
             g = w.launch(p)
-            w.button(g, "goOn").first.click()
+            w.go_on(g)
             g.wait_for_selector(".how", timeout=30000)
             time.sleep(3)
             assert g.locator(".how").count() and copy.exists(), "taken while the file was still open"
         finally:
             h.Close()
-        g.wait_for_selector(".sheet", timeout=600000)
-        assert "Савельев" in g.locator(".sheet").inner_text(), "the changes are not in the document"
+        g.wait_for_selector(".review", timeout=600000)
+        assert "Савельев" in w.words(g), "the changes are not in the document"
         assert w.until(lambda: not copy.parent.exists(), 10), "a readable copy is left"
         out = w.text(w.save(g))
         assert "Дописал" in out and "Савельев" not in out, out[-200:]
@@ -245,7 +245,8 @@ with sync_playwright() as p:
         old = personal(where)
         try:
             g = w.launch(p, 40)
-            w.read(g, word)
+            # The document changed in Word before has been saved and waits for its translation.
+            w.read(g, word, asks=True)
             return w.save(g)
         finally:
             personal(old)
@@ -267,8 +268,8 @@ with sync_playwright() as p:
         install("two")
         g = w.launch(p)
         assert titles(g) == before, (before, titles(g))
-        w.button(g, "openCase").first.click()
-        g.wait_for_selector(".sheet, .path", timeout=60000)
+        w.open_case(g)
+        g.wait_for_selector(".review, .path", timeout=60000)
         refresh(g)
         return f"{len(before)} documents"
     w.check("installing over keeps the documents", over)
@@ -291,12 +292,22 @@ with sync_playwright() as p:
         w.close(); w.stop()
         r = subprocess.run([str(w.app.parent / "unins000.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES"]).returncode
         w.until(lambda: not w.app.parent.exists(), 20)
-        assert not w.app.parent.exists(), "the program folder is left"
+        # A program that opened a document from here (Word, WordPad) may stand in the folder: then it stays, but empty.
+        left = [str(x.relative_to(w.app.parent)) for x in w.app.parent.rglob("*")] if w.app.parent.exists() else []
+        inside = []
+        for x in psutil.process_iter(["name"]):
+            try:
+                if pathlib.Path(x.cwd()).is_relative_to(w.app.parent):
+                    inside.append(x.info["name"])
+            except (psutil.Error, OSError):
+                pass
+        assert not left, f"files are left: {left[:20]}, in the folder: {inside}"
+        assert not w.app.parent.exists() or inside, "the empty program folder is left and nobody holds it"
         assert len(list((w.data / "cases").glob("*"))) == kept
         install("three")
         g = w.launch(p)
         assert len(titles(g)) == kept
-        return f"exit code {r}; removed and installed again: {kept} documents are there"
+        return f"exit code {r}; the folder held by {inside or 'nobody'}; removed and installed again: {kept} documents are there"
     w.check("removal and a new installation keep the documents", remove)
     w.stop()
 w.finish()

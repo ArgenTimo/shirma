@@ -2,7 +2,7 @@
 //!
 //! Whatever nobody could read is cut out as a picture and put back at its place: a stamp, a signature, handwriting.
 
-use crate::blocks::{Color, Format, Picture as Cut, Place};
+use crate::blocks::{Color, Content, Format, Picture as Cut, Place};
 use crate::ocr::{Light, Picture};
 use crate::pdf::Rect;
 use image::ImageEncoder;
@@ -533,6 +533,9 @@ pub(crate) struct Rest<'a> {
 
 const CELL: usize = 6;
 
+/// So many pictures lie on one page at most.
+const MOST: usize = 80;
+
 impl Rest<'_> {
     pub(crate) fn cuts(&self) -> Vec<Cut> {
         let (w, h) = (self.picture.width, self.picture.height);
@@ -596,10 +599,38 @@ impl Rest<'_> {
                 }
             }
         }
-        let mut found: Vec<(usize, Cut)> = groups.iter().filter_map(|g| self.cut(g, &ink, &count, across)).collect();
-        found.sort_by_key(|c| std::cmp::Reverse(c.0));
-        found.truncate(80);
-        found.into_iter().map(|c| c.1).collect()
+        // Dust goes first: it is no reason to join anything.
+        let mut found: Vec<(&[usize], (usize, Cut))> =
+            groups.iter().filter_map(|g| Some((g.as_slice(), self.cut(g, &ink, &count, across)?))).collect();
+        found.sort_by_key(|(_, (dots, _))| std::cmp::Reverse(*dots));
+        let small = found.split_off(found.len().min(MOST));
+        if small.is_empty() {
+            return found.into_iter().map(|(_, (_, cut))| cut).collect();
+        }
+        // Word becomes slow with hundreds of pictures. What is over joins its nearest neighbour: nothing is dropped.
+        let middle = |g: &[usize]| {
+            let mean = |v: fn(usize, usize) -> usize| g.iter().map(|&i| v(i, across)).sum::<usize>() / g.len().max(1);
+            (mean(|i, a| i % a), mean(|i, a| i / a))
+        };
+        let mut joined: Vec<(Vec<usize>, Vec<Cut>)> =
+            found.into_iter().map(|(g, (_, cut))| (g.to_vec(), vec![cut])).collect();
+        let places: Vec<(usize, usize)> = joined.iter().map(|j| middle(&j.0)).collect();
+        let mut changed = vec![false; joined.len()];
+        for (g, (_, cut)) in small {
+            let (x, y) = middle(g);
+            // Marks of one row are nearer to each other than marks of two rows.
+            let far = |p: &(usize, usize)| p.0.abs_diff(x).pow(2) + (3 * p.1.abs_diff(y)).pow(2);
+            let Some(near) = (0..places.len()).min_by_key(|&n| far(&places[n])) else { continue };
+            joined[near].0.extend(g);
+            joined[near].1.push(cut);
+            changed[near] = true;
+        }
+        let whole = |(own, changed): ((Vec<usize>, Vec<Cut>), bool)| {
+            let one = if changed { self.cut(&own.0, &ink, &count, across) } else { None };
+            // Together they may look like the dark edge of a scan; then they stay as they were.
+            one.map_or(own.1, |c| vec![c.1])
+        };
+        joined.into_iter().zip(changed).flat_map(whole).collect()
     }
 
     fn cut(&self, group: &[usize], ink: &[bool], count: &[u16], across: usize) -> Option<(usize, Cut)> {
@@ -697,7 +728,7 @@ impl Rest<'_> {
         };
         let place = Place::OnPage { left: left as f32 / self.scale, top: top as f32 / self.scale, behind: true };
         let (width, height) = (wide as f32 / self.scale, high as f32 / self.scale);
-        Some((dots, Cut { bytes, format, width, height, place }))
+        Some((dots, Cut { bytes, format, width, height, place, what: Content::default() }))
     }
 }
 
@@ -810,5 +841,36 @@ mod tests {
         assert!((left - 300.0).abs() < 5.0 && (top - 280.0).abs() < 5.0, "{left} {top}");
         let image = image::load_from_memory(&cuts[0].bytes).unwrap().into_rgba8();
         assert!(image.pixels().any(|p| p[3] == 0) && image.pixels().any(|p| p[3] > 200 && p[2] > p[0]));
+    }
+
+    #[test]
+    fn a_page_with_more_marks_than_pictures_loses_none() {
+        let mut p = white(1600, 2200);
+        // Fourteen rows of ten marks, further apart than the letters of one word.
+        let places: Vec<(usize, usize)> = (0..140).map(|n| (100 + n % 10 * 140, 100 + n / 10 * 140)).collect();
+        places.iter().for_each(|&(x, y)| fill(&mut p, x..x + 40, y..y + 24, [0; 3]));
+        let (light, paint) = (Light::of(&p), Paint::of(&p));
+        let coloured = paint.without(&p).1;
+        let rest =
+            Rest { picture: &p, light: &light, paint: &paint, coloured: &coloured, read: &[], whole: &[], scale: 2.0 };
+        let cuts = rest.cuts();
+        assert!(cuts.len() <= MOST);
+        let shown: Vec<(usize, usize, image::RgbaImage)> = cuts
+            .iter()
+            .map(|c| {
+                let Place::OnPage { left, top, .. } = c.place else { panic!() };
+                let image = image::load_from_memory(&c.bytes).unwrap().into_rgba8();
+                ((left * 2.0) as usize, (top * 2.0) as usize, image)
+            })
+            .collect();
+        for (x, y) in places {
+            let (x, y) = (x + 20, y + 12);
+            let dark = |(left, top, image): &(usize, usize, image::RgbaImage)| {
+                x >= *left
+                    && y >= *top
+                    && image.get_pixel_checked((x - left) as u32, (y - top) as u32).is_some_and(|p| p[3] > 200)
+            };
+            assert_eq!(shown.iter().filter(|c| dark(c)).count(), 1, "the mark at {x}, {y}");
+        }
     }
 }
