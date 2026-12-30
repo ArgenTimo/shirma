@@ -1,0 +1,1254 @@
+{
+ "name": "italian",
+ "lang": "it",
+ "kind": "birth certificate extract",
+ "pages": [
+  {
+   "w": 210,
+   "h": 297,
+   "blocks": [
+    {
+     "n": 0,
+     "text": "COMUNE DI SANT'AMBROGIO AL COLLE",
+     "printed": [
+      "COMUNE DI SANT'AMBROGIO AL COLLE"
+     ],
+     "size": 16,
+     "bold": true,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "COMUNE DI SANT'AMBROGIO AL COLLE",
+       "printed": [
+        "COMUNE DI SANT'AMBROGIO AL COLLE"
+       ],
+       "box": [
+        51.15,
+        18,
+        162.84,
+        24.35
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 1,
+     "text": "Provincia di Bergamo",
+     "printed": [
+      "Provincia di Bergamo"
+     ],
+     "size": 11,
+     "bold": false,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Provincia di Bergamo",
+       "printed": [
+        "Provincia di Bergamo"
+       ],
+       "box": [
+        88.57,
+        25.04,
+        125.42,
+        29.27
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 2,
+     "text": "Ufficio dello Stato Civile",
+     "printed": [
+      "Ufficio dello Stato Civile"
+     ],
+     "size": 11,
+     "bold": false,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Ufficio dello Stato Civile",
+       "printed": [
+        "Ufficio dello Stato Civile"
+       ],
+       "box": [
+        86.66,
+        30.04,
+        127.33,
+        34.27
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 3,
+     "text": "ESTRATTO DELL'ATTO DI NASCITA",
+     "printed": [
+      "ESTRATTO DELL'ATTO DI NASCITA"
+     ],
+     "size": 15,
+     "bold": true,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "ESTRATTO DELL'ATTO DI NASCITA",
+       "printed": [
+        "ESTRATTO DELL'ATTO DI NASCITA"
+       ],
+       "box": [
+        62.07,
+        40.54,
+        151.92,
+        46.36
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 4,
+     "text": "(rilasciato ai sensi del D.P.R. 3 novembre 2000, n. 396)",
+     "printed": [
+      "(rilasciato ai sensi del D.P.R. 3 novembre 2000, n. 396)"
+     ],
+     "size": 10,
+     "bold": false,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "(rilasciato ai sensi del D.P.R. 3 novembre 2000, n. 396)",
+       "printed": [
+        "(rilasciato ai sensi del D.P.R. 3 novembre 2000, n. 396)"
+       ],
+       "box": [
+        64,
+        47.17,
+        149.99,
+        51.14
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 5,
+     "text": "L'Ufficiale dello Stato Civile certifica che dal registro degli atti di nascita dell'anno 1994, parte I, serie A, atto n. 118, risulta quanto segue:",
+     "printed": [
+      "L'Ufficiale dello Stato Civile certifica che dal registro degli atti di nascita dell'anno 1994, parte I, serie A, atto n. 118, risulta quanto segue:"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "justify",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "L'Ufficiale dello Stato Civile certifica che dal registro degli atti di nascita dell'anno 1994,",
+       "printed": [
+        "L'Ufficiale dello Stato Civile certifica che dal registro degli atti di nascita dell'anno 1994,"
+       ],
+       "box": [
+        22,
+        56.26,
+        192,
+        60.75
+       ],
+       "hand": false
+      },
+      {
+       "text": "parte I, serie A, atto n. 118, risulta quanto segue:",
+       "printed": [
+        "parte I, serie A, atto n. 118, risulta quanto segue:"
+       ],
+       "box": [
+        22,
+        61.16,
+        113,
+        65.66
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 6,
+     "text": "Cognome",
+     "printed": [
+      "Cognome"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Cognome",
+       "printed": [
+        "Cognome"
+       ],
+       "box": [
+        23.46,
+        69.93,
+        41.82,
+        74.43
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 7,
+     "text": "BERTOLAZZI",
+     "printed": [
+      "BERTOLAZZI"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "BERTOLAZZI",
+       "printed": [
+        "BERTOLAZZI"
+       ],
+       "box": [
+        81.46,
+        69.93,
+        107.42,
+        74.43
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 8,
+     "text": "Nome",
+     "printed": [
+      "Nome"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Nome",
+       "printed": [
+        "Nome"
+       ],
+       "box": [
+        23.46,
+        76.3,
+        34.76,
+        80.8
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 9,
+     "text": "Chiara Lucia",
+     "printed": [
+      "Chiara Lucia"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Chiara Lucia",
+       "printed": [
+        "Chiara Lucia"
+       ],
+       "box": [
+        81.46,
+        76.3,
+        105.23,
+        80.8
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 10,
+     "text": "Sesso",
+     "printed": [
+      "Sesso"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Sesso",
+       "printed": [
+        "Sesso"
+       ],
+       "box": [
+        23.46,
+        82.67,
+        35.23,
+        87.17
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 11,
+     "text": "femminile",
+     "printed": [
+      "femminile"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "femminile",
+       "printed": [
+        "femminile"
+       ],
+       "box": [
+        81.46,
+        82.67,
+        99.57,
+        87.17
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 12,
+     "text": "Data di nascita",
+     "printed": [
+      "Data di nascita"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Data di nascita",
+       "printed": [
+        "Data di nascita"
+       ],
+       "box": [
+        23.46,
+        89.04,
+        51.47,
+        93.54
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 13,
+     "text": "9 marzo 1994, ore 14:35",
+     "printed": [
+      "9 marzo 1994, ore 14:35"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "9 marzo 1994, ore 14:35",
+       "printed": [
+        "9 marzo 1994, ore 14:35"
+       ],
+       "box": [
+        81.46,
+        89.04,
+        127.59,
+        93.54
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 14,
+     "text": "Luogo di nascita",
+     "printed": [
+      "Luogo di nascita"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Luogo di nascita",
+       "printed": [
+        "Luogo di nascita"
+       ],
+       "box": [
+        23.46,
+        95.42,
+        54.29,
+        99.91
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 15,
+     "text": "Sant'Ambrogio al Colle (BG)",
+     "printed": [
+      "Sant'Ambrogio al Colle (BG)"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Sant'Ambrogio al Colle (BG)",
+       "printed": [
+        "Sant'Ambrogio al Colle (BG)"
+       ],
+       "box": [
+        81.46,
+        95.42,
+        134.5,
+        99.91
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 16,
+     "text": "Codice fiscale",
+     "printed": [
+      "Codice fiscale"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Codice fiscale",
+       "printed": [
+        "Codice fiscale"
+       ],
+       "box": [
+        23.46,
+        101.79,
+        49.82,
+        106.28
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 17,
+     "text": "BRTCRL94C49A794K",
+     "printed": [
+      "BRTCRL94C49A794K"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "BRTCRL94C49A794K",
+       "printed": [
+        "BRTCRL94C49A794K"
+       ],
+       "box": [
+        81.46,
+        101.79,
+        123.5,
+        106.28
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 18,
+     "text": "Padre",
+     "printed": [
+      "Padre"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Padre",
+       "printed": [
+        "Padre"
+       ],
+       "box": [
+        23.46,
+        108.16,
+        34.76,
+        112.65
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 19,
+     "text": "Bertolazzi Giovanni, cittadino italiano",
+     "printed": [
+      "Bertolazzi Giovanni, cittadino italiano"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Bertolazzi Giovanni, cittadino italiano",
+       "printed": [
+        "Bertolazzi Giovanni, cittadino italiano"
+       ],
+       "box": [
+        81.46,
+        108.16,
+        150.64,
+        112.65
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 20,
+     "text": "Madre",
+     "printed": [
+      "Madre"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Madre",
+       "printed": [
+        "Madre"
+       ],
+       "box": [
+        23.46,
+        114.53,
+        35.46,
+        119.03
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 21,
+     "text": "Ferri Annamaria, cittadina italiana",
+     "printed": [
+      "Ferri Annamaria, cittadina italiana"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": true,
+     "rows": [
+      {
+       "text": "Ferri Annamaria, cittadina italiana",
+       "printed": [
+        "Ferri Annamaria, cittadina italiana"
+       ],
+       "box": [
+        81.46,
+        114.53,
+        144.29,
+        119.03
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 22,
+     "text": "Annotazioni marginali: nessuna annotazione è presente a margine dell'atto.",
+     "printed": [
+      "Annotazioni marginali: nessuna annotazione è presente a margine dell'atto."
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "justify",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Annotazioni marginali: nessuna annotazione è presente a margine dell'atto.",
+       "printed": [
+        "Annotazioni marginali: nessuna annotazione è presente a margine dell'atto."
+       ],
+       "box": [
+        22,
+        124.3,
+        163.07,
+        128.79
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 23,
+     "text": "Si rilascia in carta semplice per uso consentito dalla legge. Il presente certificato ha validità di sei mesi dalla data di rilascio, salvo che disposizioni di legge o regolamentari prevedano una validità superiore (art. 41 del D.P.R. 28 dicembre 2000, n. 445).",
+     "printed": [
+      "Si rilascia in carta semplice per uso consentito dalla legge. Il presente certificato ha validità di sei mesi dalla data di rilascio, salvo che disposizioni di legge o regolamentari prevedano una validità superiore (art. 41 del D.P.R. 28 dicembre 2000, n. 445)."
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "justify",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Si rilascia in carta semplice per uso consentito dalla legge. Il presente certificato ha",
+       "printed": [
+        "Si rilascia in carta semplice per uso consentito dalla legge. Il presente certificato ha"
+       ],
+       "box": [
+        22,
+        131.2,
+        192,
+        135.7
+       ],
+       "hand": false
+      },
+      {
+       "text": "validità di sei mesi dalla data di rilascio, salvo che disposizioni di legge o regolamentari",
+       "printed": [
+        "validità di sei mesi dalla data di rilascio, salvo che disposizioni di legge o regolamentari"
+       ],
+       "box": [
+        22,
+        136.11,
+        192,
+        140.61
+       ],
+       "hand": false
+      },
+      {
+       "text": "prevedano una validità superiore (art. 41 del D.P.R. 28 dicembre 2000, n. 445).",
+       "printed": [
+        "prevedano una validità superiore (art. 41 del D.P.R. 28 dicembre 2000, n. 445)."
+       ],
+       "box": [
+        22,
+        141.01,
+        169.71,
+        145.51
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 24,
+     "text": "Diritti di segreteria: € 0,26. Protocollo n. 2025/004617",
+     "printed": [
+      "Diritti di segreteria: € 0,26. Protocollo n. 2025/004617"
+     ],
+     "size": 11,
+     "bold": false,
+     "align": "left",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Diritti di segreteria: € 0,26. Protocollo n. 2025/004617",
+       "printed": [
+        "Diritti di segreteria: € 0,26. Protocollo n. 2025/004617"
+       ],
+       "box": [
+        22,
+        149.92,
+        113.62,
+        154.15
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 25,
+     "text": "Sant'Ambrogio al Colle, lì 6 maggio 2025",
+     "printed": [
+      "Sant'Ambrogio al Colle, lì 6 maggio 2025"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Sant'Ambrogio al Colle, lì 6 maggio 2025",
+       "printed": [
+        "Sant'Ambrogio al Colle, lì 6 maggio 2025"
+       ],
+       "box": [
+        22,
+        159.42,
+        98.58,
+        163.92
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 26,
+     "text": "",
+     "printed": [],
+     "size": 12,
+     "bold": false,
+     "align": "left",
+     "in_table": false,
+     "rows": []
+    },
+    {
+     "n": 27,
+     "text": "L'Ufficiale dello Stato Civile Dott.ssa Elena Marchesini",
+     "printed": [
+      "L'Ufficiale dello Stato Civile Dott.ssa Elena Marchesini"
+     ],
+     "size": 12,
+     "bold": false,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "L'Ufficiale dello Stato Civile",
+       "printed": [
+        "L'Ufficiale dello Stato Civile"
+       ],
+       "box": [
+        124.57,
+        170.33,
+        175.42,
+        174.82
+       ],
+       "hand": false
+      },
+      {
+       "text": "Dott.ssa Elena Marchesini",
+       "printed": [
+        "Dott.ssa Elena Marchesini"
+       ],
+       "box": [
+        125.41,
+        175.23,
+        174.58,
+        179.73
+       ],
+       "hand": false
+      }
+     ]
+    },
+    {
+     "n": 28,
+     "text": "Piazza della Libertà, 3 - 24030 Sant'Ambrogio al Colle (BG) - Tel. 035 5550182 - PEC: statocivile@pec.santambrogio.example",
+     "printed": [
+      "Piazza della Libertà, 3 - 24030 Sant'Ambrogio al Colle (BG) - Tel. 035 5550182 - PEC: statocivile@pec.santambrogio.example"
+     ],
+     "size": 8.5,
+     "bold": false,
+     "align": "center",
+     "in_table": false,
+     "rows": [
+      {
+       "text": "Piazza della Libertà, 3 - 24030 Sant'Ambrogio al Colle (BG) - Tel. 035 5550182 - PEC: statocivile@pec.santambrogio.example",
+       "printed": [
+        "Piazza della Libertà, 3 - 24030 Sant'Ambrogio al Colle (BG) - Tel. 035 5550182 - PEC: statocivile@pec.santambrogio.example"
+       ],
+       "box": [
+        23.41,
+        193.58,
+        190.58,
+        196.75
+       ],
+       "hand": false
+      }
+     ]
+    }
+   ],
+   "tables": [
+    {
+     "box": [
+      22,
+      69.07,
+      196.26,
+      120.3
+     ],
+     "border": true,
+     "cells": [
+      [
+       {
+        "text": "Cognome",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "BERTOLAZZI",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Nome",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "Chiara Lucia",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Sesso",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "femminile",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Data di nascita",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "9 marzo 1994, ore 14:35",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Luogo di nascita",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "Sant'Ambrogio al Colle (BG)",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Codice fiscale",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "BRTCRL94C49A794K",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Padre",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "Bertolazzi Giovanni, cittadino italiano",
+        "cs": 1,
+        "rs": 1
+       }
+      ],
+      [
+       {
+        "text": "Madre",
+        "cs": 1,
+        "rs": 1
+       },
+       {
+        "text": "Ferri Annamaria, cittadina italiana",
+        "cs": 1,
+        "rs": 1
+       }
+      ]
+     ]
+    }
+   ],
+   "regions": [
+    {
+     "kind": "logo",
+     "text": "",
+     "box": [
+      22,
+      14,
+      39,
+      31
+     ]
+    },
+    {
+     "kind": "signature",
+     "text": "",
+     "box": [
+      135,
+      177.74,
+      165,
+      187.94
+     ]
+    },
+    {
+     "kind": "stamp",
+     "text": "",
+     "box": [
+      93,
+      157.25,
+      130.99,
+      195.25
+     ]
+    }
+   ]
+  }
+ ],
+ "entities": [
+  {
+   "type": "ORG",
+   "value": "COMUNE DI SANT'AMBROGIO AL COLLE",
+   "count": 1
+  },
+  {
+   "type": "DOCNUM",
+   "value": "118",
+   "count": 1
+  },
+  {
+   "type": "PERSON",
+   "value": "BERTOLAZZI",
+   "count": 1
+  },
+  {
+   "type": "PERSON",
+   "value": "Chiara Lucia",
+   "count": 1
+  },
+  {
+   "type": "BIRTH",
+   "value": "9 marzo 1994",
+   "count": 1
+  },
+  {
+   "type": "ADDRESS",
+   "value": "Sant'Ambrogio al Colle (BG)",
+   "count": 1
+  },
+  {
+   "type": "TAXID",
+   "value": "BRTCRL94C49A794K",
+   "count": 1
+  },
+  {
+   "type": "PERSON",
+   "value": "Bertolazzi Giovanni",
+   "count": 1
+  },
+  {
+   "type": "PERSON",
+   "value": "Ferri Annamaria",
+   "count": 1
+  },
+  {
+   "type": "DOCNUM",
+   "value": "2025/004617",
+   "count": 1
+  },
+  {
+   "type": "PERSON",
+   "value": "Dott.ssa Elena Marchesini",
+   "count": 1
+  },
+  {
+   "type": "ADDRESS",
+   "value": "Piazza della Libertà, 3 - 24030 Sant'Ambrogio al Colle (BG)",
+   "count": 1
+  },
+  {
+   "type": "PHONE",
+   "value": "035 5550182",
+   "count": 1
+  },
+  {
+   "type": "EMAIL",
+   "value": "statocivile@pec.santambrogio.example",
+   "count": 1
+  }
+ ],
+ "keep": [
+  "Cognome",
+  "Padre",
+  "cittadino italiano",
+  "femminile",
+  "Provincia di Bergamo",
+  "sei mesi",
+  "€ 0,26",
+  "D.P.R. 3 novembre 2000, n. 396",
+  "art. 41 del D.P.R. 28 dicembre 2000, n. 445"
+ ],
+ "variants": {
+  "digital.pdf": {
+   "about": "digital",
+   "pages": [
+    0
+   ]
+  },
+  "scan200.pdf": {
+   "about": "scan",
+   "pages": [
+    0
+   ],
+   "tilt": [
+    0.8
+   ],
+   "dpi": 200
+  },
+  "garbage.pdf": {
+   "about": "scan",
+   "pages": [
+    0
+   ],
+   "tilt": [
+    0.8
+   ],
+   "dpi": 200
+  },
+  "scan300.pdf": {
+   "about": "scan",
+   "pages": [
+    0
+   ],
+   "tilt": [
+    -1.94
+   ],
+   "dpi": 300
+  },
+  "phone.pdf": {
+   "about": "photo",
+   "pages": [
+    0
+   ],
+   "warp": [
+    [
+     [
+      0.947689,
+      -0.037589,
+      175.55661
+     ],
+     [
+      0.003478,
+      0.90421,
+      167.995102
+     ],
+     [
+      -5e-06,
+      -3e-05,
+      1.0
+     ]
+    ]
+   ]
+  },
+  "rough.pdf": {
+   "about": "photo",
+   "pages": [
+    0
+   ],
+   "warp": [
+    [
+     [
+      0.659394,
+      -0.035118,
+      160.260469
+     ],
+     [
+      0.013531,
+      0.650965,
+      101.270479
+     ],
+     [
+      -6e-06,
+      -1.9e-05,
+      1.0
+     ]
+    ]
+   ]
+  },
+  "page.jpg": {
+   "about": "photo",
+   "pages": [
+    0
+   ],
+   "warp": [
+    [
+     [
+      0.947689,
+      -0.037589,
+      175.55661
+     ],
+     [
+      0.003478,
+      0.90421,
+      167.995102
+     ],
+     [
+      -5e-06,
+      -3e-05,
+      1.0
+     ]
+    ]
+   ]
+  },
+  "page.png": {
+   "about": "scan",
+   "pages": [
+    0
+   ],
+   "dpi": 200
+  },
+  "mixed.pdf": {
+   "about": "mixed",
+   "pages": [
+    0
+   ],
+   "first": {
+    "w": 210,
+    "h": 297,
+    "blocks": [
+     {
+      "n": 0,
+      "text": "Allegato 1. Copia del documento",
+      "printed": [
+       "Allegato 1. Copia del documento"
+      ],
+      "size": 13,
+      "bold": true,
+      "align": "center",
+      "in_table": false,
+      "rows": [
+       {
+        "text": "Allegato 1. Copia del documento",
+        "printed": [
+         "Allegato 1. Copia del documento"
+        ],
+        "box": [
+         75.22,
+         28,
+         138.77,
+         33.02
+        ],
+        "hand": false
+       }
+      ]
+     },
+     {
+      "n": 1,
+      "text": "La copia è conforme all'originale ed è allegata alla pratica.",
+      "printed": [
+       "La copia è conforme all'originale ed è allegata alla pratica."
+      ],
+      "size": 11,
+      "bold": false,
+      "align": "justify",
+      "in_table": false,
+      "rows": [
+       {
+        "text": "La copia è conforme all'originale ed è allegata alla pratica.",
+        "printed": [
+         "La copia è conforme all'originale ed è allegata alla pratica."
+        ],
+        "box": [
+         31.99,
+         35.31,
+         122.7,
+         39.54
+        ],
+        "hand": false
+       }
+      ]
+     }
+    ],
+    "tables": [],
+    "regions": [
+     {
+      "kind": "logo",
+      "text": "",
+      "box": [
+       20,
+       8,
+       36,
+       24
+      ]
+     },
+     {
+      "kind": "photo",
+      "text": "",
+      "box": [
+       30.65,
+       45,
+       179.34,
+       250
+      ]
+     }
+    ]
+   }
+  },
+  "source.docx": {
+   "about": "word",
+   "pages": [
+    0
+   ]
+  },
+  "office.pdf": {
+   "about": "digital",
+   "pages": [
+    0
+   ]
+  },
+  "sideways.pdf": {
+   "about": "scan",
+   "pages": [
+    0
+   ],
+   "dpi": 200,
+   "turned": 90
+  }
+ }
+}

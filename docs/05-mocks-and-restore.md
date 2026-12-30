@@ -7,10 +7,11 @@ The hardest part: the translator does not keep mocks literally. `Ковалёв�
 - The same type, language, gender and **grammatical case**: with correct endings around it, the translation comes out better.
 - Does not match words of the original document or another mock.
 - One original, one mock across the whole document.
-- Names and cities come from a hand-made dictionary with ready case forms. Organisations and job titles in it also have expected spellings in the other languages.
+- A mock is a natural word of the same kind, never a made-up mix of syllables. Surnames, first names, patronymics, towns and streets come from hand-made lists with ready case forms; an adjective stays an adjective (`Полесский` → `Боровский`), and a title of a firm becomes an ordinary short title (`«Медный фонарь»`). Only when a list runs out are two parts of real names joined.
+- Generic words of an organisation are not replaced at all (see [Finding data](04-detection.md)), so its kind is translated naturally.
 - Numbers keep their shape: digits and the letters of a series change, the country code of an IBAN stays. The mock is random: its checksum is not made wrong on purpose, and phones do not come from ranges reserved for examples.
 - Email at `example.org`, links to `https://example.org/`, or another example domain when the document mentions this one.
-- Dates are shifted by a random number of days: the order of events is preserved and the year stays plausible. Dates separated by five years or more (a birth, an old passport) get different shifts, so a period that is easy to guess does not reveal them; time spans are exact only between close dates. The same date in digits and in words gets one mock.
+- Dates of birth (and any other dates, if their switch is on) are shifted by a random number of days: the order of events is preserved and the year stays plausible. Dates separated by five years or more (a birth, an old passport) get different shifts, so a period that is easy to guess does not reveal them; time spans are exact only between close dates. The same date in digits and in words gets one mock.
 - Amounts get a new value of the same shape. An amount in digits and the same amount in words get unrelated mocks, and totals do not add up; the request for the AI says not to correct them.
 - Short numbers (`3`, `30`) get mocks that differ from each other and from the numbers left visible, growing by one digit when one-digit ones run out. In the translation such a number is replaced only if the paragraph has no more of them than there were mocks; otherwise the place is listed for the person.
 
@@ -29,7 +30,7 @@ The translation is accepted as a Word file or as pasted text.
 ## Finding mocks in the translation
 
 1. The program finds the document: the one whose mocks occur most in the translation. If fewer than about a third of them do, it says that the translation does not belong to any document.
-2. Paragraphs of the original and the translation are matched by order, digits, mocks and length.
+2. Paragraphs of the original and the translation are matched by order, digits, mocks, length and place in a table; one paragraph may match up to six, and a whole cell written as one paragraph takes all paragraphs of that cell (`align.rs`). Nothing in this depends on the language. Paragraphs that moved, such as a header put into the text, are matched afterwards by what they share.
 3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Exact kinds go first, names and short numbers last.
 4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
 5. Real data that already stands in the translation is reported as such: the translation was probably made from the original.
@@ -40,7 +41,7 @@ All the places found are replaced in one pass, so that an inserted original is n
 
 A name comes back whole or not at all: when a part of it is not found, or two hidden parts of one name do not both come back, the whole name stays invented and is listed. A real surname next to an invented initial would look right and go unnoticed. A repeated mock is replaced everywhere, and anything that still looks like a mock is reported.
 
-Text pasted from a chat loses its Markdown marks and the greeting line; a Markdown table becomes cells again when that gives the structure of the original.
+Text pasted from a chat loses its Markdown marks and the greeting line; bold and italic words are remembered. A Markdown table, or lines with tabs copied from the page of a chat, become a table again if the original has tables with as many columns.
 
 ## How to write real data in another language
 
@@ -61,7 +62,26 @@ Confirmed spellings are stored only in the case. Shared memory between documents
 
 ## Assembly
 
-- **Every paragraph has its pair:** we take the original and insert the translated text into its paragraphs. Formatting inside a paragraph (a bold word) is carried over by position. Words of automatic numbering are translated.
-- **Otherwise:** the data is restored directly in the file received, with its own formatting, and the program says so.
+The finished document is the original with other text in it. Styles, tables, pictures, fields, sections and everything else that is not text never leave the original, so nothing the translator does to them matters.
 
-Pages will not match one to one, because the translation has a different length.
+- **A paragraph with a pair** gets the translated text (`fit.rs`).
+- **Split paragraphs** are joined again. **Merged ones** are cut where the hidden data, the numbers and a mark or a title show the border; without a clear border the whole text goes to the first paragraph and the others are removed. Text of different cells is always cut.
+- **The same text twice** (first-page and ordinary headers, the copy of a text box for old versions of Word) is translated from one of them.
+- **Places of the page (`places.rs`):** in a document made from a PDF signatures and stamps stand at fixed places. When a translated paragraph takes fewer or more lines (estimated from the widths of the letters), the next wide gap of the page becomes wider or narrower by as much, so the text under it stays beside its signature. Documents made in Word are not touched.
+- **Only in the translation:** a new paragraph next to its neighbour, in its style but without a number, and in the list `added`. A merged cell written out in every cell is not repeated.
+- **Only in the original, or returned in the old language:** the original text stays and is in the list `untranslated`. Old and new language can be told apart only when their alphabets differ.
+- **Too little in common** (half of the translation or four fifths of the original have no pair): the data is restored directly in the file received, with its own formatting, and the program says so. The grey dots in it become the original pictures again.
+
+### Formatting inside a paragraph
+
+Formatting follows the words, not their position. For every stretch between tabs, in this order:
+
+1. The translator's own runs, if they still differ from each other. When all the runs are there, they match one to one; otherwise bold goes to the bold run of the original, even in another order: the text then gets a run of its own with the original's properties.
+2. Hidden data and equal text (numbers, Latin words): their places are known on both sides.
+3. Position, length, and the marks around: a label ends with its colon, a word in quotation marks stays in them.
+
+The rest takes the ordinary formatting. All the text put into the first run, as scripts often do, therefore does not become bold as a whole. Without runs from the translator, step 3 is a guess: a bold word in the middle of a sentence may land on its neighbour.
+
+Page numbers and other counted fields keep their own values. A link or a tracked insertion that the translator's script did not see keeps its original text and is reported.
+
+Pages will not match one to one, because the translation has a different length. Fonts are never made smaller. A table row with an exact height becomes "at least" only if a longer text would be cut in it; this is an estimate by the number of letters.

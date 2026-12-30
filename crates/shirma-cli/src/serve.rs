@@ -56,6 +56,7 @@ fn answer(mut stream: TcpStream, desk: &Desk, ui: &Path, home: &Path, host: &str
     if method == "GET" {
         let (file, kind) = match path {
             "/" => ("index.html", "text/html; charset=utf-8"),
+            "/sheets.js" => ("sheets.js", "text/javascript; charset=utf-8"),
             "/app.js" => ("app.js", "text/javascript; charset=utf-8"),
             "/texts.js" => ("texts.js", "text/javascript; charset=utf-8"),
             "/style.css" => ("style.css", "text/css; charset=utf-8"),

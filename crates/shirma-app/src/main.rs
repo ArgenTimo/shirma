@@ -9,8 +9,9 @@ use shirma_core::desk::{self, Desk};
 use shirma_core::texts;
 use shirma_update::{Release, UpdateError, Updates};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 use tauri::{Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
@@ -30,11 +31,20 @@ const KEY: &str = match option_env!("SHIRMA_KEY") {
 };
 
 struct Updater {
-    updates: Updates,
+    updates: Arc<Updates>,
     folder: PathBuf,
     /// The release the person was shown: exactly this one gets installed.
     found: Mutex<Option<Release>>,
-    percent: AtomicU64,
+    attempt: Mutex<Arc<Attempt>>,
+}
+
+/// One press of the update button. A stopped one may still wait for the network while the next begins.
+#[derive(Default)]
+struct Attempt {
+    done: AtomicU64,
+    all: AtomicU64,
+    stopped: AtomicBool,
+    installing: AtomicBool,
 }
 
 fn explain(e: UpdateError) -> String {
@@ -42,6 +52,7 @@ fn explain(e: UpdateError) -> String {
         UpdateError::Network => texts::UPDATE_NETWORK,
         UpdateError::Untrusted => texts::UPDATE_UNTRUSTED,
         UpdateError::Disk => texts::UPDATE_DISK,
+        UpdateError::Stopped => texts::UPDATE_AGAIN,
     }
     .into()
 }
@@ -58,29 +69,58 @@ fn update_check(updater: State<'_, Updater>) -> Result<Value, String> {
 }
 
 #[tauri::command(async)]
-fn update_percent(updater: State<'_, Updater>) -> u64 {
-    updater.percent.load(Ordering::Relaxed)
+fn update_progress(updater: State<'_, Updater>) -> Value {
+    let a = updater.attempt.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let (done, all) = (a.done.load(Ordering::Relaxed), a.all.load(Ordering::Relaxed));
+    json!({"done": done, "all": all, "installing": a.installing.load(Ordering::Relaxed)})
+}
+
+#[tauri::command(async)]
+fn update_cancel(updater: State<'_, Updater>) {
+    updater.attempt.lock().unwrap_or_else(PoisonError::into_inner).stopped.store(true, Ordering::Relaxed);
 }
 
 /// Downloads, verifies and starts the installer. It waits for the program to exit and reopens it.
+/// `false`: the person has stopped the download.
 #[tauri::command(async)]
-fn update_install(app: tauri::AppHandle, updater: State<'_, Updater>) -> Result<(), String> {
-    let found = updater.found.lock().unwrap_or_else(PoisonError::into_inner).take();
+fn update_install(app: tauri::AppHandle, updater: State<'_, Updater>) -> Result<bool, String> {
+    // It stays known: a broken or stopped download is continued by the next press.
+    let found = updater.found.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let release = found.ok_or(texts::UPDATE_AGAIN)?;
-    updater.percent.store(0, Ordering::Relaxed);
-    let installer = updater
-        .updates
-        .download(&release, &updater.folder, |done, all| {
-            updater.percent.store(done * 100 / all.max(1), Ordering::Relaxed);
-        })
-        .map_err(|e| {
-            notify::say(&app, texts::UPDATE_NOT_LOADED);
-            explain(e)
-        })?;
+    let attempt = Arc::new(Attempt::default());
+    *updater.attempt.lock().unwrap_or_else(PoisonError::into_inner) = attempt.clone();
+    let (end, ended) = mpsc::channel();
+    let (updates, folder, a) = (updater.updates.clone(), updater.folder.clone(), attempt.clone());
+    std::thread::spawn(move || {
+        let _ = end.send(updates.download(&release, &folder, |done, all| {
+            a.done.store(done, Ordering::Relaxed);
+            a.all.store(all, Ordering::Relaxed);
+            !a.stopped.load(Ordering::Relaxed)
+        }));
+    });
+    // The button answers at once, also when the network is silent.
+    let result = loop {
+        match ended.recv_timeout(Duration::from_millis(200)) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Timeout) if !attempt.stopped.load(Ordering::Relaxed) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Err(UpdateError::Disk),
+        }
+    };
+    if attempt.stopped.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let installer = result.map_err(|e| {
+        notify::say(&app, texts::UPDATE_NOT_LOADED);
+        explain(e)
+    })?;
+    attempt.installing.store(true, Ordering::Relaxed);
     notify::say(&app, texts::UPDATE_LOADED);
+    // Time to read that the window is about to close.
+    std::thread::sleep(Duration::from_secs(3));
     run_installer(&installer).map_err(|_| texts::UPDATE_NOT_STARTED.to_string())?;
     app.exit(0);
-    Ok(())
+    Ok(true)
 }
 
 fn run_installer(installer: &Path) -> std::io::Result<()> {
@@ -102,7 +142,7 @@ fn call(app: tauri::AppHandle, office: State<'_, Office>, command: String, args:
 
 #[tauri::command(async)]
 fn pick(app: tauri::AppHandle) -> Option<PathBuf> {
-    let mut dialog = app.dialog().file().add_filter(texts::OPEN_FILTER, &["docx", "docm", "dotx", "pdf"]);
+    let mut dialog = app.dialog().file().add_filter(texts::OPEN_FILTER, &desk::OPENED);
     // Without a parent the dialog may open behind the window.
     if let Some(window) = app.get_webview_window("main") {
         dialog = dialog.set_parent(&window);
@@ -146,10 +186,14 @@ fn prepare(app: &tauri::App) -> Result<(Office, Updater), Trouble> {
     let folders = app.path();
     let data = folders.app_local_data_dir().map_err(|_| texts::no_folder(texts::VAULT_IO))?;
     let updater = Updater {
-        updates: Updates { address: RELEASES.into(), key: KEY.into(), current: env!("CARGO_PKG_VERSION").into() },
+        updates: Arc::new(Updates {
+            address: RELEASES.into(),
+            key: KEY.into(),
+            current: env!("CARGO_PKG_VERSION").into(),
+        }),
         folder: data.join("update"),
         found: Mutex::new(None),
-        percent: AtomicU64::new(0),
+        attempt: Mutex::default(),
     };
     let programs = folders.resource_dir().map_err(|_| texts::INCOMPLETE.to_string())?.join("llama");
     let binary = programs.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" });
@@ -205,7 +249,8 @@ fn main() {
             open_file,
             version,
             update_check,
-            update_percent,
+            update_progress,
+            update_cancel,
             update_install
         ])
         .setup(|app| {

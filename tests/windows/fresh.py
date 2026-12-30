@@ -39,6 +39,7 @@ with sync_playwright() as p:
         global g
         g = w.connect(p)
         g.screenshot(path=w.shots / "first.png")
+        assert not g.locator(".news").count(), "a fresh installation has no news"
         return "version " + g.evaluate("send('version')")
     w.check("the last page of the installer opens the program", first)
     if not g:

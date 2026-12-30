@@ -2,7 +2,7 @@
 
 The order is chosen by risk: first, whatever could break the idea. The acceptance criteria below are the plan; the table says how far each task is.
 
-## State of 0.2.0, 29.12.2026
+## State of 0.4.0, 30.12.2026
 
 | Task | Status |
 |---|---|
@@ -15,21 +15,21 @@ The order is chosen by risk: first, whatever could break the idea. The acceptanc
 | M2-T1 | done on the available sets |
 | M2-T2 | works without time limits, restarts after a crash; on Linux, on Windows Server 2025 and on Windows 11 for ARM (on the CPU); graphics card on Windows not checked |
 | M2-T3 | works; control set 54 of 54, working set 72 of 72, long documents 187 of 189 |
-| M2-T4 | progress with elapsed and expected time, cancellation; no resuming; 300 pages not checked |
+| M2-T4 | progress with elapsed and expected time, cancellation, going on from the same page after a crash; 300 pages not checked |
 | M2-T5 | not connected; the program uses one language model |
 | M3 | done, except the report on 10 documents (M3-T5); checked on Claude translations, not on ChatGPT |
 | M4-T1 | the mock-up was not shown to the user, the window was built straight away |
-| M4-T2, T3, T4 | work, including "Hide all" and "Keep all"; undo lasts until the program is closed; no automatic deletion; not checked on 100 pages |
+| M4-T2, T3, T4 | work: several words at once, kinds switched on and off, correcting the text, undo until the program is closed; finished documents are made smaller after 30 days; not checked on 100 pages |
 | M5-T1 | measured on synthetic scans in five languages: PP-OCR chosen, [ADR-006](adr/README.md) |
-| M5-T4 | scans are read: 0–0.4% letter errors on clean ones, up to 6% on poor ones; rotated sheets, tables, columns; a poorly read page must be confirmed; doubtful words are not shown next to the scan; not checked on real scans |
-| M5-T2 | works on 5 of our own samples, all letters in place; not checked on other people's PDFs |
-| M5-T3 | tables with lines and merged cells work, without lines only simple ones; no separate set of forms |
-| M6-T1 | the update installer installs silently on Windows Server 2025 with a Russian folder name, and the program works there with outgoing connections blocked (`.github/workflows/windows-check.yml`); the full installer and ordinary Windows 11 not checked |
+| M5-T4 | scans, photos and pictures are read with a layout model and two readers; stamps, signatures and doubtful places stay as pictures; pages are compared with the original by the person; numbers in [12-models.md](12-models.md); not checked on real scans |
+| M5-T2 | fonts, tables, headers, stamps and page breaks of 13 invented documents are kept: 0.0% letter errors, right page count in 13 of 13; charts and formulas fall apart |
+| M5-T3 | tables with and without lines, forms with filled-in lines; tick boxes stay pictures on scans |
+| M6-T1 | both installers work on Windows Server 2025 and Windows 11 for ARM for a user without administrator rights and without a network (`.github/workflows/windows-check.yml`); an ordinary Windows 11 laptop with a graphics card not checked |
 | M6-T2 | "Update" button, signature and checksum verification done; no rollback to the previous version |
 | M6-T3 | a release is made with a command on the owner's machine, not by tag |
 | M7 | not started |
 
-**Next: a queue of files.** Several documents are chosen at once and read one after another. Not in 0.2.0: it processes one document at a time.
+**Postponed: a queue of files.** The start of that work is kept, see [11-backlog.md](11-backlog.md). One document is processed at a time.
 
 ## M0. Foundation
 
@@ -45,7 +45,7 @@ The order is chosen by risk: first, whatever could break the idea. The acceptanc
 
 ## M2. Search
 
-- **M2-T1.** Rules and the safety net for digits. *AC:* 100% of numbers, accounts, phones and email on the set.
+- **M2-T1.** Rules and the safety net for digits. *AC:* 100% of numbers, accounts, phones and email on the set. The net was later removed: ordinary numbers stay open, see [Detection](04-detection.md).
 - **M2-T2.** The module `llm` of `shirma-core`: launch, GPU/CPU selection, schema, restart. *AC:* works on Linux and Windows; no processes remain after the program crashes.
 - **M2-T3.** Consolidation across the document, grammatical cases, initials, doubtful places. *AC:* the Q1 threshold.
 - **M2-T4.** Large documents: progress, cancellation, resuming. *AC:* 300 pages, the process is killed halfway, the work is completed without re-marking what was finished.

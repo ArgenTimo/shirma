@@ -718,7 +718,9 @@ pub fn to_latin(text: &str, lang: Lang) -> String {
         };
         word_start = false;
         if c.is_uppercase() {
-            let next_upper = chars.get(i + 1).is_some_and(|n| n.is_uppercase());
+            // The last letter of a word in capitals has no next one: «ИЛЬЯ» is not "ILIa".
+            let next = chars.get(i + 1).filter(|n| n.is_alphabetic());
+            let next_upper = next.map_or(i > 0 && chars[i - 1].is_uppercase(), |n| n.is_uppercase());
             let mut it = s.chars();
             if let Some(f) = it.next() {
                 out.extend(f.to_uppercase());
@@ -953,6 +955,7 @@ mod tests {
         assert_eq!(to_latin("Вольга Мельнікава", Lang::Be), "Volha Melnikava");
         assert_eq!(to_latin("Юрій Гриценко", Lang::Uk), "Yurii Hrytsenko");
         assert_eq!(to_latin("ЩУКИН Артём", Lang::Ru), "SHCHUKIN Artem");
+        assert_eq!(to_latin("ИЛЬЯ ЮРЬЕВИЧ, Ю. Я. Щукин", Lang::Ru), "ILIA IUREVICH, Iu. Ia. Shchukin");
         assert_eq!(to_cyrillic("Marco Rossi", Lang::Ru), "Марко Росси");
     }
 }

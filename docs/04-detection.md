@@ -1,42 +1,73 @@
 # Finding data
 
-Three layers add up. When in doubt, a place is hidden or shown to the person.
+What is hidden and what stays readable is decided in the [requirements](01-requirements.md): the tables there are the policy, this page tells how it is carried out.
 
-## Layer 1. Rules
+Every finding has a kind. `Kind::hidden_by_default()` is false for ordinary dates, plain numbers and posts: they are found, shown as open and can be switched on. `detect::chosen` picks the kinds that are on.
 
-- IBAN, BIC, Belarusian personal number, codice fiscale, passports of two letters or ten digits.
-- Phones, email, websites.
-- Dates in digits and words in five languages; amounts; numerals in words.
-- Streets with house numbers; organisations with a legal form or in quotation marks; police and registry offices.
-- **Safety net:** any word containing a digit is hidden, even if its type is not determined: UNP, INN, RNOKPP, P. IVA and card numbers without a rule of their own are caught here. The exceptions are listed in the [requirements](01-requirements.md).
+One place may be found as several kinds. After the merge a finding keeps the main kind and the others in `also`, and it opens only when all of them are switched off: a switch never shows what another switch hides. A unit number beside a company ("Suite 5, … Ltd") is an address of its own; the company stays a company. Make findings with `Finding::new`, change the kind with `becomes`.
 
-Checksums are not verified, so a typo in a number does not cancel a finding. (Recognition of scans does use the IBAN checksum, see [Document formats](06-documents.md).)
+Names that need no model: `rules::introduced` finds a name after a relative («со слов жены …»), after «зовут», in a greeting and after one initial; a well-known first name (`mock::known_name`) standing alone is hidden too. An ordinary word in such a place stays.
 
-**What the rules leave visible:**
-- References to laws, recognised by the kind of act next to a number and date (`Закон`, `Постановление Министерства…`, `legge`, `D.Lgs.`, `Act`). Only inside the reference itself: the same date or number elsewhere is hidden. Phones, accounts and names of people are hidden even inside a reference. A name inside `… Act 1971` is shown as a doubt.
-- Countries and ministries. If they are part of another name (`Bank of Italy`), the whole name is hidden.
-- Roles and service words from a list (`Продавец`, `Tenant`, `ИНН`).
+Three layers add up: rules, the model, and a search across the whole document. The model only suggests: code decides whether a word can point at somebody.
 
-## Layer 2. Model
+## Layer 1. Rules (`rules.rs`)
 
-It receives the text of one page without repeated lines and lines without letters. It returns a type and an exact quote. We look for the quote in the text; the kind of spaces, quotation marks and dashes does not matter. If it is not there, we look for it broken over two lines, then for its words with a capital letter, then for similar words: these become doubts. If nothing fits, the page is marked as unchecked.
+Everything with a shape or a label is found without the model, so it does not depend on its mood.
+
+- Accounts: IBAN, BIC, cards, sort codes, numbers after `р/с`, "account". The date and the last digits of a card.
+- Numbers of documents: known shapes (personal number, codice fiscale, passports, plates, HRB) and any code after `№`, `номер`, "ref", `УНП`, "VIN". A number after `школа №`, `таблица №`, `протокол №` is only counted and stays. A code without a label counts if it has seven digits or mixes capitals with digits.
+- Phones, email, links, logins, passwords and door codes after their label or by their look.
+- Dates in digits and words. A date is one of **birth or death** if the words around say so (`родилась`, `г.р.`, "born on"), if the cell before is such a label, if it follows a name and is old enough, or if the same day is a birth date elsewhere in the document.
+- Sums: next to a currency, or with two decimals where the table speaks of money.
+- Addresses, postcodes, towns after `г.`, before a street, a postcode or a province in brackets.
+- People: initials with a surname, a name with a patronymic, a name after a title ("Mr", "Sig.ra") or after a label (`ФИО:`, "Cognome" in the cell before).
+- Organisations: a legal form with a name, a title in quotation marks after `предприятие`, an institution named after a place.
+
+There is no net for "any word with a digit" any more: it hid marks, hours and tables. Checksums are not verified, so a typo in a number does not cancel a finding.
+
+**References to laws** are recognised by the kind of act next to a number and a date. Names of people, phones and accounts are hidden even inside a reference.
+
+### The name inside an organisation
+
+Only identifying words are hidden (`judge::identifying`):
+
+| Text | Hidden |
+|---|---|
+| `Полесский государственный аграрный колледж` | `Полесский` |
+| `Советским РОВД г. Гомеля` | `Советским`, `Гомеля` |
+| `ОАО «Сож-Банк»` | `«Сож-Банк»` |
+| "Northmere Savings Bank plc" | "Northmere" |
+| "Tribunale di Rovigo" | "Rovigo" |
+| `Министерство финансов`, "Bank of Italy", `кафедра хирургии` | nothing |
+
+## Layer 2. Model (`detect/ask.rs`)
+
+The model is small, slow and heats the laptop, so it gets only what it is needed for: sentences with a capitalised word that is not in the lists of ordinary words, not found by the rules and not known from earlier pages. Lines that differ only in digits are sent once. A page of a transcript or a table of sums is often not sent at all.
+
+It returns four short lists: addresses, organisations, people, places. We look for each quote in the text; the kind of spaces, quotation marks and dashes does not matter. If it is not there, we look for it broken over two lines, then for its words with a capital letter, then for similar words: these become doubts. If nothing fits, the page is marked as unchecked.
+
+**Every answer is checked in code** (`detect/judge.rs`). Dropped without a question: words in small letters, words from the lists `common.txt` and `generic.txt` (institutions, professions, subjects, headings) in any grammatical case, words with endings of notions (`-ение`, `-логия`, "-tion"), words that the document also writes in small letters, rubbish of a bad scan (capitals inside a word, two alphabets in one word, no vowels).
 
 The document text is passed as data. Instructions inside it have no force: the model has no tools, and the answer is constrained by a schema.
 
 ## Layer 3. Consolidation across the document
 
-- What is found on one page is searched for on all the others, including other grammatical cases and initials: `Мельникова Ольга Павловна`, `Мельниковой О.П.`
-- A capitalised word that is not at the start of a sentence, that nobody marked, that is not a known role and that never occurs in lower case becomes a doubtful place.
+- What the rules or the model found on one page is searched for on all the others, including other grammatical cases, the other alphabet, initials and logins: `Мельникова Ольга Павловна`, `Мельниковой О.П.`, "melnikova85".
+- An ordinary word that is also a surname (`Мороз`) is hidden only next to the rest of the name or where it is a name for sure.
 
 ## Doubts and unchecked pages
 
-A doubt is a word the person must decide about: hide or leave. Doubts are unmarked capitalised words, words from distorted model answers, common phrases the model took for names, names inside acts, and, after something is hidden by hand, the same words in other grammatical cases.
+A doubt is a word the person must decide about. It is asked only if a name is likely: a capitalised word that is not an ordinary one and has the form of a surname or a first name, or stands next to another such word, after a label or inside a sentence. Also words from distorted answers of the model, and a lonely number of five or six digits in a sentence.
 
-A page is unchecked if the model gave no usable answer or an answer that does not match the text, or if a scan was read with a confidence below 0.9. The person reads it and confirms.
-
-Before saving there is one more search: hidden words and numbers that are still visible elsewhere stop the saving and are shown as exact words, see [Interface](02-ux.md).
+A page is unchecked if the model gave no usable answer, or if a scan was read with a confidence below 0.9. The person reads it and confirms.
 
 An empty or very poor answer on a page with visible names is not trusted: the page is asked again, framed as data. If three or more name-like words are still unnamed, the person has to read the page; one or two are shown as doubts.
+
+Before saving there is one more search: hidden words and numbers that are still visible elsewhere stop the saving and are shown as exact words, see [Interface](02-ux.md). An ordinary word of a hidden title (`Северный` of `«Северный причал»`) does not count.
+
+## Measuring
+
+`shirma bench <file.json>` compares findings with documents marked up as `[[KIND|text]]`: recall and precision by kind, words hidden by mistake, doubts and repeats per page of 1800 characters. `SHIRMA_SERVER=none` measures the rules alone; `BENCH_CACHE=<folder>` keeps the answers of the model between runs. The invented documents are in `tests/fixtures/synthetic`.
 
 ## Where else we look in DOCX
 

@@ -2,7 +2,13 @@
 //!
 //! PP-OCR finds and reads the lines through ONNX Runtime. Everything happens on this computer.
 
+use crate::blocks::{Block, Place};
 use crate::pdf::{Glyph, Page, Quality, Rect};
+use crate::scan;
+use crate::scan_ink::{self, Paint, Rest};
+use crate::scan_page::{self, Grid, Seen, Word};
+use crate::scan_regions::{self, Kind};
+use crate::speed;
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -15,6 +21,8 @@ pub const SCALE: f32 = 200.0 / 72.0;
 pub const CLEAR: f32 = 0.9;
 /// A letter of a name or a digit read with less confidence makes the whole page unclear.
 const SHAKY: f32 = 0.5;
+/// A row read less surely than this is read again by the larger model.
+const SURE: f32 = 0.95;
 
 /// The page image, three bytes per pixel: blue, green, red.
 #[derive(Clone)]
@@ -29,14 +37,14 @@ impl Picture {
         Self { width, height, data: vec![255; width * height * 3] }
     }
 
-    fn grey(&self, x: usize, y: usize) -> u8 {
+    pub(crate) fn grey(&self, x: usize, y: usize) -> u8 {
         let i = (y * self.width + x) * 3;
         let [b, g, r] = [self.data[i], self.data[i + 1], self.data[i + 2]].map(u32::from);
         ((b * 29 + g * 150 + r * 77) >> 8) as u8
     }
 
     /// The colour between pixels; white beyond the edge.
-    fn at(&self, x: f32, y: f32) -> [f32; 3] {
+    pub(crate) fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let mut out = [0.0; 3];
@@ -78,8 +86,14 @@ impl Picture {
         out
     }
 
+    pub(crate) fn resized(&self, width: usize, height: usize) -> Self {
+        let whole = Rect { left: 0.0, top: 0.0, right: self.width as f32, bottom: self.height as f32 };
+        let data = self.part(&whole, width, height).into_iter().flat_map(|p| p.map(|v| v.round() as u8)).collect();
+        Self { width, height, data }
+    }
+
     /// A quarter turn clockwise.
-    fn quarter(&self) -> Self {
+    pub(crate) fn quarter(&self) -> Self {
         let mut out = Self::blank(self.height, self.width);
         for y in 0..self.height {
             for x in 0..self.width {
@@ -97,8 +111,9 @@ impl Picture {
         for y in 0..self.height {
             for x in 0..self.width {
                 let dx = x as f32 - cx;
-                let down = (bend.all + bend.by_y * (y as f32 - cy)) * dx + bend.by_x * dx * dx / 2.0;
-                let c = self.at(x as f32, y as f32 + down);
+                let down = bend.down(dx, y as f32 - cy);
+                let aside = (bend.lean + bend.lean_by_x * dx) * (y as f32 - cy);
+                let c = self.at(x as f32 + aside, y as f32 + down);
                 let i = (y * self.width + x) * 3;
                 (0..3).for_each(|k| out.data[i + k] = c[k].round() as u8);
             }
@@ -124,7 +139,7 @@ impl Picture {
 }
 
 /// What is ink and what is paper: a photo has shadows, and old print is pale.
-struct Light {
+pub(crate) struct Light {
     /// Brightness of the paper in squares of the sheet.
     paper: Vec<f32>,
     across: usize,
@@ -135,7 +150,7 @@ struct Light {
 impl Light {
     const SQUARE: usize = 48;
 
-    fn of(picture: &Picture) -> Self {
+    pub(crate) fn of(picture: &Picture) -> Self {
         let across = picture.width.div_ceil(Self::SQUARE);
         let mut paper = Vec::new();
         for top in (0..picture.height).step_by(Self::SQUARE) {
@@ -165,11 +180,11 @@ impl Light {
         self.paper[y / Self::SQUARE * self.across + x / Self::SQUARE]
     }
 
-    fn share(&self, picture: &Picture, x: usize, y: usize) -> f32 {
+    pub(crate) fn share(&self, picture: &Picture, x: usize, y: usize) -> f32 {
         f32::from(picture.grey(x, y)) / self.paper(x, y)
     }
 
-    fn dark(&self, picture: &Picture, x: usize, y: usize) -> bool {
+    pub(crate) fn dark(&self, picture: &Picture, x: usize, y: usize) -> bool {
         self.share(picture, x, y) < self.ink
     }
 }
@@ -210,52 +225,221 @@ fn tilt(picture: &Picture) -> f32 {
     best.1
 }
 
-/// The slant of a text line depending on its place, counted from the middle of the sheet in pixels.
+/// The slant of a text line depending on its place. Places are counted from the middle of the sheet, in halves of it.
 #[derive(Clone, Copy, Debug)]
 struct Bend {
-    all: f32,
-    by_x: f32,
-    by_y: f32,
+    /// Shares of `terms` in the slant.
+    slant: [f32; TERMS],
+    /// Half of the width and of the height in pixels.
+    half: (f32, f32),
+    /// How far things that should stand upright lean, and how it changes across the sheet.
+    lean: f32,
+    lean_by_x: f32,
 }
 
-/// Found from the lines themselves: `(x, y, slope, weight)`. `None` when the sheet is flat enough.
-fn bend(lines: &[(f32, f32, f32, f32)], width: f32, height: f32) -> Option<Bend> {
-    let mut own = lines.to_vec();
-    let mut best = Bend { all: 0.0, by_x: 0.0, by_y: 0.0 };
-    for _ in 0..3 {
-        if own.len() < 6 {
-            return None;
+const TERMS: usize = 6;
+
+/// A photo of a sheet that lies in waves needs all of them, a scan only the first three.
+fn terms(u: f32, v: f32) -> [f32; TERMS] {
+    [1.0, u, v, u * u, u * v, u * u * u]
+}
+
+impl Bend {
+    fn flat(half: (f32, f32)) -> Self {
+        Self { slant: [0.0; TERMS], half, lean: 0.0, lean_by_x: 0.0 }
+    }
+
+    fn slope(&self, dx: f32, dy: f32) -> f32 {
+        terms(dx / self.half.0, dy / self.half.1).iter().zip(self.slant).map(|(t, s)| t * s).sum()
+    }
+
+    /// How much lower a point of the picture lies than on the flat sheet: the sum of all slopes on the way to it.
+    fn down(&self, dx: f32, dy: f32) -> f32 {
+        let (u, v, s) = (dx / self.half.0, dy / self.half.1, self.slant);
+        dx * (s[0] + s[2] * v + u * (s[1] / 2.0 + s[4] * v / 2.0 + u * (s[3] / 3.0 + u * s[5] / 4.0)))
+    }
+
+    /// The box of a slanted line after the sheet was levelled.
+    fn moved(&self, a: &Rect, slope: f32) -> Rect {
+        let (x, y) = (a.left.midpoint(a.right) - self.half.0, a.top.midpoint(a.bottom));
+        let mut to = y;
+        (0..3).for_each(|_| to = y - self.down(x, to - self.half.1));
+        let high = a.bottom - a.top;
+        let half = (high - slope.abs() * (a.right - a.left)).max(high * 0.4) / 2.0;
+        Rect { top: to - half, bottom: to + half, ..*a }
+    }
+}
+
+/// Slopes inside of long lines: every piece of a line is laid over the next one and moved up and down until they agree.
+fn curves(picture: &Picture, lines: &[Rect]) -> Vec<(f32, f32, f32, f32)> {
+    let (cx, cy) = (picture.width as f32 / 2.0, picture.height as f32 / 2.0);
+    let mut out = Vec::new();
+    for a in lines {
+        let high = a.bottom - a.top;
+        let step = 4.0 * high;
+        let n = ((a.right - a.left) / step) as usize;
+        if n < 3 || high < 8.0 {
+            continue;
         }
-        // Least squares with a slight pull to a flat sheet.
-        let mut m = [[0f32; 4]; 3];
-        for (x, y, slope, weight) in &own {
-            let v = [1.0, x / width, y / height];
-            for i in 0..3 {
-                (0..3).for_each(|j| m[i][j] += weight * v[i] * v[j]);
-                m[i][3] += weight * v[i] * slope;
+        let (y0, y1) = ((a.top - 0.2 * high).max(0.0) as usize, ((a.bottom + 0.2 * high) as usize).min(picture.height));
+        let profile = |i: usize| -> Vec<f32> {
+            let x0 = a.left + i as f32 * step;
+            let xs = x0.max(0.0) as usize..((x0 + step) as usize).min(picture.width);
+            let mut rows: Vec<f32> =
+                (y0..y1).map(|y| xs.clone().map(|x| 255.0 - f32::from(picture.grey(x, y))).sum()).collect();
+            let mean = rows.iter().sum::<f32>() / rows.len().max(1) as f32;
+            rows.iter_mut().for_each(|r| *r -= mean);
+            rows
+        };
+        let all: Vec<Vec<f32>> = (0..n).map(profile).collect();
+        let reach = (0.25 * high) as isize;
+        for (i, pair) in all.windows(2).enumerate() {
+            let agree = |d: isize| -> f32 {
+                let at = |j: usize| {
+                    usize::try_from(j as isize + d).ok().and_then(|j| pair[1].get(j)).copied().unwrap_or(0.0)
+                };
+                pair[0].iter().enumerate().map(|(j, v)| v * at(j)).sum()
+            };
+            let Some(d) = (-reach..=reach).max_by(|a, b| agree(*a).total_cmp(&agree(*b))) else { continue };
+            if d.abs() == reach {
+                continue;
+            }
+            // Between two whole steps the top of a parabola is taken.
+            let (before, top, after) = (agree(d - 1), agree(d), agree(d + 1));
+            let bow = before - 2.0 * top + after;
+            let d = d as f32 + if bow < 0.0 { (before - after) / (2.0 * bow) } else { 0.0 };
+            out.push((a.left + (i + 1) as f32 * step - cx, a.top.midpoint(a.bottom) - cy, d / step, step));
+        }
+    }
+    out
+}
+
+/// Slopes of ruled lines in a levelled picture: the upper edge of a thin stroke is followed for a while.
+fn strokes(picture: &Picture) -> Vec<(f32, f32, f32, f32)> {
+    const LONG: usize = 96;
+    let light = Light::of(picture);
+    let (w, h) = (picture.width, picture.height);
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let edge = |x: usize, y: usize| light.dark(picture, x, y) && !light.dark(picture, x, y - 1);
+    let mut out = Vec::new();
+    for x0 in (8..w.saturating_sub(LONG)).step_by(LONG / 2) {
+        for y0 in 12..h.saturating_sub(20) {
+            if !edge(x0, y0) {
+                continue;
+            }
+            let (mut y, mut missed) = (y0, 0);
+            for x in x0 + 1..=x0 + LONG {
+                match [y, y - 1, y + 1].into_iter().find(|&y| edge(x, y) && !light.dark(picture, x, y + 8)) {
+                    Some(next) => y = next,
+                    None => missed += 1,
+                }
+                if missed > 5 || y < 10 || y + 12 > h {
+                    break;
+                }
+            }
+            if missed <= 5 {
+                let slope = (y as f32 - y0 as f32) / LONG as f32;
+                out.push(((x0 + LONG / 2) as f32 - cx, y0.midpoint(y) as f32 - cy, slope, LONG as f32));
             }
         }
-        let pull = own.iter().map(|l| l.3).sum::<f32>() * 0.002;
-        (0..3).for_each(|i| m[i][i] += pull);
-        for i in 0..3 {
-            let pivot = m[i];
-            for (j, row) in m.iter_mut().enumerate() {
-                if i != j {
-                    let k = row[i] / pivot[i];
-                    (0..4).for_each(|c| row[c] -= k * pivot[c]);
+    }
+    out
+}
+
+/// How the long upright lines lean, and how that changes from left to right.
+fn upright_strokes(picture: &Picture) -> Option<(f32, f32)> {
+    // In the picture turned by a quarter they lie flat; there `y` is what `x` was.
+    let mut all: Vec<(f32, f32)> = strokes(&picture.quarter()).into_iter().map(|s| (s.1, -s.2)).collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let middle = all.get(all.len() / 2)?.1;
+    all.retain(|s| (s.1 - middle).abs() < 0.035 && s.1.abs() < 0.12);
+    let n = all.len() as f32;
+    if n < 14.0 {
+        return None;
+    }
+    let (mx, my) = (all.iter().map(|s| s.0).sum::<f32>() / n, all.iter().map(|s| s.1).sum::<f32>() / n);
+    let (up, down) = all.iter().fold((0.0, 0.0), |v, s| (v.0 + (s.0 - mx) * (s.1 - my), v.1 + (s.0 - mx).powi(2)));
+    // Lines that stand close together say nothing about the rest of the sheet.
+    let wide = (down / n).sqrt() > 0.12 * picture.width as f32 && n > 30.0;
+    let k = if wide { up / down } else { 0.0 };
+    Some((my - k * mx, k))
+}
+
+/// Rows that begin or end under each other show what is upright: `(slope, x)` of the line through most of the points.
+/// Its slope is at most `off` away from the usual one.
+fn upright_edge(points: &[(f32, f32)], width: f32, height: f32, usual: f32, off: f32) -> Option<(f32, f32)> {
+    let near = width * 0.002;
+    let on = |slope: f32, a: &(f32, f32)| {
+        let (a, points) = (*a, points.iter());
+        points.filter(move |p| (a.0 + slope * (p.1 - a.1) - p.0).abs() < near)
+    };
+    let mut best = (0, 0.0, 0.0);
+    for a in points {
+        for b in points.iter().filter(|b| b.1 - a.1 > height * 0.1) {
+            let slope = (b.0 - a.0) / (b.1 - a.1);
+            if (slope - usual).abs() < off {
+                let count = on(slope, a).count();
+                if count > best.0 {
+                    let (n, sx, sy) = on(slope, a).fold((0.0, 0.0, 0.0), |s, p| (s.0 + 1.0, s.1 + p.0, s.2 + p.1));
+                    let (mx, my) = (sx / n, sy / n);
+                    let (up, down) =
+                        on(slope, a).fold((0.0, 0.0), |s, p| (s.0 + (p.0 - mx) * (p.1 - my), s.1 + (p.1 - my).powi(2)));
+                    best = (count, if down > 0.0 { up / down } else { slope }, mx - slope * my);
                 }
             }
         }
-        best = Bend { all: m[0][3] / m[0][0], by_x: m[1][3] / m[1][1] / width, by_y: m[2][3] / m[2][2] / height };
-        let off = |l: &(f32, f32, f32, f32)| (best.all + best.by_x * l.0 + best.by_y * l.1 - l.2).abs();
-        let mut errors: Vec<f32> = own.iter().map(off).collect();
-        errors.sort_by(f32::total_cmp);
-        let limit = (errors[errors.len() / 2] * 3.0).max(0.004);
-        own.retain(|l| off(l) <= limit);
+    }
+    (best.0 >= 6.max(points.len() / 5)).then_some((best.1, best.2))
+}
+
+/// Found from the lines themselves: `(x, y, slope, weight)`. `None` when the sheet is flat enough.
+fn bend(lines: &[(f32, f32, f32, f32)], half: (f32, f32), least: f32) -> Option<Bend> {
+    let mut best = Bend::flat(half);
+    let side = |left: bool| lines.iter().filter(|l| l.0.abs() > 0.4 * half.0 && (l.0 < 0.0) == left).count();
+    let waves = lines.len() >= 30 && side(true) >= 5 && side(false) >= 5;
+    for n in if waves { &[3, TERMS][..] } else { &[3] } {
+        let mut own = lines.to_vec();
+        for _ in 0..4 {
+            if own.len() < 4 {
+                break;
+            }
+            best.slant = fitted(&own, half, *n);
+            let off = |l: &(f32, f32, f32, f32)| (best.slope(l.0, l.1) - l.2).abs();
+            let mut errors: Vec<f32> = own.iter().map(off).collect();
+            errors.sort_by(f32::total_cmp);
+            let limit = (errors[errors.len() / 2] * 3.0).max(0.004);
+            own.retain(|l| off(l) <= limit);
+        }
     }
     // The steepest line on the sheet: a few pixels over its width do no harm.
-    let steep = best.all.abs() + best.by_x.abs() * width / 2.0 + best.by_y.abs() * height / 2.0;
-    (steep > 0.006 && steep < 0.25).then_some(best)
+    let places = [-0.8f32, -0.4, 0.0, 0.4, 0.8];
+    let steep =
+        places.iter().flat_map(|u| places.map(|v| best.slope(u * half.0, v * half.1).abs())).fold(0.0, f32::max);
+    (steep > least && steep < 0.25).then_some(best)
+}
+
+/// Least squares with a slight pull to a flat sheet.
+fn fitted(lines: &[(f32, f32, f32, f32)], half: (f32, f32), n: usize) -> [f32; TERMS] {
+    let mut m = [[0f32; TERMS + 1]; TERMS];
+    for (x, y, slope, weight) in lines {
+        let v = terms(x / half.0, y / half.1);
+        for i in 0..n {
+            (0..n).for_each(|j| m[i][j] += weight * v[i] * v[j]);
+            m[i][TERMS] += weight * v[i] * slope;
+        }
+    }
+    let pull = lines.iter().map(|l| l.3).sum::<f32>() * 0.002;
+    (0..TERMS).for_each(|i| m[i][i] += pull.max(1e-6));
+    for i in 0..n {
+        let pivot = m[i];
+        for (j, row) in m.iter_mut().enumerate() {
+            if i != j {
+                let k = row[i] / pivot[i];
+                (0..=TERMS).for_each(|c| row[c] -= k * pivot[c]);
+            }
+        }
+    }
+    std::array::from_fn(|i| if i < n { m[i][TERMS] / m[i][i] } else { 0.0 })
 }
 
 /// A line that was read. The model sometimes writes a lone surname in Latin, so there is also a reading without it.
@@ -265,6 +449,74 @@ struct Line {
     cyrillic: Vec<Letter>,
     /// Some words here are Latin for certain: the second model read them better.
     foreign: bool,
+    /// Where the two readers saw different digits or, in handwriting, different letters: shares of the box width.
+    split: Vec<(f32, f32)>,
+}
+
+/// The words that two readers read differently: by their digits, or by all letters when `whole` is asked for.
+fn differences(own: &[Letter], other: &[Letter], whole: bool) -> Vec<(f32, f32)> {
+    let shown = |l: &&Letter, whole: bool| if whole { l.ch.is_alphanumeric() } else { l.ch.is_ascii_digit() };
+    let sign = |l: &Letter| {
+        let c = twin(l.ch, false).unwrap_or(l.ch);
+        c.to_lowercase().next().unwrap_or(c)
+    };
+    let mut out = Vec::new();
+    let mut from = 0.0;
+    let words: Vec<&[Letter]> = own.split(|l| l.ch == ' ').filter(|w| !w.is_empty()).collect();
+    for (i, w) in words.iter().enumerate() {
+        let to = words.get(i + 1).map_or(1.0, |n| w[w.len() - 1].at.midpoint(n[0].at));
+        // So is print that neither reader is sure of.
+        let whole = whole || w.iter().map(|l| l.sure).sum::<f32>() < 0.7 * w.len() as f32;
+        let mine: String = w.iter().filter(|l| shown(l, whole)).map(sign).collect();
+        let theirs: String =
+            other.iter().filter(|l| l.at >= from && l.at < to).filter(|l| shown(l, whole)).map(sign).collect();
+        if mine != theirs {
+            out.push((w[0].at, w[w.len() - 1].at));
+        }
+        from = to;
+    }
+    out
+}
+
+/// Text lying on its side gives tall narrow boxes. By their number or by their area: short numbers of a table are square
+/// in any position, and three headings written upwards must not turn the whole sheet.
+fn on_its_side<'a>(boxes: impl Iterator<Item = &'a Rect>) -> bool {
+    let (mut count, mut area) = ((0, 0), (0.0, 0.0));
+    for b in boxes {
+        let (wide, high) = (b.right - b.left, b.bottom - b.top);
+        count.1 += 1;
+        area.1 += wide * high;
+        if high > 1.5 * wide {
+            count.0 += 1;
+            area.0 += wide * high;
+        }
+    }
+    count.0 * 2 > count.1 || area.0 * 2.0 > area.1
+}
+
+/// The mean of the scores of rows by their length: `(score, letters)`. Short rows, stamps and pens are read upside down
+/// as surely as the right way up, long ones never are. The worst quarter does not count.
+fn weighed(mut rows: Vec<(f32, f32)>) -> f32 {
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.truncate((rows.len() * 3).div_ceil(4));
+    let letters: f32 = rows.iter().map(|r| r.1).sum();
+    if letters > 0.0 { rows.iter().map(|r| r.0 * r.1).sum::<f32>() / letters } else { 1.0 }
+}
+
+/// Did the second reading only add narrow letters to words in capitals? A new digit is never believed.
+fn only_narrow(own: &[Letter], other: &[Letter]) -> bool {
+    let mut rest = own.iter().map(|l| l.ch).peekable();
+    let mut added = 0;
+    for l in other {
+        if rest.peek() == Some(&l.ch) {
+            rest.next();
+        } else if "ІЇI".contains(l.ch) {
+            added += 1;
+        } else {
+            return false;
+        }
+    }
+    rest.peek().is_none() && (1..3).contains(&added)
 }
 
 fn cyrillic(c: char) -> bool {
@@ -345,21 +597,37 @@ fn suspicious(glyphs: &[Glyph]) -> bool {
     machine || words.iter().any(date) || (0..words.len()).any(account)
 }
 
+/// More threads read a page hardly faster and use much more power.
+const THREADS: usize = 4;
+
 /// A line reading model and its characters.
 struct Reader {
     model: Session,
     signs: Vec<char>,
     /// The same shape in the other alphabet.
     twins: Vec<Option<usize>>,
+    /// This model loses letters unless the line is followed by empty space.
+    tail: bool,
 }
 
 pub struct Eyes {
     lines: Session,
+    /// Stamps and pictures on the sheet. May be absent.
+    regions: Option<Session>,
     /// Cyrillic and basic Latin.
     letters: Reader,
+    /// The same letters, read by a larger and slower model: for rows the first one is not sure of. May be absent.
+    careful: Option<Reader>,
+    /// An older reader. It errs in other places, so it is a witness for digits. May be absent.
+    witness: Option<Reader>,
     /// All of Latin; reads Italian, account numbers and codes more accurately.
     latin: Reader,
+    /// The person has turned the sheet: which side is up is not guessed.
+    pub(crate) as_given: bool,
 }
+
+/// The box of a row and its slant.
+type Found = (Rect, f32);
 
 impl Eyes {
     /// The recognition files are in one folder: `onnxruntime`, `lines.onnx`,
@@ -376,129 +644,639 @@ impl Eyes {
         }
         let start = || ort::init_from(&library).ok()?.with_telemetry(false).build().ok();
         let started = STARTED.get_or_init(|| library.is_file().then(start).flatten()).as_ref()?;
-        let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8));
         let session = |name: &str| {
             Session::builder(started)
                 .ok()?
-                .with_intra_threads(threads)
+                .with_intra_threads(speed::threads(THREADS))
+                .ok()?
+                // Threads that wait for work in a loop heat the processor for nothing.
+                .with_config_entry("session.intra_op.allow_spinning", "0")
                 .ok()?
                 .with_log_level(ort::logging::LogLevel::Error)
                 .ok()?
                 .commit_from_file(folder.join(name))
                 .ok()
         };
-        let reader = |name: &str| {
+        let reader = |name: &str, list: &str| {
+            let tail = name != list;
             // The zeroth character is "nothing", the last one is a space.
-            let list = std::fs::read_to_string(folder.join(format!("{name}.txt"))).ok()?;
+            let list = std::fs::read_to_string(folder.join(format!("{list}.txt"))).ok()?;
             let signs = std::iter::once('\0').chain(list.lines().map(|l| l.chars().next().unwrap_or(' '))).chain([' ']);
             let signs: Vec<char> = signs.collect();
             let twins =
                 signs.iter().map(|&c| twin(c, cyrillic(c)).and_then(|t| signs.iter().position(|&s| s == t))).collect();
-            Some(Reader { model: session(&format!("{name}.onnx"))?, signs, twins })
+            Some(Reader { model: session(&format!("{name}.onnx"))?, signs, twins, tail })
         };
-        Some(Self { lines: session("lines.onnx")?, letters: reader("letters")?, latin: reader("latin")? })
+        Some(Self {
+            lines: session("lines.onnx")?,
+            regions: session("layout.onnx"),
+            letters: reader("letters-small", "letters").or_else(|| reader("letters", "letters"))?,
+            careful: reader("letters-medium", "letters"),
+            witness: folder.join("letters-small.onnx").is_file().then(|| reader("letters", "letters")).flatten(),
+            latin: reader("latin", "latin")?,
+            as_given: false,
+        })
     }
 
-    /// Reads the image and puts letters and lines into `page`. Returns confidence from 0 to 1.
+    /// Reads the image and lays it out as one Word page in `page`. Returns confidence from 0 to 1.
     pub fn read(&mut self, picture: &Picture, page: &mut Page) -> Option<f32> {
-        let mut picture = self.upright(picture)?;
-        let mut found = self.find(&picture)?;
+        // A photo is made as large as a sheet of paper; a page of a PDF knows its own size.
+        let cut = scan::sheet(picture);
+        let scale = match &cut {
+            None if page.width > 0.0 => picture.width as f32 / page.width,
+            _ => SCALE,
+        };
+        let (mut picture, found) = self.upright(cut.as_ref().unwrap_or(picture))?;
         let (cx, cy) = (picture.width as f32 / 2.0, picture.height as f32 / 2.0);
         let slopes: Vec<_> = found
             .iter()
             .filter(|(a, _)| a.right - a.left > 6.0 * (a.bottom - a.top) || a.right - a.left > cx / 2.0)
             .map(|(a, slope)| (a.left.midpoint(a.right) - cx, a.top.midpoint(a.bottom) - cy, *slope, a.right - a.left))
             .collect();
-        let bent = bend(&slopes, cx * 2.0, cy * 2.0);
-        if let Some(bend) = bent {
-            picture = picture.unbend(bend);
+        let mut bent = bend(&slopes, (cx, cy), 0.006);
+        let turn = bent.map_or(0.0, |b| -b.slant[0]);
+        let edge = |x: fn(&Rect) -> f32, off: f32| {
+            let points: Vec<_> = found.iter().map(|(a, _)| (x(a) - cx, a.top.midpoint(a.bottom) - cy)).collect();
+            upright_edge(&points, cx * 2.0, cy * 2.0, turn, off)
+        };
+        let (lean, lean_by_x) = match (edge(|a| a.left, 0.05), edge(|a| a.right, 0.05)) {
+            (Some(a), Some(b)) if b.1 - a.1 > cx * 0.6 => {
+                let k = (b.0 - a.0) / (b.1 - a.1);
+                (a.0 - k * a.1, k)
+            }
+            // One edge alone that contradicts the rows is a line through indents: the true one is closer to them.
+            (Some(a), None) | (None, Some(a)) if (a.0 - turn).abs() > 0.03 => {
+                (edge(|a| a.left, 0.025).or_else(|| edge(|a| a.right, 0.025)).map_or(turn, |n| n.0), 0.0)
+            }
+            (Some(a), _) | (None, Some(a)) => (a.0, 0.0),
+            // A sheet that only lies askew.
+            _ => (turn, 0.0),
+        };
+        // The boxes know only how a whole line lies. How it curves is seen in the levelled picture.
+        for _ in 0..2 {
+            let first = bent.unwrap_or(Bend::flat((cx, cy)));
+            let level = if bent.is_some() { picture.unbend(first) } else { picture.clone() };
+            let mut more = curves(&level, &found.iter().map(|(a, slope)| first.moved(a, *slope)).collect::<Vec<_>>());
+            more.extend(strokes(&level));
+            let Some(more) = bend(&more, (cx, cy), 0.0015) else { break };
+            bent = Some(Bend { slant: std::array::from_fn(|i| first.slant[i] + more.slant[i]), ..first });
         }
-        let ruled = rulings(&mut picture);
-        if bent.is_some() || !ruled.is_empty() {
-            found = self.find(&picture)?;
+        // Borders of a table show what is upright better than the ends of rows.
+        let flat = bent.map(|b| picture.unbend(b));
+        let (lean, lean_by_x) = upright_strokes(flat.as_ref().unwrap_or(&picture)).unwrap_or((lean, lean_by_x));
+        if bent.is_some() || lean.abs() + lean_by_x.abs() * cx > 0.003 {
+            let bend = bent.get_or_insert(Bend::flat((cx, cy)));
+            (bend.lean, bend.lean_by_x) = (lean, lean_by_x);
+            picture = picture.unbend(*bend);
+        }
+        let (seen, glyphs, sure) = self.see(&picture, scale)?;
+        (page.width, page.height) = (seen.width, seen.height);
+        page.glyphs = glyphs;
+        page.lines = seen.rules.clone();
+        page.turned.clear();
+        page.images.clear();
+        page.quality = Quality::Seen;
+        page.blocks = Some(scan_page::page(seen));
+        Some(sure)
+    }
+
+    /// Reads the pictures with text on an otherwise ordinary page: a scan or a screenshot put into a document.
+    /// The answer is how sure the worst reading is; the page keeps it for each picture.
+    pub fn read_pictures(&mut self, page: &mut Page) -> Option<f32> {
+        page.read_pictures(|picture, place| self.picture_blocks(picture, place))
+    }
+
+    /// The text of a picture that lies at `place` of an otherwise ordinary page, as blocks for a text area as wide as
+    /// the picture. `None`: it is a photo, a logo, or nothing could be read, so the picture itself must stay.
+    pub(crate) fn picture_blocks(&mut self, picture: &Picture, place: &Rect) -> Option<(Vec<Block>, f32)> {
+        let scale = picture.width as f32 / (place.right - place.left).max(1.0);
+        // The rest counts in dots of a page, so the picture is brought to the size it has there.
+        let fitting = ((scale / SCALE - 1.0).abs() > 0.1).then(|| {
+            let side = |v: f32| ((v * SCALE) as usize).clamp(8, 5000);
+            picture.resized(side(place.right - place.left), side(place.bottom - place.top))
+        });
+        let picture = fitting.as_ref().unwrap_or(picture);
+        let scale = picture.width as f32 / (place.right - place.left).max(1.0);
+        let (seen, _, sure) = self.see(picture, scale)?;
+        if sure < 0.8 { None } else { Some((scan_page::inset(seen, place)?, sure)) }
+    }
+
+    /// Everything on a straight sheet: rows of text, tables, rules, and pictures of what is not text.
+    fn see(&mut self, picture: &Picture, scale: f32) -> Option<(Seen, Vec<Glyph>, f32)> {
+        let regions = self.regions.as_mut().and_then(|m| scan_regions::find(m, picture)).unwrap_or_default();
+        let known: Vec<Rect> = regions.iter().map(|r| r.1).collect();
+        let even = scan_ink::without_fold(picture);
+        let picture = even.as_ref().unwrap_or(picture);
+        let (fills, flat) = scan_ink::fills(picture, &known, scale);
+        let picture = flat.as_ref().unwrap_or(picture);
+        let (light, paint) = (Light::of(picture), Paint::of(picture));
+        let mut all = scan_ink::rules(picture, &light, &paint, scale);
+        // The border of a painted cell is lost in its paint.
+        let drawn = all.clone();
+        let edges: Vec<scan_ink::Rule> = fills.iter().flat_map(|f| f.edges(scale)).collect();
+        all.extend(edges.iter().copied());
+        // The top and the bottom of a round stamp are nearly straight.
+        all.retain(|r| {
+            let (x, y) = (r.left.midpoint(r.right) as f32, r.top.midpoint(r.bottom) as f32);
+            !regions.iter().any(|(kind, s)| {
+                let high = s.bottom - s.top;
+                let edge = (y - s.top).min(s.bottom - y).abs() < high * 0.12;
+                let short = ((r.right - r.left) as f32) < (s.right - s.left) * 0.6;
+                let inside = x > s.left && x < s.right && y > s.top - 3.0 && y < s.bottom + 3.0;
+                *kind == Kind::Seal && short && inside && (edge || !r.flat)
+            })
+        });
+        let points = |r: &scan_ink::Rule| {
+            let (x, y) = (r.left.midpoint(r.right) as f32 / scale, r.top.midpoint(r.bottom) as f32 / scale);
+            let end = |v: usize| v as f32 / scale;
+            if r.flat {
+                Rect { left: end(r.left), right: end(r.right), top: y, bottom: y }
+            } else {
+                Rect { left: x, right: x, top: end(r.top), bottom: end(r.bottom) }
+            }
+        };
+        let sheet = (picture.width as f32 / scale, picture.height as f32 / scale);
+        let drawn: Vec<Rect> = drawn.iter().filter(|r| r.flat).map(points).collect();
+        let (grids, mut rules) = scan_page::grids(&all.iter().map(points).collect::<Vec<_>>(), sheet);
+        // The end of the paint that is no border of a cell is not a line either, unless a line is drawn there.
+        rules.retain(|l| {
+            let along = |e: &Rect| (e.top - l.top).abs() < 1.5 && e.left < l.right && e.right > l.left;
+            let painted = edges.iter().filter(|e| e.flat).map(points).any(|e| along(&e));
+            !painted || drawn.iter().any(along)
+        });
+        // Only real rules are wiped off; a stroke that nobody claimed may be a part of a stamp.
+        let real: Vec<scan_ink::Rule> = all
+            .into_iter()
+            .filter(|r| {
+                let p = points(r);
+                let near = |l: &Rect| {
+                    (l.top == l.bottom) == r.flat
+                        && p.left >= l.left - 3.0
+                        && p.right <= l.right + 3.0
+                        && p.top >= l.top - 3.0
+                        && p.bottom <= l.bottom + 3.0
+                };
+                rules.iter().chain(grids.iter().flat_map(|g| &g.lines)).any(near)
+            })
+            .collect();
+        let mut bare = picture.clone();
+        scan_ink::erase(&mut bare, &paint, &real);
+        let (black, coloured) = paint.without(&bare);
+        // Print is read without the stamps that lie over it, then coloured print is added.
+        let mut areas: Vec<(Rect, bool)> = self.areas(&black, &grids, scale)?.into_iter().map(|a| (a, false)).collect();
+        // What a coloured pen leaves behind is not print.
+        areas.retain(|(a, _)| share(&coloured, picture.width, a) < 0.6 * ink(&light, &bare, a));
+        if coloured.iter().filter(|c| **c).count() * 4000 > coloured.len() {
+            for a in self.areas(&bare, &grids, scale)? {
+                let own = share(&coloured, picture.width, &a);
+                let known = areas.iter().any(|(b, _)| overlap(&a, b) > 0.3);
+                if own > 0.02 && !known {
+                    areas.push((a, true));
+                }
+            }
+        }
+        // The other side of thin paper shows through: such rows are much paler than the rest.
+        let strength = |a: &Rect, own: bool| depth(&light, if own { &bare } else { &black }, a);
+        let mut usual: Vec<f32> = areas.iter().map(|(a, own)| strength(a, *own)).collect();
+        usual.sort_by(f32::total_cmp);
+        let usual = usual.get(usual.len() * 2 / 3).copied().unwrap_or(0.0);
+        areas.retain(|(a, own)| strength(a, *own) > 0.4 * usual);
+        // The finder misses a single digit in a cell, and a dash that means «nothing».
+        let mut dashes: Vec<Rect> = Vec::new();
+        for cell in grids.iter().flat_map(scan_page::Grid::cells) {
+            let [left, top, right, bottom] = [cell.left, cell.top, cell.right, cell.bottom].map(|v| v * scale);
+            let cell = Rect { left: left + 5.0, top: top + 5.0, right: right - 5.0, bottom: bottom - 5.0 };
+            let used =
+                |a: &Rect| a.left < cell.right && a.right > cell.left && a.top < cell.bottom && a.bottom > cell.top;
+            if !areas.iter().any(|a| used(&a.0))
+                && let Some((a, dash)) = lonely(&light, &black, &cell, scale)
+            {
+                if dash {
+                    dashes.push(a);
+                }
+                areas.push((a, false));
+            }
         }
         let mut read = Vec::new();
-        for (area, _) in found {
-            read.push((area, self.row(&picture, &area)?));
+        for (area, own) in areas {
+            let sheet = if own { &bare } else { &black };
+            if dashes.contains(&area) {
+                let letters = || vec![Letter { ch: '-', sure: 1.0, at: 0.5 }];
+                let line = Line { letters: letters(), trust: 1.0, cyrillic: letters(), foreign: false, split: vec![] };
+                read.push((area, own, line));
+                continue;
+            }
+            let pen = own || slanted(sheet, &area, 150.0);
+            let mut line = self.row(sheet, &area, pen)?;
+            if line.trust < SURE && line.letters.len() < 3 {
+                // One letter is read better with some paper around it.
+                let more = 0.6 * (area.bottom - area.top);
+                let (left, right) = ((area.left - more).max(0.0), (area.right + more).min(sheet.width as f32));
+                let other = self.row(sheet, &Rect { left, right, ..area }, pen)?;
+                if other.trust > line.trust && other.letters.len() == line.letters.len() {
+                    let at =
+                        |v: f32| ((left + v * (right - left) - area.left) / (area.right - area.left)).clamp(0.0, 1.0);
+                    line = other;
+                    line.letters.iter_mut().chain(&mut line.cyrillic).for_each(|l| l.at = at(l.at));
+                }
+            }
+            read.push((area, own, line));
         }
+        let within = |a: &Rect, r: &Rect| {
+            let (x, y) = (a.left.midpoint(a.right), a.top.midpoint(a.bottom));
+            let wide = a.right - a.left < 1.05 * (r.right - r.left);
+            wide && x > r.left && x < r.right && y > r.top && y < r.bottom
+        };
+        // A picture full of clear text is not a picture.
+        let regions: Vec<(Kind, Rect)> = regions
+            .into_iter()
+            .filter(|(kind, r)| {
+                let clear = read.iter().filter(|(a, _, l)| within(a, r) && l.trust > 0.95 && l.letters.len() > 6);
+                *kind == Kind::Seal || clear.count() < 5
+            })
+            .collect();
         // Confidently read lines decide which alphabet the page is in.
         let firm = |f: fn(char) -> bool| {
-            read.iter().filter(|r| r.1.trust > CLEAR).flat_map(|r| &r.1.letters).filter(|l| f(l.ch)).count()
+            read.iter().filter(|r| r.2.trust > CLEAR).flat_map(|r| &r.2.letters).filter(|l| f(l.ch)).count()
         };
         let russian = firm(cyrillic) > 3 * firm(|c| c.is_ascii_alphabetic());
-        let mut rows = Vec::new();
+        let mut out = Seen {
+            width: picture.width as f32 / scale,
+            height: picture.height as f32 / scale,
+            rows: Vec::new(),
+            grids,
+            rules,
+            cuts: Vec::new(),
+        };
+        let (mut glyphs, mut taken) = (Vec::new(), Vec::new());
+        let mut whole: Vec<Rect> = regions.iter().map(|r| r.1).collect();
+        let has_colour = |r: &Rect| share(&coloured, picture.width, r) > 0.25 * ink(&light, &bare, r);
+        let mut heights: Vec<f32> = read.iter().map(|r| r.0.bottom - r.0.top).collect();
+        heights.sort_by(f32::total_cmp);
+        let usual_high = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
         let (mut sure, mut count, mut doubt) = (0.0, 0usize, false);
-        for (area, mut line) in read {
+        for (area, own, mut line) in read {
             let latin = line.letters.iter().any(|l| l.ch.is_ascii_alphabetic());
             if russian && latin && line.trust < CLEAR && !line.foreign {
                 line.letters = line.cyrillic;
             }
+            tidy(&mut line.letters);
             let shown = line.letters.iter().filter(|l| l.ch != ' ').count();
+            if shown == 0 {
+                continue;
+            }
+            let color = if own { paint.ink(&bare, &light, &area) } else { None };
+            // Pens and stamps are blue or violet.
+            let pen = own && color.is_none_or(|c| c[2] > c[0].saturating_add(12));
+            // Letters of a stamp belong to its picture. Black print under a coloured stamp is still print. In a black
+            // and white scan the letters of a stamp are capitals, and a row under it counts when it is certain.
+            let clear = line.trust > 0.93
+                && line.split.is_empty()
+                && shown > 4
+                && area.bottom - area.top > 0.75 * usual_high
+                && line.letters.iter().any(|l| l.ch.is_lowercase() || l.ch.is_ascii_digit());
+            let stamped = regions.iter().any(|(kind, r)| {
+                within(&area, r)
+                    && !(*kind == Kind::Seal && !own && line.trust > 0.82 && has_colour(r))
+                    && !(*kind == Kind::Seal && clear)
+            });
+            // Handwriting is one picture when a part of it is in doubt; in print only the word is.
+            let lost: f32 = line.split.iter().map(|s| s.1 - s.0 + 0.02).sum();
+            let hand = pen || slanted(if own { &bare } else { &black }, &area, 150.0);
+            let doubted = hand && lost > if pen { 0.0 } else { 0.3 };
+            doubt |= !line.split.is_empty();
+            // A dash in a cell of a table means «nothing».
+            let dash = line.trust > 0.85
+                && matches!(&line.letters[..], [l] if "-–—".contains(l.ch))
+                && out
+                    .grids
+                    .iter()
+                    .any(|g| g.holds(area.left.midpoint(area.right) / scale, area.top.midpoint(area.bottom) / scale));
+            if dash && !stamped {
+                let (x0, x1, y) = (area.left / scale, area.right / scale, area.top.midpoint(area.bottom) / scale);
+                let size = (usual_high / scale * 0.75).clamp(6.0, 14.0);
+                let middle = x0.midpoint(x1);
+                let half = (0.17 * size).min((x1 - x0) / 2.0);
+                let ink = 0.02 * size * size;
+                let word = scan_page::Word { text: "-".into(), left: middle - half, right: middle + half, ink };
+                let base = y + 0.25 * size;
+                out.rows.push(scan_page::Row {
+                    words: vec![word],
+                    base,
+                    size,
+                    italic: false,
+                    color: None,
+                    soiled: false,
+                });
+                taken.push((area, own));
+                continue;
+            }
+            // There is text here, and it could not be read.
+            doubt |= !stamped && !hand && nonsense(&line.letters);
+            if stamped || doubted || !printed(&line.letters, line.trust, pen) {
+                // Handwriting, a stamp, dirt: a picture says more than guessed letters.
+                whole.push(area);
+                continue;
+            }
             sure += line.trust * shown as f32;
             count += shown;
-            if shown > 0 {
-                doubt |= line.letters.split(|l| l.ch == ' ').any(shaky);
-                let mut row = place(&picture, &area, line.letters);
-                if russian {
-                    number_sign(&mut row.glyphs);
+            doubt |= line.letters.split(|l| l.ch == ' ').any(shaky);
+            let sheet = if own { &bare } else { &black };
+            let mut row = place(sheet, &area, line.letters, scale);
+            if russian {
+                number_sign(&mut row.glyphs);
+            }
+            doubt |= suspicious(&row.glyphs);
+            if row.glyphs.is_empty() {
+                continue;
+            }
+            let mut found = words(sheet, &area, &row, color, scale);
+            // What is left of a pen beside the print looks like digits.
+            let dyed = |w: &scan_page::Word| {
+                let own = Rect { left: w.left * scale, right: w.right * scale, ..area };
+                share(&coloured, picture.width, &own) / ink(&light, &bare, &own).max(0.001)
+            };
+            let seal = regions.iter().any(|(kind, r)| *kind == Kind::Seal && overlap(&area, r) > 0.0);
+            if fills.iter().any(|f| f.dark() && f.share(&area) > 0.6) {
+                found.color = Some([255; 3]);
+            }
+            found.soiled = !own && (seal || share(&coloured, picture.width, &area) > 0.02);
+            let width = area.right - area.left;
+            let split = |w: &scan_page::Word| {
+                let at = |v: f32| (v * scale - area.left) / width;
+                line.split.iter().any(|s| s.0 < at(w.right) && s.1 > at(w.left))
+            };
+            let first = found.words.first().map(|w| w.left);
+            let tick = |w: &scan_page::Word| {
+                let own = Rect { left: w.left * scale, right: w.right * scale, ..area };
+                Some(w.left) == first && w.text.chars().count() < 3 && frame(&light, sheet, &own)
+            };
+            // A full stop as wide and high as a letter holds a letter that the reader dropped.
+            let swallowed = |w: &scan_page::Word| {
+                let own = Rect { left: w.left * scale, right: w.right * scale, ..area };
+                w.text.chars().all(|c| ".,·•".contains(c)) && missed(&light, sheet, &own, row.size * scale)
+            };
+            let print = |w: &scan_page::Word| {
+                !split(w) && !tick(w) && !swallowed(w) && (own || seal || w.text.chars().count() > 4 || dyed(w) < 0.45)
+            };
+            let mut good: Vec<bool> = found.words.iter().map(print).collect();
+            // A number stays whole: «1 318», a phone. So does a s p a c e d word.
+            let one = |a: &scan_page::Word, b: &scan_page::Word| {
+                let number = |w: &scan_page::Word| {
+                    w.text.contains(|c: char| c.is_ascii_digit()) && !w.text.contains(char::is_alphabetic)
+                };
+                let letter = |w: &scan_page::Word| w.text.chars().count() == 1 && w.text.contains(char::is_alphabetic);
+                b.left - a.right < 0.7 * row.size && number(a) && number(b)
+                    || b.left - a.right < 1.2 * row.size && letter(a) && letter(b)
+            };
+            let mut from = 0;
+            for near in found.words.chunk_by(one) {
+                let own = &mut good[from..from + near.len()];
+                let all = own.iter().all(|g| *g);
+                own.fill(all);
+                from += near.len();
+            }
+            let more = row.size * scale;
+            // Beside a picture the box of a word is narrow, otherwise it would take a part of the picture.
+            let place = |left: f32, right: f32, ends: (bool, bool)| Rect {
+                left: left * scale - if ends.0 { 0.3 } else { 0.08 } * more,
+                right: right * scale + if ends.1 { 0.3 } else { 0.08 } * more,
+                top: area.top - 0.12 * more,
+                bottom: area.bottom + 0.12 * more,
+            };
+            // A word that is not text becomes a picture. So does everything in the row that gave no letters: a box
+            // with a tick, dots, a sign.
+            let mut from = 0;
+            for near in good.chunk_by(|a, b| a == b) {
+                let (first, last) = (&found.words[from], &found.words[from + near.len() - 1]);
+                if !near[0] {
+                    whole.push(Rect { left: first.left * scale - 2.0, right: last.right * scale + 2.0, ..area });
                 }
-                doubt |= suspicious(&row.glyphs);
-                rows.push(row);
+                from += near.len();
+            }
+            // Ink between the words is a letter that the reader dropped: it must not vanish.
+            let mut pictures: Vec<(f32, f32)> = Vec::new();
+            let ends = (area.left / scale, area.right / scale);
+            let lefts = std::iter::once(ends.0).chain(found.words.iter().map(|w| w.right));
+            let rights = found.words.iter().map(|w| w.left).chain([ends.1]);
+            for (from, to) in lefts.zip(rights) {
+                let gap = Rect { left: from * scale + 0.08 * more, right: to * scale - 0.08 * more, ..area };
+                if gap.right - gap.left > 0.3 * more && missed(&light, sheet, &gap, more) {
+                    whole.push(gap);
+                    pictures.push((from + 0.01, to - 0.01));
+                    doubt = true;
+                }
+            }
+            pictures.extend(found.words.iter().zip(&good).filter(|w| !w.1).map(|w| (w.0.left, w.0.right)));
+            let mut keep = good.iter();
+            found.words.retain(|_| keep.next().copied().unwrap_or(true));
+            glyphs.extend(
+                row.glyphs
+                    .iter()
+                    .filter(|g| {
+                        let middle = g.left.midpoint(g.right);
+                        found.words.iter().any(|w| w.left <= middle && w.right >= middle)
+                    })
+                    .cloned(),
+            );
+            let apart = |a: &scan_page::Word, b: &scan_page::Word| {
+                b.left - a.right > 1.5 * row.size || pictures.iter().any(|p| p.0 > a.left && p.1 < b.right)
+            };
+            for near in found.words.chunk_by(|a, b| !apart(a, b)) {
+                let (left, right) = (near[0].left, near[near.len() - 1].right);
+                let free = |from: f32, to: f32| !pictures.iter().any(|p| p.1 > from && p.0 < to);
+                let ends = (free(left - row.size, left), free(right, right + row.size));
+                taken.push((place(left, right, ends), own));
+            }
+            if !found.words.is_empty() {
+                out.rows.push(found);
             }
         }
-        page.width = picture.width as f32 / SCALE;
-        page.height = picture.height as f32 / SCALE;
-        page.glyphs = even(rows);
-        page.lines = ruled;
-        page.turned.clear();
-        page.images.clear();
-        page.quality = Quality::Seen;
+        let rest = Rest {
+            picture: &bare,
+            light: &light,
+            paint: &paint,
+            coloured: &coloured,
+            read: &taken,
+            whole: &whole,
+            scale,
+        };
+        out.cuts = rest.cuts();
+        // White letters stay white only where their ground is painted again.
+        for r in &mut out.rows {
+            let (x, y) = (r.words[0].left + 1.0, r.base - 0.3 * r.size);
+            if r.color == Some([255; 3]) && !out.grids.iter().any(|g| g.holds(x, y)) {
+                r.color = None;
+            }
+        }
+        for g in &mut out.grids {
+            let shade = |cell: Rect| {
+                let [left, top, right, bottom] = [cell.left, cell.top, cell.right, cell.bottom].map(|v| v * scale);
+                let area = Rect { left, top, right, bottom };
+                let own = fills.iter().find(|f| f.share(&area) > 0.55)?;
+                Some([2, 1, 0].map(|c| own.colour[c] as u8))
+            };
+            // Crumbs along the edges of a painted cell are not a picture.
+            out.cuts.retain(|c| {
+                let Place::OnPage { left, top, .. } = c.place else { return true };
+                let wide = Rect {
+                    left: (left - 3.0) * scale,
+                    top: (top - 3.0) * scale,
+                    right: (left + c.width + 3.0) * scale,
+                    bottom: (top + c.height + 3.0) * scale,
+                };
+                let (short, long) = (c.width.min(c.height), c.width.max(c.height));
+                !(fills.iter().any(|f| f.share(&wide) > 0.2) && (short < 5.0 && long > 12.0 || long < 6.0))
+            });
+            // A painted cell hides the picture that lies behind the text: the picture matters more.
+            let hides = |cell: &Rect| {
+                out.cuts.iter().any(|c| {
+                    let Place::OnPage { left, top, .. } = c.place else { return false };
+                    left < cell.right - 1.0
+                        && left + c.width > cell.left + 1.0
+                        && top < cell.bottom - 1.0
+                        && top + c.height > cell.top + 1.0
+                })
+            };
+            g.shades = g.cells().into_iter().map(|c| if hides(&c) { None } else { shade(c) }).collect();
+            let plain: Vec<Rect> =
+                g.cells().into_iter().zip(&g.shades).filter(|c| c.1.is_none()).map(|c| c.0).collect();
+            for r in out.rows.iter_mut().filter(|r| r.color == Some([255; 3])) {
+                let (x, y) = (r.words[0].left + 1.0, r.base - 0.3 * r.size);
+                if plain.iter().any(|c| x > c.left && x < c.right && y > c.top && y < c.bottom) {
+                    r.color = None;
+                }
+            }
+        }
         let mean = if count == 0 { 0.0 } else { sure / count as f32 };
         // One wrong digit does not lower the average of a page, yet a person must hear about it.
-        Some(if doubt { mean.min(CLEAR - 0.01) } else { mean })
+        Some((out, glyphs, if doubt { mean.min(CLEAR - 0.01) } else { mean }))
+    }
+
+    /// Boxes of rows, one row in each: not across the border of a cell, not two rows at once, nothing twice.
+    fn areas(&mut self, picture: &Picture, grids: &[Grid], scale: f32) -> Option<Vec<Rect>> {
+        let found: Vec<Rect> = self.find(picture)?.into_iter().map(|f| f.0).collect();
+        let mut heights: Vec<f32> = found.iter().map(|f| f.bottom - f.top).collect();
+        heights.sort_by(f32::total_cmp);
+        let usual = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
+        let mut out: Vec<Rect> = Vec::new();
+        for f in beside(picture, folded(picture, found), scale) {
+            for part in split_rows(picture, f, usual) {
+                out.extend(split_cells(part, grids, scale));
+            }
+        }
+        // Boxes are drawn with a margin: neighbours share the space between them.
+        for i in 0..out.len() {
+            for j in 0..out.len() {
+                let (a, b) = (out[i], out[j]);
+                let across = a.right.min(b.right) - a.left.max(b.left);
+                let shared = a.bottom - b.top;
+                let low = (a.bottom - a.top).min(b.bottom - b.top);
+                if i != j && across > 4.0 && a.top < b.top && a.bottom < b.bottom && shared > 0.0 && shared < 0.45 * low
+                {
+                    out[i].bottom = a.bottom - shared / 2.0;
+                    out[j].top = b.top + shared / 2.0;
+                }
+            }
+        }
+        let size = |r: &Rect| (r.right - r.left) * (r.bottom - r.top);
+        out.sort_by(|a, b| size(b).total_cmp(&size(a)));
+        let mut kept: Vec<Rect> = Vec::new();
+        for r in out {
+            if !kept.iter().any(|k| overlap(&r, k) > 0.6) {
+                kept.push(r);
+            }
+        }
+        Some(kept)
     }
 
     /// The sheet may have been placed sideways or upside down.
-    fn upright(&mut self, picture: &Picture) -> Option<Picture> {
-        // Slanted lines are illegible too, so every position is judged after levelling.
-        let level = |p: &Picture| {
-            let slope = tilt(p);
-            if slope.abs() > 0.0005 { p.level(slope) } else { p.clone() }
-        };
-        let straight = level(picture);
-        let first = self.legible(&straight)?;
-        if first > 0.85 {
-            return Some(straight);
+    /// Returns it upright, with the boxes of its lines.
+    fn upright(&mut self, picture: &Picture) -> Option<(Picture, Vec<(Rect, f32)>)> {
+        let mut best = self.levelled(picture)?;
+        if best.0 > 0.975 || self.as_given {
+            return Some((best.1, best.2));
         }
-        let mut best = (first, straight);
+        let mut from = 0;
         let mut turned = picture.clone();
-        for _ in 0..3 {
+        for turn in 1..=3 {
             turned = turned.quarter();
-            let straight = level(&turned);
-            let score = self.legible(&straight)?;
-            // A sheet without legible text is left as is.
-            if score > best.0 + 0.1 {
-                best = (score, straight);
+            let next = self.levelled(&turned)?;
+            // A sheet without legible text is left as is. Rows upside down are read with some confidence too.
+            if next.0 > best.0 + if turn - from == 2 { 0.03 } else { 0.1 } {
+                (best, from) = (next, turn);
             }
         }
-        Some(best.1)
+        Some((best.1, best.2))
     }
 
-    /// How confidently the longest lines are read.
-    fn legible(&mut self, picture: &Picture) -> Option<f32> {
-        let mut found: Vec<Rect> = self.find(picture)?.into_iter().map(|f| f.0).collect();
-        found.sort_by(|a, b| (b.right - b.left).total_cmp(&(a.right - a.left)));
-        // Text lying on its side gives tall narrow boxes.
-        let tall = found.iter().filter(|f| f.bottom - f.top > 1.5 * (f.right - f.left)).count();
-        if tall * 2 > found.len() {
-            return Some(0.0);
+    /// How legible the sheet is after levelling: slanted lines are illegible in any position.
+    fn levelled(&mut self, picture: &Picture) -> Option<(f32, Picture, Vec<Found>)> {
+        let slope = tilt(picture);
+        let straight = if slope.abs() > 0.0005 { picture.level(slope) } else { picture.clone() };
+        let (score, found) = self.legible(&straight)?;
+        // The edges of a photographed sheet may have been taken for rows; the boxes of rows know better.
+        let long =
+            found.iter().filter(|(f, _)| f.right - f.left > 5.0 * (f.bottom - f.top) || f.right - f.left > 400.0);
+        let mut slopes: Vec<f32> = long.map(|f| f.1).collect();
+        slopes.sort_by(f32::total_cmp);
+        let left = slopes.get(slopes.len() / 2).copied().unwrap_or(0.0);
+        if score < 0.95 && slopes.len() > 3 && left.abs() > 0.02 {
+            let again = straight.level(left);
+            let (other, boxes) = self.legible(&again)?;
+            if other > score {
+                return Some((other, again, boxes));
+            }
         }
-        found.truncate(8);
-        let mut sum = 0.0;
+        Some((score, straight, found))
+    }
+
+    /// How confidently the clearest pieces of lines are read.
+    fn legible(&mut self, picture: &Picture) -> Option<(f32, Vec<(Rect, f32)>)> {
+        let all = self.find(picture)?;
+        if on_its_side(all.iter().map(|b| &b.0)) {
+            return Some((0.0, all));
+        }
+        // Long rows of a photo are bent, and nothing can be read in their boxes; a short piece is nearly straight.
+        let mut found: Vec<Rect> = all
+            .iter()
+            .map(|(f, slope)| {
+                let (all, wide) = (f.bottom - f.top, f.right - f.left);
+                // The box of a slanted row is much higher than the row.
+                let high = (all - slope.abs() * wide).max(0.3 * all);
+                // A whole row tells more: upside down a short piece looks like letters too.
+                let long = (0.35 / slope.abs().max(0.001)).clamp(8.0, 60.0);
+                if wide < 1.1 * long * high {
+                    return *f;
+                }
+                let (x, y) = (f.left.midpoint(f.right), f.top.midpoint(f.bottom));
+                let half = (0.5 + 0.5 * long * slope.abs()) * high;
+                let side = 0.5 * long * high;
+                Rect { left: x - side, right: x + side, top: y - half, bottom: y + half }
+            })
+            .filter(|f| f.right - f.left > 3.0 * (f.bottom - f.top))
+            .collect();
+        let mut heights: Vec<f32> = found.iter().map(|f| f.bottom - f.top).collect();
+        heights.sort_by(f32::total_cmp);
+        let usual = heights.get(heights.len() / 2).copied().unwrap_or(1.0);
+        let unlike = |f: &Rect| ((f.bottom - f.top) / usual).ln().abs();
+        found.sort_by(|a, b| unlike(a).total_cmp(&unlike(b)));
+        // Among rows of the usual height the long ones tell which way is up: cells of a table are read both ways.
+        let alike = found.iter().filter(|f| unlike(f) < 0.35).count();
+        found.truncate(alike.max(12));
+        let long = |f: &Rect| (f.right - f.left) / (f.bottom - f.top);
+        found.sort_by(|a, b| long(b).total_cmp(&long(a)));
+        found.truncate(12);
+        let mut sure = Vec::new();
         for f in &found {
-            sum += self.letters.spell(picture, f)?.1;
+            let (letters, trust) = self.letters.spell(picture, f)?;
+            // Rows upside down are read too, even surely, but only a few letters of them.
+            let usual = 1.6 * (f.right - f.left) / (f.bottom - f.top);
+            let whole = (letters.len() as f32 / usual).min(1.0);
+            let score = if printed(&letters, trust, false) { trust * whole } else { 0.7 * trust * whole };
+            sure.push((score, usual));
         }
-        Some(if found.is_empty() { 1.0 } else { sum / found.len() as f32 })
+        Some((weighed(sure), all))
     }
 
     /// Boxes of the lines and the slant of each.
@@ -514,6 +1292,7 @@ impl Eyes {
             input.extend(points.iter().map(|p| (p[c] / 255.0 - mean) / spread));
         }
         let tensor = Tensor::from_array(([1, 3, h, w], input)).ok()?;
+        speed::step();
         let out = self.lines.run(ort::inputs![tensor]).ok()?;
         let (_, map) = out[0].try_extract_tensor::<f32>().ok()?;
         if map.len() != w * h {
@@ -524,9 +1303,50 @@ impl Eyes {
     }
 
     /// A whole line: the second model reads Latin and long numbers.
-    fn row(&mut self, picture: &Picture, area: &Rect) -> Option<Line> {
-        let odds = self.letters.odds(picture, area, 1.0)?;
-        let (mut letters, trust) = self.letters.decode(&odds, |_| true)?;
+    fn row(&mut self, picture: &Picture, area: &Rect, pen: bool) -> Option<Line> {
+        let mut odds = self.letters.odds(picture, area, 1.0)?;
+        let (mut letters, mut trust) = self.letters.decode(&odds, |_| true)?;
+        let slip = |letters: &[Letter]| letters.iter().any(|l| l.ch.is_alphanumeric() && l.sure < 0.55);
+        // A wrong digit looks as good as a right one, so a second reader sees all numbers and all handwriting. Where
+        // two readers differ the third decides, and without a majority the word is in doubt.
+        let digits = |letters: &[Letter]| letters.iter().any(|l| l.ch.is_ascii_digit());
+        let mut old = None;
+        let capitals = |letters: &[Letter]| {
+            letters.iter().any(|l| l.ch.is_uppercase()) && !letters.iter().any(|l| l.ch.is_lowercase())
+        };
+        if digits(&letters)
+            && let Some(witness) = &mut self.witness
+        {
+            old = Some(witness.spell(picture, area)?.0);
+        }
+        let mut split = old.as_ref().map(|o| differences(&letters, o, false)).unwrap_or_default();
+        if (trust < SURE || pen || slip(&letters) || !split.is_empty())
+            && let Some(careful) = &mut self.careful
+        {
+            let second = careful.odds(picture, area, 1.0)?;
+            let (other, sure) = careful.decode(&second, |_| true)?;
+            let against = |a: &[Letter]| old.as_ref().map(|o| differences(a, o, false));
+            let known = |a: &[Letter]| against(a).is_some_and(|d| d.is_empty());
+            let better = !other.is_empty() && !known(&letters) && (known(&other) || sure > trust - 0.02);
+            let (mine, theirs) = if better { (other, letters) } else { (letters, other) };
+            if better {
+                (odds, trust) = (second, sure);
+            }
+            split = differences(&mine, &theirs, pen);
+            if !pen && let Some(others) = against(&mine) {
+                split.retain(|s| others.iter().any(|o| o.0 < s.1 && o.1 > s.0));
+            }
+            letters = mine;
+        }
+        // Narrow letters stick to their neighbours in bold capitals: «РШЕННЯ». Stretched, they come apart.
+        if !pen && capitals(&letters) && letters.len() < 40 {
+            let wide = self.letters.odds(picture, area, 1.3)?;
+            let (other, sure) = self.letters.decode(&wide, |_| true)?;
+            if sure > 0.85 && only_narrow(&letters, &other) {
+                (letters, odds, trust) = (other, wide, sure.max(trust));
+                split.clear();
+            }
+        }
         let (own, _) = self.letters.decode(&odds, |c| !c.is_alphabetic() || cyrillic(c))?;
         let count = |f: fn(char) -> bool| letters.iter().filter(|l| f(l.ch)).count();
         let (latin, all) = (count(|c| c.is_ascii_alphabetic()), count(char::is_alphabetic));
@@ -534,7 +1354,7 @@ impl Eyes {
             let (other, sure) = self.latin.spell(picture, area)?;
             let whole = other.len() * 10 >= letters.len() * 8;
             let (letters, trust) = if whole && sure > trust - 0.05 { (other, sure) } else { (letters, trust) };
-            return Some(Line { letters, trust, cyrillic: own, foreign: false });
+            return Some(Line { letters, trust, cyrillic: own, foreign: false, split });
         }
         let mut foreign = false;
         let width = area.right - area.left;
@@ -591,7 +1411,7 @@ impl Eyes {
             }
             to = from.saturating_sub(1);
         }
-        Some(Line { letters, trust, cyrillic: own, foreign })
+        Some(Line { letters, trust, cyrillic: own, foreign, split })
     }
 }
 
@@ -610,12 +1430,19 @@ impl Reader {
         let ratio = (area.right - area.left) / (area.bottom - area.top).max(1.0);
         let w = (48.0 * ratio * stretch).round().clamp(16.0, 4000.0) as usize;
         let points = picture.part(area, w, 48);
-        let mut input = Vec::with_capacity(w * 48 * 3);
-        (0..3).for_each(|c| input.extend(points.iter().map(|p| p[c] / 127.5 - 1.0)));
-        let tensor = Tensor::from_array(([1, 3, 48, w], input)).ok()?;
+        let wide = if self.tail { (w * 2).max(640) } else { w };
+        let mut input = vec![0f32; wide * 48 * 3];
+        for (i, p) in points.iter().enumerate() {
+            (0..3).for_each(|c| input[(c * 48 + i / w) * wide + i % w] = p[c] / 127.5 - 1.0);
+        }
+        let tensor = Tensor::from_array(([1, 3, 48, wide], input)).ok()?;
+        speed::step();
         let out = self.model.run(ort::inputs![tensor]).ok()?;
         let (shape, odds) = out[0].try_extract_tensor::<f32>().ok()?;
-        (usize::try_from(*shape.last()?).ok()? == self.signs.len()).then(|| odds.to_vec())
+        let signs = self.signs.len();
+        // Only the part of the answer that is about the line itself.
+        let steps = (odds.len() / signs * w).div_ceil(wide);
+        (usize::try_from(*shape.last()?).ok()? == signs).then(|| odds[..steps * signs].to_vec())
     }
 
     fn decode(&self, odds: &[f32], allowed: impl Fn(char) -> bool) -> Option<(Vec<Letter>, f32)> {
@@ -716,77 +1543,412 @@ fn blobs(map: &[f32], w: usize, h: usize) -> Vec<Blob> {
     out
 }
 
-/// Finds the lines of tables and forms and erases them from the image so they are not read as letters.
-fn rulings(picture: &mut Picture) -> Vec<Rect> {
-    let (w, h) = (picture.width, picture.height);
-    let light = Light::of(picture);
-    let dark: Vec<bool> = (0..w * h).map(|i| light.dark(picture, i % w, i / w)).collect();
-    let across = runs(w, h, 80, |x, y| dark[y * w + x]);
-    let down: Vec<[usize; 4]> = runs(h, w, 45, |y, x| dark[y * w + x])
-        .into_iter()
-        .map(|[top, bottom, left, right]| [left, right, top, bottom])
-        // A vertical line without a horizontal one is a letter or the edge of the sheet.
-        .filter(|v| across.iter().any(|a| v[0] + 8 >= a[0] && v[1] <= a[1] + 8 && v[2] <= a[3] + 8 && v[3] + 8 >= a[2]))
-        .collect();
-    let mut out = Vec::new();
-    for (list, flat) in [(&across, true), (&down, false)] {
-        for &[left, right, top, bottom] in list {
-            for y in top.saturating_sub(1)..=(bottom + 1).min(h - 1) {
-                for x in left.saturating_sub(1)..=(right + 1).min(w - 1) {
-                    picture.data[(y * w + x) * 3..][..3].fill(light.paper(x, y) as u8);
-                }
+/// How much of the smaller box lies in the other one.
+fn overlap(a: &Rect, b: &Rect) -> f32 {
+    let (w, h) = (a.right.min(b.right) - a.left.max(b.left), a.bottom.min(b.bottom) - a.top.max(b.top));
+    let size = |r: &Rect| (r.right - r.left) * (r.bottom - r.top);
+    w.max(0.0) * h.max(0.0) / size(a).min(size(b)).max(1.0)
+}
+
+/// Is there a stroke as high as a letter in this place? `size` is that of the row, in pixels.
+fn missed(light: &Light, picture: &Picture, area: &Rect, size: f32) -> bool {
+    let xs = area.left.max(0.0) as usize..(area.right as usize).min(picture.width);
+    let ys = area.top.max(0.0) as usize..(area.bottom as usize).min(picture.height);
+    let rows: Vec<usize> = ys.map(|y| xs.clone().filter(|&x| light.dark(picture, x, y)).count()).collect();
+    // A row of ink from end to end is a rule, a low one the corner of a stamp or dust.
+    let wide = (0.7 * (area.right - area.left)).max(1.3 * size);
+    let run = rows.split(|n| *n < 2 || *n as f32 > wide).map(<[usize]>::len).max().unwrap_or(0);
+    run as f32 > 0.5 * size
+}
+
+/// Is this a small empty or ticked box? Readers take it for a letter.
+fn frame(light: &Light, picture: &Picture, area: &Rect) -> bool {
+    let (x0, x1) = (area.left.max(3.0) as usize - 3, (area.right as usize + 3).min(picture.width));
+    let (y0, y1) = (area.top.max(0.0) as usize, (area.bottom as usize).min(picture.height));
+    let rows: Vec<usize> = (y0..y1).map(|y| (x0..x1).filter(|&x| light.dark(picture, x, y)).count()).collect();
+    let columns: Vec<usize> = (x0..x1).map(|x| (y0..y1).filter(|&y| light.dark(picture, x, y)).count()).collect();
+    let ends = |v: &[usize]| Some((v.iter().position(|n| *n > 0)?, v.iter().rposition(|n| *n > 0)?));
+    let (Some((top, bottom)), Some((left, right))) = (ends(&rows), ends(&columns)) else { return false };
+    let (wide, high) = (right - left + 1, bottom - top + 1);
+    let full = |v: &[usize], from: usize, to: usize, whole: usize| {
+        let part = (to - from) / 4 + 1;
+        let side = |r: std::ops::Range<usize>| v[r].iter().max().is_some_and(|n| *n * 10 >= whole * 9);
+        side(from..from + part) && side(to + 1 - part..to + 1)
+    };
+    let square = wide >= 10 && wide * 4 > high * 3 && high * 4 > wide * 3;
+    // The corners of «В» are round.
+    let part = (wide / 8).max(2);
+    let corner = |x: usize, y: usize| {
+        let all = (y..y + part).flat_map(|y| (x..x + part).map(move |x| (x0 + x, y0 + y)));
+        all.filter(|&(x, y)| x < picture.width && y < picture.height && light.dark(picture, x, y)).count() * 2
+            > part * part
+    };
+    let (far, low) = (right + 1 - part.min(right), bottom + 1 - part.min(bottom));
+    let sharp = square && corner(left, top) && corner(far, top) && corner(left, low) && corner(far, low);
+    sharp && full(&rows, top, bottom, wide) && full(&columns, left, right, high)
+}
+
+fn share(marked: &[bool], width: usize, area: &Rect) -> f32 {
+    let height = marked.len() / width.max(1);
+    let (mut own, mut all) = (0.0, 1.0);
+    for y in area.top as usize..(area.bottom as usize).min(height) {
+        for x in area.left as usize..(area.right as usize).min(width) {
+            own += f32::from(marked[y * width + x]);
+            all += 1.0;
+        }
+    }
+    own / all
+}
+
+/// Slips of the readers that the letters around give away: «РАСЧёТ», «1;150.00».
+fn tidy(letters: &mut [Letter]) {
+    for i in 0..letters.len() {
+        let near = |n: Option<usize>| n.and_then(|n| letters.get(n)).map(|l| l.ch);
+        let (before, after) = (near(i.checked_sub(1)), near(Some(i + 1)));
+        let ch = letters[i].ch;
+        let capital = |c: Option<char>| c.is_some_and(char::is_uppercase);
+        if "ёїй".contains(ch) && capital(before) && !after.is_some_and(char::is_lowercase) && (capital(after) || i > 1)
+        {
+            letters[i].ch = ch.to_uppercase().next().unwrap_or(ch);
+        }
+        // «Ю. д.», «г. Б. Савчин»: initials are capitals.
+        let far = |n: usize| letters[i + 1..].iter().map(|l| l.ch).filter(|c| *c != ' ').nth(n);
+        let past = |n: usize| letters[..i].iter().rev().map(|l| l.ch).filter(|c| *c != ' ').nth(n);
+        let alone = !before.is_some_and(char::is_alphanumeric) && after == Some('.');
+        let next = capital(far(1)) && far(2) == Some('.');
+        let last =
+            past(0) == Some('.') && capital(past(1)) && past(2).is_none_or(|c| c.is_lowercase()) && far(1).is_none();
+        if ch.is_lowercase() && alone && (next || last) {
+            letters[i].ch = ch.to_uppercase().next().unwrap_or(ch);
+        }
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        if ch == ';' && digit(before) && digit(after) {
+            letters[i].ch = ',';
+        }
+    }
+}
+
+/// The box of the only thing that stands in an otherwise empty cell, when it is as large as a letter.
+fn lonely(light: &Light, picture: &Picture, cell: &Rect, scale: f32) -> Option<(Rect, bool)> {
+    let xs = cell.left.max(0.0) as usize..(cell.right.max(0.0) as usize).min(picture.width);
+    let ys = cell.top.max(0.0) as usize..(cell.bottom.max(0.0) as usize).min(picture.height);
+    let dark = |x: usize, y: usize| light.dark(picture, x, y);
+    // Dust is not wide enough to count.
+    let columns: Vec<usize> = xs.clone().filter(|&x| ys.clone().filter(|&y| dark(x, y)).count() > 3).collect();
+    if columns.is_empty() {
+        // A dash: low, wide and near the middle.
+        let columns: Vec<usize> = xs.filter(|&x| ys.clone().filter(|&y| dark(x, y)).count() > 1).collect();
+        let (left, right) = (*columns.first()? as f32, *columns.last()? as f32);
+        let y = ys.clone().find(|&y| dark(columns[columns.len() / 2], y))? as f32;
+        let (wide, half) = ((right - left) / scale, 6.0 * scale);
+        let inside = y - half > cell.top - 4.0 && y + half < cell.bottom + 4.0;
+        return ((2.0..12.0).contains(&wide) && columns.len() as f32 > 0.8 * (right - left) && inside)
+            .then_some((Rect { left: left - half, right: right + half, top: y - half, bottom: y + half }, true));
+    }
+    let (left, right) = (*columns.first()?, *columns.last()?);
+    let rows: Vec<usize> = ys.filter(|&y| (left..=right).filter(|&x| dark(x, y)).count() > 1).collect();
+    let (top, bottom) = (*rows.first()? as f32, *rows.last()? as f32);
+    let high = bottom - top;
+    let pad = 0.35 * high;
+    (4.0..18.0).contains(&(high / scale)).then(|| {
+        let own = Rect {
+            left: (left as f32 - pad).max(cell.left),
+            right: (right as f32 + pad).min(cell.right),
+            top: (top - pad).max(cell.top),
+            bottom: (bottom + pad).min(cell.bottom),
+        };
+        (own, false)
+    })
+}
+
+/// How dark the letters in the box are: 0 is paper, 1 is black.
+fn depth(light: &Light, picture: &Picture, area: &Rect) -> f32 {
+    let (ys, xs) = (
+        area.top as usize..(area.bottom as usize).min(picture.height),
+        area.left as usize..(area.right as usize).min(picture.width),
+    );
+    let mut all: Vec<f32> =
+        ys.flat_map(|y| xs.clone().map(move |x| (x, y))).map(|(x, y)| 1.0 - light.share(picture, x, y)).collect();
+    all.sort_by(f32::total_cmp);
+    all.get(all.len() * 97 / 100).copied().unwrap_or(0.0)
+}
+
+/// The share of dark points in the box.
+fn ink(light: &Light, picture: &Picture, area: &Rect) -> f32 {
+    let (mut own, mut all) = (0.0, 1.0);
+    for y in area.top as usize..(area.bottom as usize).min(picture.height) {
+        for x in area.left as usize..(area.right as usize).min(picture.width) {
+            own += f32::from(light.dark(picture, x, y));
+            all += 1.0;
+        }
+    }
+    own / all
+}
+
+/// Two columns of text may stand so close that the finder joins their rows: a free strip that runs down many rows
+/// parts them.
+fn beside(picture: &Picture, mut found: Vec<Rect>, scale: f32) -> Vec<Rect> {
+    let (width, height) = (picture.width, picture.height);
+    let (gap, step) = ((2.8 * scale) as usize, 2);
+    let from = width / 4;
+    let places = (width / 2).saturating_sub(gap) / step;
+    // For every place: where the free strip that is open now began.
+    let mut since = vec![0usize; places];
+    let mut strips: Vec<(usize, usize, usize)> = Vec::new();
+    let mut ink = vec![0u32; width + 1];
+    for y in 0..=height {
+        if y < height {
+            for x in 0..width {
+                ink[x + 1] = ink[x] + u32::from(picture.grey(x, y) < 150);
             }
-            let (x, y) = (left.midpoint(right) as f32 / SCALE, top.midpoint(bottom) as f32 / SCALE);
-            let end = |v: usize| v as f32 / SCALE;
-            out.push(if flat {
-                Rect { left: end(left), right: end(right), top: y, bottom: y }
+        }
+        for (i, since) in since.iter_mut().enumerate() {
+            let x = from + i * step;
+            if y == height || ink[x + gap] > ink[x] + 1 {
+                if y.saturating_sub(*since) as f32 > 62.0 * scale {
+                    strips.push((x + gap / 2, *since, y));
+                }
+                *since = y + 1;
+            }
+        }
+    }
+    strips.sort_by_key(|s| std::cmp::Reverse(s.2 - s.1));
+    for _ in 0..4 {
+        let crossing = |s: &&(usize, usize, usize)| {
+            let x = s.0 as f32;
+            let inside = |f: &&Rect| {
+                let middle = f.top.midpoint(f.bottom);
+                middle > s.1 as f32 && middle < s.2 as f32
+            };
+            let own: Vec<&Rect> = found.iter().filter(inside).collect();
+            let over = own.iter().filter(|f| f.left < x - 6.0 && f.right > x + 6.0).count();
+            let near = |v: f32| (v - x).abs() < 40.0 * scale;
+            let left = own.iter().filter(|f| f.right < x + 6.0 && near(f.right)).count();
+            let right = own.iter().filter(|f| f.left > x - 6.0 && near(f.left)).count();
+            over > 0 && left + over > 4 && right + over > 4
+        };
+        let Some(&(x, top, bottom)) = strips.iter().find(crossing) else { break };
+        // The middle of the free strip.
+        let same = strips.iter().filter(|s| s.1 < bottom && s.2 > top && s.0.abs_diff(x) < 2 * gap).map(|s| s.0);
+        let same: Vec<usize> = same.collect();
+        let x = (same.iter().sum::<usize>() / same.len().max(1)) as f32;
+        let mut out = Vec::new();
+        for f in found {
+            let middle = f.top.midpoint(f.bottom);
+            if f.left < x - 6.0 && f.right > x + 6.0 && middle > top as f32 && middle < bottom as f32 {
+                out.extend([Rect { right: x, ..f }, Rect { left: x, ..f }]);
             } else {
-                Rect { left: x, right: x, top: end(top), bottom: end(bottom) }
-            });
+                out.push(f);
+            }
         }
+        found = out;
+    }
+    found
+}
+
+/// On a sheet with two pages the finder joins two lines over the fold: they are cut there.
+fn folded(picture: &Picture, found: Vec<Rect>) -> Vec<Rect> {
+    if picture.width < picture.height || found.len() < 14 {
+        return found;
+    }
+    let width = picture.width as f32;
+    let over = |x: f32| found.iter().filter(|f| f.left < x && f.right > x).count();
+    let places = (0..50).map(|i| width * (0.4 + 0.004 * i as f32));
+    let Some(least) = places.clone().map(over).min().filter(|n| *n > 0 && *n * 5 < found.len()) else { return found };
+    let free: Vec<f32> = places.filter(|x| over(*x) == least).collect();
+    let x = free[free.len() / 2];
+    let mut out = Vec::new();
+    for f in found {
+        let high = f.bottom - f.top;
+        let (from, to) = ((x - 2.5 * high).max(f.left) as usize, (x + 2.5 * high).min(f.right).max(0.0) as usize);
+        if f.left > x || f.right < x || to <= from {
+            out.push(f);
+            continue;
+        }
+        let ys = f.top.max(0.0) as usize..(f.bottom as usize).min(picture.height);
+        let (mut best, mut run) = ((0, 0), 0);
+        for c in from..to.min(picture.width) {
+            run = if ys.clone().any(|y| picture.grey(c, y) < 150) { 0 } else { run + 1 };
+            best = best.max((run, c));
+        }
+        if (best.0 as f32) < 0.3 * high {
+            out.push(f);
+            continue;
+        }
+        let cut = (best.1 - best.0 / 2) as f32;
+        out.extend([Rect { right: cut, ..f }, Rect { left: cut, ..f }]);
     }
     out
 }
 
-/// Long dark segments along the first axis: `[start, end, top, bottom]`.
-fn runs(long: usize, short: usize, least: usize, dark: impl Fn(usize, usize) -> bool) -> Vec<[usize; 4]> {
-    let mut out: Vec<[usize; 4]> = Vec::new();
-    for s in 0..short {
-        let (mut start, mut last) = (None, 0);
-        for l in 0..=long {
-            // A slightly slanted line moves to the neighbouring row.
-            let on = l < long && (s.saturating_sub(1)..=(s + 1).min(short - 1)).any(|s| dark(l, s));
-            if on {
-                start.get_or_insert(l);
-                last = l;
-            } else if let Some(from) = start
-                && (l >= long || l > last + 3)
-            {
-                start = None;
-                if last - from >= least {
-                    match out.iter_mut().find(|r| r[3] + 2 >= s && from <= r[1] + 8 && last + 8 >= r[0]) {
-                        Some(r) => *r = [r[0].min(from), r[1].max(last), r[2], s],
-                        None => out.push([from, last, s, s]),
-                    }
+/// A box that is much higher than the others may hold two rows: they are cut where there is no ink.
+fn split_rows(picture: &Picture, area: Rect, usual: f32) -> Vec<Rect> {
+    let height = area.bottom - area.top;
+    if height < usual * 1.55 || area.right - area.left < height * 1.2 {
+        return vec![area];
+    }
+    let (x0, x1) = (area.left as usize, (area.right as usize).min(picture.width));
+    let (y0, y1) = (area.top as usize, (area.bottom as usize).min(picture.height));
+    let ink: Vec<usize> = (y0..y1).map(|y| (x0..x1).filter(|&x| picture.grey(x, y) < 140).count()).collect();
+    let n = ink.len();
+    let most = ink.iter().copied().max().unwrap_or(0);
+    let Some(cut) = (n * 3 / 10..n * 7 / 10).min_by_key(|&i| ink[i] * 100 + i.abs_diff(n / 2)) else {
+        return vec![area];
+    };
+    let full = |part: &[usize]| part.iter().copied().max().unwrap_or(0) * 4 > most;
+    if ink[cut] * 12 > most || !full(&ink[..cut]) || !full(&ink[cut..]) {
+        return vec![area];
+    }
+    let y = (y0 + cut) as f32;
+    vec![Rect { bottom: y, ..area }, Rect { top: y, ..area }]
+}
+
+/// Words of two cells are never one row.
+fn split_cells(area: Rect, grids: &[Grid], scale: f32) -> Vec<Rect> {
+    let (top, bottom) = (area.top / scale, area.bottom / scale);
+    let middle = top.midpoint(bottom);
+    let mut out = vec![area];
+    for g in grids.iter().filter(|g| middle > g.top() && middle < g.bottom()) {
+        for &x in g.xs.iter().filter(|x| g.wall(true, **x, middle - 1.0, middle + 1.0)) {
+            let Some(last) = out.last().copied() else { continue };
+            let at = x * scale;
+            if at > last.left && at < last.right {
+                let parts = [Rect { right: at - 1.0, ..last }, Rect { left: at + 1.0, ..last }];
+                // A border at the very end of the box only touched it. A box as narrow as the border stays whole.
+                let wide: Vec<Rect> = parts.into_iter().filter(|p| p.right - p.left > 5.0).collect();
+                if !wide.is_empty() {
+                    out.pop();
+                    out.extend(wide);
                 }
             }
         }
     }
-    // A thick blob or a line of letters is not a rule: around a rule it is almost empty.
-    out.retain(|r| {
-        let light = |s: usize| (r[0]..=r[1]).filter(|&l| dark(l, s)).count() * 4 < r[1] - r[0];
-        r[3] - r[2] <= 12 && (r[2] < 4 || light(r[2] - 4)) && (r[3] + 4 >= short || light(r[3] + 4))
-    });
     out
 }
 
-struct Row {
+/// Words nobody writes. A reader makes them up from rows it cannot read: upside down, blurred, half hidden. Each may
+/// look like a word and the mean of a row may be high, but in most of such words some letters are guesses.
+fn nonsense(letters: &[Letter]) -> bool {
+    let (mut all, mut bad) = (0, 0);
+    for w in letters.split(|l| l.ch == ' ') {
+        let own: Vec<&Letter> = w.iter().filter(|l| l.ch.is_alphanumeric()).collect();
+        // Short words are too often a mark or an initial.
+        if own.len() < 3 {
+            continue;
+        }
+        let guessed = own.iter().filter(|l| l.sure < 0.6).count() * 4 >= own.len();
+        let weak = own.iter().map(|l| l.sure).sum::<f32>() < 0.83 * own.len() as f32;
+        // Letters that look alike are put right later; «ж» and "w" do not stand in one word.
+        let only = |to_latin: bool| {
+            own.iter().any(|l| l.ch.is_alphabetic() && cyrillic(l.ch) == to_latin && twin(l.ch, to_latin).is_none())
+        };
+        all += own.len();
+        bad += if guessed || weak || only(true) && only(false) { own.len() } else { 0 };
+    }
+    all >= 6 && bad * 5 > all * 2
+}
+
+/// Whether these letters are print that was really read. Models always answer something, also about a signature.
+fn printed(letters: &[Letter], trust: f32, pen: bool) -> bool {
+    let words: Vec<&[Letter]> = letters.split(|l| l.ch == ' ').filter(|w| !w.is_empty()).collect();
+    let shown: usize = words.iter().map(|w| w.len()).sum();
+    let strange = |w: &&&[Letter]| {
+        let own = |f: fn(char) -> bool| w.iter().filter(|l| f(l.ch)).count();
+        let (alphabetic, digits) = (own(char::is_alphabetic), own(|c| c.is_ascii_digit()));
+        let bump = w.windows(2).any(|p| p[0].ch.is_lowercase() && p[1].ch.is_uppercase());
+        let vowels = own(|c| "аеёиоуыэюяіїєўaeiouy".contains(c.to_lowercase().next().unwrap_or(c)));
+        let mute = alphabetic >= 5 && vowels == 0 && own(char::is_lowercase) > 2;
+        let mixed = digits > 0 && digits < 4 && own(char::is_lowercase) > 0 && w[0].ch.is_ascii_digit();
+        bump || mute || mixed || alphabetic + digits == 0 && w.len() > 1
+    };
+    let odd = words.iter().filter(strange).map(|w| w.len()).sum::<usize>() as f32 / shown.max(1) as f32;
+    let bare = !letters.iter().any(|l| l.ch.is_alphanumeric());
+    let mut need = 0.78 + 0.17 * odd;
+    if shown <= 3 {
+        need = need.max(0.88);
+    }
+    if shown <= 6 {
+        need = need.max(0.84);
+    }
+    if pen {
+        need = need.max(0.96);
+    }
+    trust >= need && !(bare && (shown < 2 || pen)) && (trust > 0.95 || !nonsense(letters))
+}
+
+/// Letters of a row as words, with what tells ordinary letters from bold ones.
+fn words(picture: &Picture, area: &Rect, row: &Placed, color: Option<[u8; 3]>, scale: f32) -> scan_page::Row {
+    let (y0, y1) = (area.top as usize, (area.bottom.ceil() as usize).min(picture.height));
+    let (x0, x1) = (area.left as usize, (area.right.ceil() as usize).min(picture.width));
+    let mut greys: Vec<u8> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| picture.grey(x, y))).collect();
+    greys.sort_unstable();
+    let at = |share: usize| f32::from(greys.get(greys.len() * share / 100).copied().unwrap_or(255));
+    let (black, paper) = (at(1), at(75).max(1.0));
+    let ink = |left: f32, right: f32| {
+        let mut sum = 0.0;
+        for y in y0..y1 {
+            for x in ((left * scale) as usize).max(x0)..((right * scale).ceil() as usize).min(x1) {
+                let v = 1.0 - f32::from(picture.grey(x, y)) / paper;
+                // Noise of the paper is not ink.
+                sum += if v > 0.15 { v } else { 0.0 };
+            }
+        }
+        sum / (scale * scale)
+    };
+    let words = row
+        .glyphs
+        .chunk_by(|_, next| !next.gap)
+        .map(|w| {
+            let (left, right) = (w[0].left, w[w.len() - 1].right);
+            Word { text: w.iter().map(|g| g.ch).collect(), left, right, ink: ink(left, right) }
+        })
+        .collect();
+    let base = row.glyphs[0].base;
+    scan_page::Row {
+        words,
+        base,
+        size: row.size,
+        italic: slanted(picture, area, black.midpoint(paper)),
+        color,
+        soiled: false,
+    }
+}
+
+/// Upright letters gather into columns as they are, italic ones after leaning them back.
+fn slanted(picture: &Picture, area: &Rect, ink: f32) -> bool {
+    let (y0, y1) = (area.top as usize, (area.bottom as usize).min(picture.height));
+    let (x0, x1) = (area.left as usize, (area.right as usize).min(picture.width));
+    let high = y1.saturating_sub(y0);
+    if high < 10 || x1.saturating_sub(x0) < high * 3 {
+        return false;
+    }
+    let sharp = |lean: f32| {
+        let mut columns = vec![0f32; x1 - x0 + high + 2];
+        for y in y0..y1 {
+            let move_by = lean * (y - y0) as f32;
+            for x in x0..x1 {
+                if f32::from(picture.grey(x, y)) < ink {
+                    let at = (x - x0) as f32 + move_by;
+                    let part = at.fract();
+                    columns[at as usize] += 1.0 - part;
+                    columns[at as usize + 1] += part;
+                }
+            }
+        }
+        columns.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>()
+    };
+    let upright = sharp(0.0).max(sharp(0.05));
+    let leaning = [0.2, 0.25, 0.3].into_iter().map(sharp).fold(0.0, f32::max);
+    leaning > upright * 1.12
+}
+
+struct Placed {
     glyphs: Vec<Glyph>,
     size: f32,
 }
 
 /// Places a line's letters on the sheet: where their bottom is, their size, where the spaces between words are.
-fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
+fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>, scale: f32) -> Placed {
     let (x0, x1) = (area.left as usize, (area.right.ceil() as usize).min(picture.width));
     let (y0, y1) = (area.top as usize, (area.bottom.ceil() as usize).min(picture.height));
     let (ink, faint) = {
@@ -800,10 +1962,13 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
         // The thin crossbars of «П» and «Н» are pale in a scan: they are not empty space.
         (ink, ink.midpoint(paper))
     };
-    let rows: Vec<f32> = (y0..y1).map(|y| (x0..x1).filter(|&x| picture.grey(x, y) < ink).count() as f32).collect();
+    let rows: Vec<f32> = (y0..(y1 + 2).min(picture.height))
+        .map(|y| (x0..x1).filter(|&x| picture.grey(x, y) < ink).count() as f32)
+        .collect();
     let empty: Vec<bool> = (x0..x1).map(|x| !(y0..y1).any(|y| picture.grey(x, y) < faint)).collect();
-    let row = |i: usize| rows.get(i).copied().unwrap_or(0.0);
-    let n = rows.len();
+    let n = y1.saturating_sub(y0);
+    // The next row may begin right under the box: it is no foot of this one.
+    let row = |i: usize| rows.get(i).or(rows.last()).copied().unwrap_or(0.0);
     let low = (n / 2..n).max_by(|&a, &b| (row(a) - row(a + 2)).total_cmp(&(row(b) - row(b + 2)))).unwrap_or(n);
     let top = (0..low).find(|&i| row(i) >= 2.0).unwrap_or(0);
     // Almost every line has a capital, a digit or a letter with an ascender.
@@ -813,10 +1978,17 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
     let base = (y0 + low + 1) as f32;
 
     let width = area.right - area.left;
-    let shown: Vec<f32> = letters.iter().filter(|l| l.ch != ' ').map(|l| l.at).collect();
     let mut glyphs: Vec<Glyph> = Vec::new();
     let mut gap = true;
     let mut foot = base;
+    // In a stretched line the model sees letters where there is only paper.
+    let bare = |l: &Letter| {
+        let (at, near) = ((l.at * width) as usize, (0.15 * size) as usize);
+        l.sure < 0.8 && (at.saturating_sub(near)..=at + near).all(|c| empty.get(c).copied().unwrap_or(true))
+    };
+    let letters: Vec<Letter> =
+        letters.into_iter().map(|l| if l.ch != ' ' && bare(&l) { Letter { ch: ' ', ..l } } else { l }).collect();
+    let shown: Vec<f32> = letters.iter().filter(|l| l.ch != ' ').map(|l| l.at).collect();
     for letter in letters {
         if letter.ch == ' ' {
             gap = true;
@@ -840,16 +2012,39 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
         // Empty strips at a letter's edges are the gap between letters.
         let (from, to) = ((before * width) as usize, ((after * width) as usize).min(empty.len()));
         let full = |c: &usize| !empty[*c];
+        // A speck before the first letter or after the last one is not a part of the letter.
+        let touching = |cols: &mut dyn Iterator<Item = usize>| {
+            let (mut end, mut free) = (None, 0.0);
+            for c in cols {
+                if empty[c] {
+                    free += 1.0;
+                } else if end.is_some() && free > 0.2 * size {
+                    break;
+                } else {
+                    (end, free) = (Some(c), 0.0);
+                }
+            }
+            end
+        };
+        let middle = ((letter.at * width) as usize).min(empty.len());
+        let from = if i == 0 { touching(&mut (0..middle).rev()).unwrap_or(middle) } else { from };
+        let to = if i + 1 == shown.len() { touching(&mut (middle..to)).map_or(to, |c| c + 1) } else { to };
         let (from, to) = ((from..to).find(full).unwrap_or(from), (from..to).rfind(full).map_or(to, |c| c + 1));
-        let own: Vec<usize> =
-            (y0..y1).filter(|&y| (x0 + from..x0 + to).filter(|&x| picture.grey(x, y) < ink).count() > 1).collect();
+        // Its neighbours may lean over it: only the middle tells where it stands.
+        let (inner, outer) = (
+            ((from as f32 + middle as f32 * 0.5) / 1.5) as usize,
+            ((to as f32 + middle as f32 * 0.5) / 1.5).ceil() as usize,
+        );
+        let own: Vec<usize> = (y0..y1)
+            .filter(|&y| (x0 + inner..x0 + outer.max(inner)).filter(|&x| picture.grey(x, y) < ink).count() > 1)
+            .collect();
         let (first, last) = (own.first().copied().unwrap_or(0), own.last().copied().unwrap_or(0));
         // A footnote mark is small and stands above the bottom of the line and of the letter before it: in a photo
         // the whole end of a line may be higher.
         let raised = letter.ch.is_ascii_digit()
             && i > 0
             && !gap
-            && glyphs[i - 1].ch.is_alphanumeric()
+            && (glyphs[i - 1].ch.is_alphanumeric() || "%»)".contains(glyphs[i - 1].ch))
             && last > 0
             && base.min(foot) - last as f32 > 0.24 * size
             && ((last - first) as f32) < 0.6 * size;
@@ -857,10 +2052,10 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
             foot = if last > 0 { last as f32 } else { base };
         }
         let ch = if raised { superscript(letter.ch).unwrap_or(letter.ch) } else { letter.ch };
-        let (mut left, right) = ((x0 + from) as f32 / SCALE, (x0 + to) as f32 / SCALE);
+        let (mut left, right) = ((x0 + from) as f32 / scale, (x0 + to) as f32 / scale);
         // `layout` judges spaces by position on the sheet, so positions are adjusted to the decision already made.
         if let Some(last) = glyphs.last_mut() {
-            let (middle, half) = (last.right.midpoint(left), if gap { 0.12 * size / SCALE } else { 0.0 });
+            let (middle, half) = (last.right.midpoint(left), if gap { 0.12 * size / scale } else { 0.0 });
             last.right = if gap { last.right.min(middle - half) } else { middle };
             left = if gap { left.max(middle + half) } else { middle };
         }
@@ -868,38 +2063,25 @@ fn place(picture: &Picture, area: &Rect, letters: Vec<Letter>) -> Row {
             ch,
             left,
             right: right.max(left),
-            base: base / SCALE,
+            base: base / scale,
             size: 0.0,
             bold: false,
             italic: false,
             font: "Times New Roman",
             gap: std::mem::take(&mut gap),
+            ..Glyph::default()
         });
     }
     only_marks(&mut glyphs);
     one_mark(&mut glyphs);
     one_alphabet(&mut glyphs);
     one_dash(&mut glyphs);
-    Row { glyphs, size: size / SCALE }
+    Placed { glyphs, size: size / scale }
 }
 
-/// Letter size in a scan is measured with an error: close sizes count as one.
-fn even(rows: Vec<Row>) -> Vec<Glyph> {
-    let mut sizes: Vec<f32> = rows.iter().flat_map(|r| r.glyphs.iter().map(|_| r.size)).collect();
-    sizes.sort_by(f32::total_cmp);
-    let usual = sizes.get(sizes.len() / 2).copied().unwrap_or(11.0);
-    let mut out = Vec::new();
-    for row in rows {
-        let k = row.size / usual;
-        let size = if (0.75..1.3).contains(&k) { usual } else { row.size };
-        // Half a point is the usual step in Word.
-        let size = (size * 2.0).round() / 2.0;
-        out.extend(row.glyphs.into_iter().map(|g| Glyph { size, ..g }));
-    }
-    out
-}
-
-const TWINS: [(&str, &str); 2] = [("АВЕКМНОРСТУХІЈЅаеорсухіјѕ", "ABEKMHOPCTYXIJSaeopcyxijs"), ("Ёёї", "Ëëï")];
+/// The first pair with the letter counts: a Latin "Y" becomes the usual «У», never the Kazakh letter.
+const TWINS: [(&str, &str); 3] =
+    [("АВЕКМНОРСТУХІЈЅаеорсухіјѕ", "ABEKMHOPCTYXIJSaeopcyxijs"), ("Ёёї", "Ëëï"), ("Үү", "Yy")];
 
 fn twin(ch: char, to_latin: bool) -> Option<char> {
     TWINS.iter().find_map(|(cyr, lat)| {
@@ -909,6 +2091,22 @@ fn twin(ch: char, to_latin: bool) -> Option<char> {
 }
 
 const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+
+/// Makes the whole page one picture: for a page on which the reading broke off.
+pub(crate) fn keep(picture: &Picture, page: &mut Page) -> bool {
+    let Some(bytes) = crate::look::page(picture) else { return false };
+    let (wide, high) = (picture.width.max(1) as f32, picture.height.max(1) as f32);
+    let sheet = if wide > high { (842.0, 595.0) } else { (595.0, 842.0) };
+    let (width, height) = if page.width > 0.0 && page.height > 0.0 { (page.width, page.height) } else { sheet };
+    let k = (width / wide).min(height / high);
+    let (own_width, own_height) = (wide * k, high * k);
+    let place = Place::OnPage { left: (width - own_width) / 2.0, top: 0.0, behind: true };
+    let format = crate::blocks::Format::Jpeg;
+    let cut = crate::blocks::Picture { bytes, format, width: own_width, height: own_height, place };
+    let seen = Seen { width, height, rows: Vec::new(), grids: Vec::new(), rules: Vec::new(), cuts: vec![cut] };
+    *page = Page { width, height, quality: Quality::Seen, blocks: Some(scan_page::page(seen)), ..Page::default() };
+    true
+}
 
 /// The footnote mark of this digit: it stays apart from the number or the word before it.
 pub fn superscript(digit: char) -> Option<char> {
@@ -959,17 +2157,18 @@ fn one_dash(glyphs: &mut [Glyph]) {
 fn number_sign(glyphs: &mut Vec<Glyph>) {
     let own = glyphs.iter().filter(|g| cyrillic(g.ch)).count();
     let other = glyphs.iter().filter(|g| g.ch.is_alphabetic() && !cyrillic(g.ch)).count();
-    if other > own + 2 {
+    if other > own + 6 {
         return;
     }
     let mut i = 0;
-    while i + 2 < glyphs.len() {
+    while i + 1 < glyphs.len() {
         let start = i == 0 || glyphs[i].gap || !glyphs[i - 1].ch.is_alphanumeric();
         if start
             && glyphs[i].ch == 'N'
             && "oо".contains(glyphs[i + 1].ch)
             && !glyphs[i + 1].gap
-            && glyphs[i + 2].ch.is_ascii_digit()
+            && glyphs.get(i + 2).is_some_and(|g| g.ch.is_ascii_digit())
+            || start && i + 2 == glyphs.len() && i > 0 && glyphs[i].ch == 'N' && "oо".contains(glyphs[i + 1].ch)
         {
             glyphs[i].ch = '№';
             glyphs[i].right = glyphs[i + 1].right;
@@ -1051,8 +2250,12 @@ fn one_alphabet(glyphs: &mut [Glyph]) {
         let capitals = letters.iter().all(|c| c.is_uppercase());
         let account =
             own_cyrillic == 0 && (digits >= 10 && letters.len() >= 2 || capitals && digits > 0 && letters.len() >= 5);
+        // The heading of a bank code is an English word on any page.
+        let code = letters.len() == 3
+            && word.len() == 3
+            && letters.iter().zip("BIC".chars()).all(|(&c, own)| c == own || twin(c, true) == Some(own));
         let to_latin = match (own_cyrillic, own_latin) {
-            _ if account => Some(true),
+            _ if account || code => Some(true),
             (0, 1..) if mixed => Some(true),
             (1.., 0) if mixed => Some(false),
             // «Стankevич»: the model slipped into Latin in the middle of a Russian word.
@@ -1096,6 +2299,7 @@ mod tests {
                 italic: false,
                 font: "",
                 gap,
+                ..Glyph::default()
             })
             .collect()
     }
@@ -1105,6 +2309,109 @@ mod tests {
         one_mark(&mut glyphs);
         one_alphabet(&mut glyphs);
         glyphs.iter().map(|g| g.ch).collect()
+    }
+
+    fn read(text: &str) -> Vec<Letter> {
+        let n = text.chars().count() as f32;
+        text.chars().enumerate().map(|(i, ch)| Letter { ch, sure: 0.9, at: (i as f32 + 0.5) / n }).collect()
+    }
+
+    #[test]
+    fn two_readers_must_agree_on_digits() {
+        let split = differences(&read("within 30 days"), &read("within 80 days"), false);
+        assert_eq!(split.len(), 1);
+        assert!(split[0].0 > 0.4 && split[0].1 < 0.7, "{split:?}");
+        assert!(differences(&read("wlthin 30 days"), &read("within 30 days"), false).is_empty());
+        assert_eq!(differences(&read("wlthin 30 days"), &read("within 30 days"), true).len(), 1);
+    }
+
+    #[test]
+    fn square_numbers_do_not_hide_a_sheet_on_its_side() {
+        let own = |wide: f32, high: f32| Rect { left: 0.0, right: wide, top: 0.0, bottom: high };
+        let sheet = |turned: bool| {
+            let turn = |w: f32, h: f32| if turned { own(h, w) } else { own(w, h) };
+            let mut boxes = vec![own(30.0, 28.0); 40];
+            boxes.extend(vec![turn(300.0, 30.0); 12]);
+            boxes.extend(vec![turn(30.0, 120.0); 3]);
+            boxes
+        };
+        assert!(on_its_side(sheet(true).iter()) && !on_its_side(sheet(false).iter()));
+        assert!(!on_its_side([].iter()));
+    }
+
+    #[test]
+    fn long_rows_tell_which_way_is_up() {
+        // Six short rows of a table are sure in both positions, the six long ones only in one.
+        let page = |long: f32| [(0.98, 8.0); 6].into_iter().chain([(long, 60.0); 6]).collect::<Vec<_>>();
+        assert!(weighed(page(0.99)) > weighed(page(0.45)) + 0.2);
+        assert_eq!(weighed(vec![]), 1.0);
+    }
+
+    #[test]
+    fn a_narrow_box_on_a_border_stays() {
+        let flat = |y: f32| Rect { left: 0.0, right: 200.0, top: y, bottom: y };
+        let down = |x: f32| Rect { left: x, right: x, top: 0.0, bottom: 90.0 };
+        let rules = [flat(0.0), flat(90.0), down(0.0), down(100.0), down(200.0)];
+        let (grids, _) = scan_page::grids(&rules, (600.0, 800.0));
+        assert_eq!(grids.len(), 1);
+        let area = |left: f32, right: f32| Rect { left, right, top: 30.0, bottom: 45.0 };
+        assert_eq!(split_cells(area(96.0, 104.0), &grids, 1.0).len(), 1);
+        assert_eq!(split_cells(area(50.0, 150.0), &grids, 1.0).len(), 2);
+    }
+
+    #[test]
+    fn a_dropped_letter_is_noticed() {
+        let mut p = Picture { width: 200, height: 60, data: vec![250; 200 * 60 * 3] };
+        let area = Rect { left: 20.0, top: 10.0, right: 60.0, bottom: 45.0 };
+        (30..36).for_each(|x| p.data[(35 * 200 + x) * 3..][..3].fill(10));
+        assert!(!missed(&Light::of(&p), &p, &area, 30.0));
+        (15..36).for_each(|y| p.data[(y * 200 + 30) * 3..][..15].fill(10));
+        assert!(missed(&Light::of(&p), &p, &area, 30.0));
+    }
+
+    #[test]
+    fn a_page_that_cannot_be_read_stays_as_a_picture() {
+        for (width, height, known) in [(200, 280, 0.0), (300, 200, 612.0)] {
+            let picture = Picture { width, height, data: vec![120; width * height * 3] };
+            let mut page = Page { width: known, height: known, ..Page::default() };
+            assert!(keep(&picture, &mut page));
+            let empty = Page { width: 595.0, height: 842.0, quality: Quality::Seen, ..Page::default() };
+            let package = crate::layout::traced(&[page, empty]).0;
+            let file = crate::docx::Package::read(&package.write().unwrap()).unwrap();
+            assert_eq!(file.part_str("word/document.xml").unwrap().matches("<pic:pic").count(), 1);
+        }
+    }
+
+    #[test]
+    fn slips_are_put_right() {
+        let fixed = |t: &str| {
+            let mut own = read(t);
+            tidy(&mut own);
+            own.iter().map(|l| l.ch).collect::<String>()
+        };
+        assert_eq!((fixed("РАСЧёТЫ"), fixed("УКРАїНИ")), ("РАСЧЁТЫ".into(), "УКРАЇНИ".into()));
+        assert_eq!((fixed("её Ёж"), fixed("1;150.00; 2")), ("её Ёж".into(), "1,150.00; 2".into()));
+        assert_eq!((fixed("Швець Ю. д."), fixed("г. Б. Савчин")), ("Швець Ю. Д.".into(), "Г. Б. Савчин".into()));
+        assert_eq!(fixed("г. Минск, д. 9"), "г. Минск, д. 9");
+        assert!(only_narrow(&read("РШЕННЯ"), &read("РІШЕННЯ")));
+        assert!(!only_narrow(&read("№ 28"), &read("№ 218")) && !only_narrow(&read("РІШЕННЯ"), &read("РШЕННЯ")));
+    }
+
+    #[test]
+    fn made_up_words_are_not_print() {
+        let row = |text: &str, sure: &str| -> Vec<Letter> {
+            let mut row = read(text);
+            row.iter_mut().zip(sure.bytes()).for_each(|(l, s)| l.sure = f32::from(s - b'0') / 9.0);
+            row
+        };
+        // As a contract upside down was read.
+        let made_up = row("аренды непжы пжиомщен", "999998999679995586989");
+        assert!(nonsense(&made_up) && !printed(&made_up, 0.88, false));
+        assert!(nonsense(&row("Bоwжней иwжи", "999999999999")), "two alphabets in a word");
+        // One doubtful word in a row, a code, a name.
+        assert!(!nonsense(&row("Рашэнне можа быць абскарджана", "99999999939989999999999999999")));
+        assert!(!nonsense(&row("МР 3127745 выдан", "9999999999999999")));
+        assert!(!nonsense(&row("ул", "33")), "too short to judge");
     }
 
     #[test]
@@ -1119,6 +2426,16 @@ mod tests {
         // An account number read as Cyrillic.
         assert_eq!(fixed("\u{412}Y86\u{410}\u{41A}\u{412}\u{412}30120000751930000000"), "BY86AKBB30120000751930000000");
         assert_eq!(fixed("АКВВВУ2Х"), "AKBBBY2X");
+        // A Kazakh letter in place of "Y", and the word before such a code.
+        assert_eq!(
+            (fixed("\u{410}\u{41A}\u{412}\u{412}\u{412}\u{4AE}2\u{425}"), fixed("\u{412}\u{406}\u{421}")),
+            ("AKBBBY2X".into(), "BIC".into())
+        );
+        assert_eq!((fixed("ВІН"), fixed("ВІСІМ")), ("ВІН".into(), "ВІСІМ".into()));
+        for word in ["НАВОСЕР", "СОВЕТСК", "КАРТОЧКА", "МОСКВА", "ВЕС", "БИК", "АВС"]
+        {
+            assert_eq!(fixed(word), word);
+        }
         assert_eq!(fixed("МР2847561"), "МР2847561");
         for (cyr, lat) in TWINS {
             assert_eq!(cyr.chars().count(), lat.chars().count());
@@ -1149,27 +2466,55 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_in_waves_is_flattened() {
+        let (w, h) = (1600, 1000);
+        let wave = |x: usize| 14.0 * (x as f32 / 1600.0 * std::f32::consts::TAU).sin();
+        let mut p = Picture { width: w, height: h, data: vec![250; w * h * 3] };
+        for i in 1..9 {
+            for x in 100..1500 {
+                let y = (i * 100) as f32 + wave(x);
+                (0..3).for_each(|d| p.data[((y as usize + d) * w + x) * 3..][..3].fill(20));
+            }
+        }
+        let b = bend(&strokes(&p), (800.0, 500.0), 0.0015).unwrap();
+        let off = |x: usize| (b.down(x as f32 - 800.0, 0.0) - wave(x)).abs();
+        assert!((200..1400).step_by(50).all(|x| off(x) < 4.0), "{b:?}");
+    }
+
+    #[test]
+    fn a_line_through_indents_is_not_the_edge() {
+        // Eight rows begin at the margin, which leans by 0.01; nine paragraphs are indented more and more.
+        let margin = (0..8).map(|i| (-600.0 + i as f32 * 1.0, i as f32 * 100.0 - 400.0));
+        let indents = (0..9).map(|i| (-560.0 + i as f32 * 4.0, i as f32 * 100.0 - 450.0));
+        let points: Vec<_> = margin.chain(indents).collect();
+        let slope = |off: f32| upright_edge(&points, 1600.0, 2300.0, 0.0, off).unwrap().0;
+        assert!((slope(0.05) - 0.04).abs() < 0.002 && (slope(0.025) - 0.01).abs() < 0.002);
+    }
+
+    #[test]
+    fn borders_show_what_is_upright() {
+        let (w, h) = (1200, 1600);
+        let mut p = Picture { width: w, height: h, data: vec![250; w * h * 3] };
+        for i in 0..3 {
+            for y in 200..1400 {
+                let x = 200 + i * 400 + (y - 200) / 50;
+                p.data[(y * w + x) * 3..][..9].fill(20);
+            }
+        }
+        let (lean, by_x) = upright_strokes(&p).unwrap();
+        assert!((lean - 0.02).abs() < 0.004 && by_x.abs() * 600.0 < 0.004, "{lean} {by_x}");
+        assert!(upright_strokes(&Picture { width: w, height: h, data: vec![250; w * h * 3] }).is_none());
+    }
+
+    #[test]
     fn a_photo_at_an_angle_is_flattened() {
         // Slopes grow from top to bottom, one line is measured wrong.
         let mut lines: Vec<_> = (-5..=5).map(|i| (0.0, i as f32 * 100.0, 0.02 + i as f32 * 0.006, 900.0)).collect();
         lines.push((0.0, 50.0, -0.2, 900.0));
-        let b = bend(&lines, 1600.0, 2300.0).unwrap();
-        assert!((b.all - 0.02).abs() < 0.002 && (b.by_y - 0.000_06).abs() < 0.000_01, "{b:?}");
+        let b = bend(&lines, (800.0, 1150.0), 0.006).unwrap();
+        assert!((b.slope(0.0, 0.0) - 0.02).abs() < 0.002 && (b.slope(0.0, 500.0) - 0.05).abs() < 0.004, "{b:?}");
         let flat: Vec<_> = (0..9).map(|i| (0.0, i as f32 * 100.0, 0.0005, 900.0)).collect();
-        assert!(bend(&flat, 1600.0, 2300.0).is_none());
-    }
-
-    #[test]
-    fn pale_lines_in_a_shadow_are_found() {
-        let mut p = Picture::blank(400, 300);
-        for y in 0..300 {
-            for x in 0..400 {
-                let paper = 130.0 + 100.0 * x as f32 / 400.0;
-                let ink = (100..102).contains(&y) && (50..350).contains(&x);
-                p.data[(y * 400 + x) * 3..][..3].fill((paper * if ink { 0.7 } else { 1.0 }) as u8);
-            }
-        }
-        assert_eq!(rulings(&mut p).len(), 1);
+        assert!(bend(&flat, (800.0, 1150.0), 0.006).is_none());
     }
 
     #[test]
@@ -1210,7 +2555,7 @@ mod tests {
         let area = Rect { left: 10.0, top: 2.0, right: 116.0, bottom: 38.0 };
         let letters = [15.0, 35.0, 55.0, 75.0, 93.0].iter().zip("50,02".chars());
         let letters = letters.map(|(x, ch)| Letter { ch, sure: 1.0, at: x / 106.0 }).collect();
-        assert_eq!(place(&p, &area, letters).glyphs.iter().map(|g| g.ch).collect::<String>(), "50,0²");
+        assert_eq!(place(&p, &area, letters, SCALE).glyphs.iter().map(|g| g.ch).collect::<String>(), "50,0²");
     }
 
     #[test]
@@ -1226,26 +2571,6 @@ mod tests {
         let check = |s: &str| is_account(&s.chars().collect::<Vec<_>>());
         assert!(check("GB29NWBK60161331926819"));
         assert!(!check("GB29NWBK6016131926819") && !check("GB29NWBK60161331926818") && !check("МР2847561"));
-    }
-
-    #[test]
-    fn rulings_are_found_and_erased() {
-        let mut p = Picture::blank(400, 300);
-        let mut line = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
-            for y in ys {
-                xs.clone().for_each(|x| p.data[(y * 400 + x) * 3..][..3].fill(0));
-            }
-        };
-        line(50..350, 50..52);
-        line(50..350, 150..152);
-        line(50..52, 50..152);
-        line(348..350, 50..152);
-        // The letter «П»: too small for a line.
-        line(100..104, 80..110);
-        let found = rulings(&mut p);
-        assert_eq!(found.iter().filter(|r| r.top == r.bottom).count(), 2);
-        assert_eq!(found.iter().filter(|r| r.left == r.right).count(), 2);
-        assert!(p.grey(200, 51) == 255 && p.grey(102, 90) == 0);
     }
 
     #[test]

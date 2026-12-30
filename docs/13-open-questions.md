@@ -5,7 +5,7 @@
 | Default transliteration rules: each country's passport rules? | the user | M3-T3 |
 | Repository licence | owner | overdue: the repository is public |
 | Old `.doc` files: convert them with an installed Word or LibreOffice, as first planned, or keep asking to save as `.docx`? Today the program asks | owner | 1.0 |
-| Finished cases: delete them automatically after 30 days, as first planned, or only with the "Delete" button? Today only with the button | owner | 1.0 |
+| Finished cases lose their heavy parts by themselves (page pictures after 30 days, more above 1 GiB), but the replacement table stays until "Delete". Should it also go by itself? | owner | 1.0 |
 | Accept [ADR-006](adr/README.md), the recognition models already in use? | owner | 1.0 |
 | On Linux, keep the key in a system store (Secret Service), as first planned? Today it is a plain file with mode 0600 | owner | 1.0 |
 | Should the program check the sha256 of the language model at the first start? Today it only checks that the file exists | owner | 1.0 |

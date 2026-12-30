@@ -1,5 +1,6 @@
 //! First half of the way: a document with findings → a document with mocks.
 
+use crate::detect;
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
 use crate::lang::{Lang, distance, is_cyrillic, plain_latin, skeleton, to_latin};
 use crate::mock::{Mocker, keeps, split};
@@ -96,9 +97,18 @@ fn hidden(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<Replacement> {
     findings.iter().enumerate().flat_map(|(i, fs)| fs.iter().map(move |f| place(i, f))).collect()
 }
 
-/// Raised digits as ordinary ones: «284756¹» may be a number read wrongly.
+/// Raised digits as ordinary ones: «284756¹» may be a number read wrongly. Letters with separate marks as whole ones and
+/// no invisible characters: the same name gets the same mock.
 fn plain(text: &str) -> String {
-    text.chars().map(|c| plain_digit(c).unwrap_or(c)).collect()
+    let mut out = String::new();
+    for c in text.chars().filter(|c| !is_invisible(*c)) {
+        let whole = out.chars().next_back().and_then(|base| composed(base, c));
+        if whole.is_some() {
+            out.pop();
+        }
+        out.push(whole.unwrap_or_else(|| plain_digit(c).unwrap_or(c)));
+    }
+    out
 }
 
 fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
@@ -113,6 +123,28 @@ fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     out
 }
 
+/// A name or an address over a line break becomes one place in each line: their words have mocks of their own, so the
+/// break keeps its place. A title is one whole and stays so.
+fn on_one_line(ps: &[Paragraph], findings: &[Vec<Finding>]) -> Vec<Vec<Finding>> {
+    let split = |text: &str, f: &Finding| -> Vec<Finding> {
+        let whole = !matches!(f.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other);
+        if whole || !text[f.range.clone()].contains(['\n', '\t']) {
+            return vec![f.clone()];
+        }
+        let mut at = f.range.start;
+        let mut out = Vec::new();
+        for line in text[f.range.clone()].split(['\n', '\t']) {
+            let start = at + line.len() - line.trim_start().len();
+            if line.contains(char::is_alphanumeric) {
+                out.push(Finding { range: start..start + line.trim().len(), ..f.clone() });
+            }
+            at += line.len() + 1;
+        }
+        out
+    };
+    ps.iter().zip(findings).map(|(p, l)| l.iter().flat_map(|f| split(&p.text, f)).collect()).collect()
+}
+
 fn hide_once(
     pkg: &Package,
     ps: &[Paragraph],
@@ -121,6 +153,7 @@ fn hide_once(
     allowed: &BTreeSet<String>,
     keys: bool,
 ) -> Result<Hidden, DocxError> {
+    let findings = &on_one_line(ps, findings)[..];
     let whole = ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n");
     let lang = Lang::detect(&whole);
     let mut mocker = Mocker::new(lang, seed, &whole);
@@ -146,6 +179,8 @@ fn hide_once(
             if keys && !secrets.hits(&mock, false).is_empty() {
                 mock = mocker.key(f.kind, &plain(&original));
             }
+            // The break itself stays in the document after the mock.
+            let mock = mock.replace(['\n', '\t'], " ");
             list.push((f.range.clone(), mock.clone()));
             replacements.push(Replacement { paragraph, range: f.range.clone(), kind: f.kind, original, mock });
         }
@@ -239,7 +274,8 @@ impl Secrets {
                         }
                         continue;
                     }
-                    if keeps(&t) || !(capital || r.kind == Kind::Person) {
+                    let ordinary = matches!(r.kind, Kind::Org | Kind::Address) && detect::is_ordinary(&t);
+                    if keeps(&t) || ordinary || !(capital || r.kind == Kind::Person) {
                         continue;
                     }
                     if size == 3 && r.kind == Kind::Person {
@@ -303,6 +339,10 @@ impl Secrets {
         }
         let length = low.chars().count();
         let capital = token.chars().next().is_some_and(char::is_uppercase);
+        // «Знакомство с затоном» gives nobody away, though the workshop is called «Озёрский затон».
+        if !capital && detect::is_ordinary(token) {
+            return false;
+        }
         let grows = |stems: &BTreeSet<String>| {
             stems.iter().any(|s| low.starts_with(s.as_str()) && length <= s.chars().count() + 3)
         };
@@ -392,14 +432,30 @@ fn domain(r: &Replacement) -> Option<String> {
     (host.contains('.') && !MAIL.split_whitespace().any(|m| m == host)).then_some(host)
 }
 
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// A letter written as two characters: «и» and a separate breve.
+fn composed(base: char, mark: char) -> Option<char> {
+    Some(match (base, mark) {
+        ('и', '\u{306}') => 'й',
+        ('И', '\u{306}') => 'Й',
+        ('у', '\u{306}') => 'ў',
+        ('У', '\u{306}') => 'Ў',
+        ('і', '\u{308}') => 'ї',
+        ('І', '\u{308}') => 'Ї',
+        _ => return None,
+    })
+}
+
 /// Text as a person sees it: without invisible characters, with composed letters and without the dots of «ё».
 /// Each character comes with its bytes in the source.
 fn folded(text: &str) -> Vec<(char, Range<usize>)> {
     let mut out: Vec<(char, Range<usize>)> = Vec::new();
     for (i, c) in text.char_indices() {
         let end = i + c.len_utf8();
-        if matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-        {
+        if is_invisible(c) {
             continue;
         }
         let c = plain_digit(c).map_or(c, |digit| {
@@ -411,15 +467,7 @@ fn folded(text: &str) -> Vec<(char, Range<usize>)> {
         });
         if ('\u{300}'..='\u{36f}').contains(&c) {
             if let Some((base, at)) = out.last_mut() {
-                *base = match (*base, c) {
-                    ('и', '\u{306}') => 'й',
-                    ('И', '\u{306}') => 'Й',
-                    ('у', '\u{306}') => 'ў',
-                    ('У', '\u{306}') => 'Ў',
-                    ('і', '\u{308}') => 'ї',
-                    ('І', '\u{308}') => 'Ї',
-                    (b, _) => b,
-                };
+                *base = composed(*base, c).unwrap_or(*base);
                 at.end = end;
             }
             continue;
@@ -592,12 +640,12 @@ mod tests {
         let lines = ["Сума 0,00 грн і X", "Ім’я: Оля\tтел. 7", "Разом 7, 7 та 0,00"];
         let ps = Package::plain(&lines).paragraphs().unwrap();
         let pkg = Package::plain(&lines);
-        let words = [(0, "0,00"), (0, "X"), (1, "Оля\tтел. 7"), (2, "7"), (2, "0,00")];
+        let words = [(0, "0,00"), (0, "X"), (1, "Оля"), (1, "тел. 7"), (2, "7"), (2, "0,00")];
         let mut findings = vec![vec![]; ps.len()];
         for (i, w) in words {
             let at = ps[i].text.find(w).unwrap();
             let kind = if w.starts_with(|c: char| c.is_ascii_digit()) { Kind::Number } else { Kind::Other };
-            findings[i].push(Finding { range: at..at + w.len(), kind });
+            findings[i].push(Finding::new(at..at + w.len(), kind));
         }
         for f in &mut findings {
             f.sort_by_key(|f| f.range.start);
@@ -682,6 +730,7 @@ mod tests {
                             "ADDRESS" => Kind::Address,
                             "CITY" => Kind::City,
                             "DATE" => Kind::Date,
+                            "BIRTH" => Kind::Birth,
                             "AMOUNT" => Kind::Amount,
                             "ACCOUNT" => Kind::Account,
                             "DOCNUM" => Kind::DocNumber,
@@ -690,7 +739,7 @@ mod tests {
                             "POSITION" => Kind::Position,
                             _ => Kind::Number,
                         };
-                        found.push(Finding { range: text.len()..text.len() + value.len(), kind });
+                        found.push(Finding::new(text.len()..text.len() + value.len(), kind));
                         text.push_str(value);
                         text.push_str(rest);
                     }
@@ -740,7 +789,7 @@ mod tests {
                     break;
                 }
                 for (i, r) in asked {
-                    findings[i].push(Finding { range: r, kind: Kind::Other });
+                    findings[i].push(Finding::new(r, Kind::Other));
                     findings[i].sort_by_key(|f| f.range.start);
                 }
             }

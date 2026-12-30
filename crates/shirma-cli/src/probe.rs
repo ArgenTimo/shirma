@@ -30,7 +30,7 @@ pub fn mask(corpus: &str, lang: &str, dir: &str) -> Result<()> {
     let (mut lines, mut findings) = (vec![], vec![]);
     for line in docs.get(lang).ok_or("no such language")?.lines() {
         let (p, gold) = crate::bench::parse(line);
-        let found = gold.into_iter().map(|(k, range)| Finding { range, kind: kind(&k) }).collect();
+        let found = gold.into_iter().map(|(k, range)| Finding::new(range, kind(&k))).collect();
         lines.push(p.text);
         findings.push(found);
     }
@@ -46,14 +46,49 @@ pub fn mask(corpus: &str, lang: &str, dir: &str) -> Result<()> {
     Ok(())
 }
 
+/// Hides the given words in a Word file: `words.json` is a list of `[TYPE, text]`. No model is needed.
+pub fn hide_words(input: &str, words: &str, dir: &str) -> Result<()> {
+    let pkg = Package::read(&std::fs::read(input)?)?;
+    let ps = pkg.paragraphs()?;
+    let mut words: Vec<(String, String)> = serde_json::from_str(&std::fs::read_to_string(words)?)?;
+    words.sort_by_key(|(_, w)| std::cmp::Reverse(w.len()));
+    let mut findings: Vec<Vec<Finding>> = Vec::new();
+    for p in &ps {
+        let mut list: Vec<Finding> = Vec::new();
+        for (k, w) in &words {
+            for (at, _) in p.text.match_indices(w.as_str()) {
+                let range = at..at + w.len();
+                if !list.iter().any(|f| f.range.start < range.end && range.start < f.range.end) {
+                    list.push(Finding::new(range, kind(k)));
+                }
+            }
+        }
+        list.sort_by_key(|f| f.range.start);
+        findings.push(list);
+    }
+    let h = hide(&pkg, &ps, &findings, 2026)?;
+    let dir = Path::new(dir);
+    std::fs::create_dir_all(dir)?;
+    std::fs::copy(input, dir.join("original.docx"))?;
+    std::fs::write(dir.join("masked.docx"), &h.file)?;
+    std::fs::write(dir.join("case.json"), serde_json::to_string(&(h.lang.code(), &h.replacements))?)?;
+    println!("hidden {}, leaks {}", h.replacements.len(), h.leaks.len());
+    Ok(())
+}
+
 pub fn back(dir: &str, file: Option<&str>) -> Result<()> {
     let dir = Path::new(dir);
     let read = |n: &str| std::fs::read_to_string(dir.join(n));
     let (lang, replacements): (String, Vec<Replacement>) = serde_json::from_str(&read("case.json")?)?;
-    let original = read("original.txt")?;
-    let pkg = package(&original.lines().collect::<Vec<_>>());
+    let pkg = match std::fs::read(dir.join("original.docx")) {
+        Ok(data) => Package::read(&data)?,
+        Err(_) => package(&read("original.txt")?.lines().collect::<Vec<_>>()),
+    };
     let ps = pkg.paragraphs()?;
     let sent = match file {
+        Some(f) if f.ends_with(".txt") => {
+            Package::plain(&std::fs::read_to_string(dir.join(f))?.lines().collect::<Vec<_>>())
+        }
         Some(f) => Package::read(&std::fs::read(dir.join(f))?)?,
         None => package(&read("translated.txt")?.trim().lines().collect::<Vec<_>>()),
     };
@@ -79,6 +114,12 @@ pub fn back(dir: &str, file: Option<&str>) -> Result<()> {
     if !r.leftovers.is_empty() {
         println!("   look like mocks: {:?}", r.leftovers);
     }
+    for (what, list) in [("added", &r.added), ("not translated", &r.untranslated)] {
+        for text in list {
+            println!("   {what}: {}", text.chars().take(80).collect::<String>());
+        }
+    }
+    std::fs::write(dir.join("restored.docx"), &r.file)?;
     let text: Vec<String> = Package::read(&r.file)?.paragraphs()?.into_iter().map(|p| p.text).collect();
     std::fs::write(dir.join("restored.txt"), text.join("\n"))?;
     Ok(())
@@ -91,6 +132,7 @@ pub fn kind(name: &str) -> Kind {
         "ADDRESS" => Kind::Address,
         "CITY" => Kind::City,
         "DATE" => Kind::Date,
+        "BIRTH" => Kind::Birth,
         "AMOUNT" => Kind::Amount,
         "ACCOUNT" => Kind::Account,
         "DOCNUM" => Kind::DocNumber,

@@ -28,16 +28,27 @@
 | `docx`, `xml` | Reading and writing DOCX: only the text changes |
 | `pdf` | Letters, lines and pictures of a PDF page through PDFium |
 | `ocr` | Reading scanned pages through ONNX Runtime |
-| `layout` | From letters on a page to paragraphs, columns and tables of a Word document |
+| `scan` | Picture files; cutting the sheet out of a photo |
+| `scan_ink` | Rules, coloured ink, pictures of what was not read |
+| `scan_page` | Rows, rules and pictures become the blocks of a Word page |
+| `scan_regions` | Seals and logos (PP-DocLayoutV4) |
+| `layout` | From letters on a page to paragraphs, columns and tables |
+| `blocks` | What a new Word document consists of, and writing it |
+| `fonts`, `widths` | Fonts of a PDF → fonts of Windows; heights of lines and widths of letters |
+| `edit`, `look` | Corrections of the text by the person; small pictures and scanned pages for the window |
+| `settings` | What the person has chosen once: speed, kinds to hide |
 | `rules` | Finding by rules, references to laws, public names |
 | `llm` | The local model: a `llama-server` child process |
-| `orphan` | The model process does not outlive the program |
+| `orphan` | The model process does not outlive the program; priorities |
+| `guard` | Safety stops: battery, memory, disk |
+| `speed` | Three speeds: how much the program rests while it works |
 | `detect` | Rules + model + search across the whole document; doubts and unchecked pages |
 | `lang` | Languages, dates, grammatical endings, transliteration |
 | `mock` | Choosing mocks |
 | `hide` | Replacement, the record of every hidden place, the check for leaks |
 | `sanitize` | Removing what is not visible on the page |
 | `restore` | Finding mocks in the translation, spelling, assembly |
+| `align`, `fit` | Which paragraphs belong together; putting a translated paragraph into the runs of the original |
 | `numbering` | Words in automatic numbering («Статья %1.») |
 | `vault` | Encrypted cases on disk |
 | `texts` | Localisation: all messages of the core and names of saved files |
@@ -54,7 +65,13 @@ The core is one crate with modules: the parts are closely tied by shared types, 
 | Replacement | document + findings → DOCX + records | every hidden place has a record with exactly this mock in exactly this position; a search for originals in the text found nothing |
 | Assembly | original + translation + records → DOCX | every record is found or is in the not-found list; words resembling mocks are listed |
 
-The case is saved after reading and after every edit. Reading itself is not saved page by page: an interrupted document is read again from the beginning.
+Everything is saved at once, encrypted like the rest of the case:
+
+- **Reading.** The case and its source are saved before the first page. Each recognised page and each answer of the model goes into its own small file, named by a hash of what was asked. After a stop or a crash the same steps run again and take the ready answers; only the unfinished page is read again. When the document is read, these files are removed.
+- **Decisions and corrections** are written with the case, in one file, before the window sees them. Corrections of the text are kept as a list of changes over the stored document, so a file saved earlier is always restored to the text it was made from.
+- **The translation** and the corrected spellings are kept until the end of the case.
+
+What is heavy is bounded: a finished case not touched for 30 days loses the pictures of its pages; above 1 GiB in all, the oldest finished cases lose their pictures and then their text, only while their finished file is still on the disk. Unfinished cases are never touched: if they are what fills the disk, the start screen asks to delete what is not needed.
 
 ## Document model
 
@@ -70,8 +87,43 @@ A page is a unit of processing. DOCX has no exact pages: we use `lastRenderedPag
 - Random port, `127.0.0.1` only, a random API key for each launch passed through the environment. The server's log is read only for the port and discarded.
 - On Windows the child process belongs to a Job Object, on Linux the kernel ends it with its parent: when the program closes, so does the model.
 - The answer is constrained by a JSON schema, temperature 0. An unusable answer: the page is split in half, at most twice; then the page is marked as unchecked.
-- There is no time limit on starting or answering. Waiting ends when the answer comes, the process dies or the person presses "Cancel". A crashed model is started again up to two times, the last time without the graphics card.
+- The processor may take as long as it needs; a graphics card that needs more than 15 minutes counts as failed. Waiting ends when the answer comes, the process dies or the person presses "Stop". A crashed model is started again up to two times, the last time without the graphics card.
 - The model is loaded at the first marking and unloaded after five minutes without work.
+
+### Heat
+
+Three speeds: fast, balanced (the default), cool and quiet. Only rests and the number of threads differ, never what the models are asked, so the findings should be the same. This was checked byte for byte for scans, and with the real model on three invented documents: the same report on findings at every speed.
+
+| | Fast | Balanced | Cool and quiet |
+|---|---|---|---|
+| Rest, as a share of the time just worked | 10 % | 33 % | 120 % |
+| Threads of the model without the graphics card, at most | 8 | 4 | 3 |
+| Windows EcoQoS | refused | left to Windows | on |
+
+- The model rests between requests: before the next page it waits for a share of the time the last answer took, two minutes at most. It has nothing to do then and uses neither the processor nor the graphics card. It is never stopped from outside.
+- So **the longest stretch of full load is one answer about one page** (about 2500 characters). On a busy Ryzen 9 5900HX with integrated graphics it took from half a minute to two minutes. On the target laptop it was not measured; without the graphics card it is several times longer. Splitting pages further would change the findings, so it is not done.
+- Reading of scans rests between lines, about every quarter of a second of work, and uses four threads at most.
+- A rest is a sleep, never a loop. ONNX Runtime and llama.cpp are told not to spin while they wait.
+- One value for the whole process (`speed::set`). A change counts from the next rest, the number of threads from the next start of the model.
+- Temperature is not read. The laptop protects itself from overheating in its firmware; the program only works less.
+
+### Safety stops
+
+`guard` asks Windows by documented calls that need no administrator rights.
+
+| What | Limit | What happens |
+|---|---|---|
+| Battery | below 20 % and no charger | work waits before the next page, says why, goes on by itself with a charger or on a press |
+| Memory | less free than the model file and 512 MB | the model does not start; the message says what to close; what was read stays |
+| Disk | 2 GB always stay free | a new document is not taken in and a finished file is not written; the message says why |
+| Graphics card | 3 failures without 10 good answers in between | the model works without it until the next version of the program, also after a restart |
+| Hung card | 15 minutes for one page | counts as a failure |
+| Model that keeps dying | 3 unread pages in a row | the rest of the document is left unchecked for a person |
+
+- One model server at most, and never together with the models that read scans. A stop by the person ends the server.
+- The server is in a job object that ends it when the program ends or crashes. It has a priority below normal, and so has the thread that reads documents.
+- After sleep the work goes on. If the card was lost, the model is started again; time spent asleep counts neither as work nor as a hung card.
+- The program never keeps the computer awake, never changes power settings, never starts with Windows and never stops other processes from outside; a test looks for such calls in the source.
 
 Versions and checksums of the models and libraries are in [`models.lock.json`](../models.lock.json).
 
@@ -83,3 +135,7 @@ Versions and checksums of the models and libraries are in [`models.lock.json`](.
 | holovoice | Shipping updates through GitHub Releases. There, updates are not checked by signature; here a signature is mandatory |
 | inboxscout | Rules against instructions inside a document: the model has no tools, the answer strictly follows the schema |
 | agent-desk | Checking the output for leaks as the last step |
+
+## Comparing pages
+
+`Unread.compare` in the case means that a PDF or a picture has been read and waits for the person; the search has not begun and nothing can be marked or saved. The source and the pieces of the reading stay until then, so turning one page reads only that page again. The command `compare` gives the window the XML of the document, its headers and footers with the corrections applied. `ui/sheets.js` draws exactly the subset of WordprocessingML that `blocks.rs` writes: **a new element in the writer needs a line in the renderer.** Pages are broken by CSS columns: the text of a section stands in columns of the size of its text area, one column is one sheet; pictures and tables anchored to the page are placed over it. No library and no network.

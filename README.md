@@ -6,9 +6,9 @@ A program for Windows (and Linux) that prepares a confidential document for tran
 2. The person translates the resulting file wherever they like, for example in ChatGPT.
 3. **Restore data.** The program puts the real data into the translation and produces a Word file with the formatting of the original.
 
-Input: Word (`.docx`) and PDF, scans included. Output: Word only. Languages: Belarusian, Russian, Ukrainian, English, Italian, in any direction.
+Input: Word (`.docx`), PDF, scans included, and pictures (jpg, png, tif, bmp, webp). Output: Word only. Languages: Belarusian, Russian, Ukrainian, English, Italian, in any direction.
 
-**Status:** in development, version 0.2.0. Word, PDF with text, scans, restoring data into the translation and, on Windows, updating with a button all work. Checked on Linux and on Windows Server 2025, not yet on an ordinary Windows 11. One document is processed at a time; a queue of files is planned next.
+**Status:** in development, version 0.4.0. Digital PDF, scans, photos and pictures become Word pages that look like the original; the person compares every page before anything is hidden. Checked on invented documents only, on Linux, Windows Server 2025 and Windows 11 for ARM; files were checked with the validator of the Open XML SDK, not opened in Microsoft Word itself. One document is processed at a time.
 
 A guide for the user, in Russian: [docs/guide.ru.md](docs/guide.ru.md). For developers: start with [docs/00-overview.md](docs/00-overview.md); the work plan is in [docs/10-roadmap.md](docs/10-roadmap.md).
 

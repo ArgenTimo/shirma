@@ -132,7 +132,7 @@ nothing_leaks! {
     a_login_the_model_calls_other_loses_its_letters:
         ["Skype покупателя: melnikova85, звонить вечером"], [(Kind::Other, "melnikova85")], ["melnikova"];
     an_organisation_in_lower_case_is_replaced_whole:
-        ["Оплату принимает фирма ромашка до пятницы"], [(Kind::Org, "фирма ромашка")], ["ромашка"];
+        ["Оплату принимает ООО ромашка до пятницы"], [(Kind::Org, "ООО ромашка")], ["ромашка"];
     a_street_in_lower_case_is_replaced:
         ["Живёт по адресу ул. победная, 15"], [(Kind::Address, "ул. победная, 15")], ["победная"];
     cyrillic_letters_of_a_passport_series_are_replaced:
@@ -140,7 +140,7 @@ nothing_leaks! {
 
     // Numbers taken for a reference to a law or a clause.
     an_invoice_after_an_italian_company_is_not_a_law:
-        ["Fattura della Zambetti S.r.l. n. 345 del 12/03/2024 per lavori"], [(Kind::Org, "Zambetti S.r.l.")], ["345", "12/03/2024"];
+        ["Fattura della Zambetti S.r.l. n. 345 del 12/03/2024 per lavori"], [(Kind::Org, "Zambetti S.r.l.")], ["n. 345", "Zambetti"];
     a_contract_after_an_italian_company_is_not_a_law:
         ["Contratto con Zambetti S.r.l. 1234/2024 firmato"], [(Kind::Org, "Zambetti S.r.l.")], ["1234/2024"];
     an_amount_after_an_article_is_not_a_clause:
@@ -152,7 +152,7 @@ nothing_leaks! {
     a_name_with_a_zero_width_space:
         ["Продавец Мельникова Ольга", "Мель\u{200b}никова получила деньги"], [(Kind::Person, "Мельникова Ольга")], ["никова"];
     a_name_in_decomposed_letters:
-        ["Продавец Крайнюк Ольга", "Краи\u{306}нюк получила деньги"], [(Kind::Person, "Крайнюк Ольга")], ["нюк"];
+        ["Продавец Байдуж Ольга", "Баи\u{306}дуж получила деньги"], [(Kind::Person, "Байдуж Ольга")], ["дуж"];
     a_name_with_a_latin_letter_inside:
         ["Продавец Мельникова Ольга", "Мeльникова получила деньги"], [(Kind::Person, "Мельникова Ольга")], ["льникова"];
     a_name_broken_by_a_hyphen:

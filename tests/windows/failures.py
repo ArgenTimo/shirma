@@ -117,7 +117,7 @@ with sync_playwright() as p:
         complete()
         assert (code, opened) == (0, 1), (code, opened)
         return "after unlocking the update goes through"
-    w.check("a file is locked (model letters)", lambda: locked("letters.onnx", False))
+    w.check("a file is locked (model letters)", lambda: locked("letters-small.onnx", False))
     w.check("a library is locked by another program", lambda: locked("ggml-base.dll", True))
     w.stop()
 w.finish()

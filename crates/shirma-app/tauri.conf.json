@@ -8,7 +8,7 @@
     "withGlobalTauri": true,
     "windows": [{ "label": "main", "title": "Shirma", "width": 1200, "height": 800, "minWidth": 720, "minHeight": 560, "center": true, "maximized": true, "preventOverflow": true, "generalAutofillEnabled": false, "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-breakpad --disable-crash-reporter" }],
     "security": {
-      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'",
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'",
       "freezePrototype": true
     }
   },

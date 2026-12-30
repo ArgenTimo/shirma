@@ -2,7 +2,7 @@
 //!
 //! Nothing needs to be put back: the finished translation is built on the original's frame.
 
-use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, Piece, prefixes};
+use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, Piece, W_NS, prefixes};
 use crate::numbering;
 use crate::xml::{self, Scanner, TokenKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +42,42 @@ pub fn sanitize(pkg: &mut Package) -> Result<Report, DocxError> {
     }
     properties(pkg);
     strip_comments(pkg)?;
+    unwrap(pkg)?;
     Ok(report)
+}
+
+/// Scripts of AIs read only paragraphs of the body and runs of a paragraph, and do not see what is inside a content
+/// control, a smart tag, a link or a tracked insertion. The text comes out of these wrappers; the finished document
+/// has them again, because it is made from the original.
+fn unwrap(pkg: &mut Package) -> Result<(), DocxError> {
+    const WRAPPERS: [&str; 7] = ["sdt", "sdtContent", "smartTag", "customXml", "hyperlink", "ins", "moveTo"];
+    const SETTINGS: [&str; 4] = ["sdtPr", "sdtEndPr", "smartTagPr", "customXmlPr"];
+    for part in pkg.text_parts() {
+        let src = pkg.part_str(&part)?;
+        let words = prefixes(src, &W_NS).map_err(|e| DocxError::BadXml { part: part.clone(), offset: e.offset })?;
+        let mut edits = Vec::new();
+        let mut block: Option<(usize, &str)> = None;
+        for t in tokens(src, &part)? {
+            let (prefix, name) = t.name.split_once(':').unwrap_or(("", t.name));
+            if let Some((start, open)) = block {
+                if t.kind == TokenKind::Close && name == open {
+                    edits.push((start..t.range.end, String::new()));
+                    block = None;
+                }
+            } else if !words.iter().any(|w| w == prefix) || matches!(t.kind, TokenKind::Text | TokenKind::Other) {
+                continue;
+            } else if SETTINGS.contains(&name) && t.kind == TokenKind::Open {
+                block = Some((t.range.start, name));
+            } else if WRAPPERS.contains(&name) || SETTINGS.contains(&name) {
+                edits.push((t.range, String::new()));
+            }
+        }
+        if !edits.is_empty() {
+            let new = xml::splice(src, edits);
+            pkg.set(&part, new.into_bytes());
+        }
+    }
+    Ok(())
 }
 
 const EMPTY_CONTROL: &str = "<ax:ocx xmlns:ax=\"http://schemas.microsoft.com/office/2006/activeX\" ax:classid=\"{8BD21D10-EC42-11CE-9E0D-00AA006002F3}\" ax:persistence=\"persistPropertyBag\"/>";
@@ -553,6 +588,24 @@ fn replace_media(pkg: &mut Package, report: &mut Report) -> Result<(), DocxError
         }
     }
     Ok(())
+}
+
+/// The way back for a file that was rebuilt by the translator: its grey dots become the pictures of the original.
+pub(crate) fn pictures_back(sent: &mut Package, original: &Package) {
+    let pictures: Vec<&Vec<u8>> = original.entries.iter().filter(|e| is_media(&e.name)).map(|e| &e.data).collect();
+    let mut grey: Vec<&mut crate::docx::Entry> =
+        sent.entries.iter_mut().filter(|e| e.name.contains("media/") && e.data == GRAY_PNG).collect();
+    let number = |name: &str| name.chars().filter(char::is_ascii_digit).collect::<String>().parse::<usize>().ok();
+    let named = grey.iter().all(|e| number(&e.name).is_some_and(|n| (1..=pictures.len()).contains(&n)));
+    grey.sort_by_key(|e| number(&e.name));
+    let count = grey.len();
+    for (i, e) in grey.into_iter().enumerate() {
+        let n = if named { number(&e.name).unwrap_or(1) - 1 } else { i };
+        // Without names only the same number of pictures tells which is which.
+        if let Some(picture) = pictures.get(n).filter(|_| named || count == pictures.len()) {
+            e.data = (*picture).clone();
+        }
+    }
 }
 
 fn clean_links(pkg: &mut Package, rel: &str, report: &mut Report) -> Result<(), DocxError> {

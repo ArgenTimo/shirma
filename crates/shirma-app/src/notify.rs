@@ -10,16 +10,23 @@ use tauri::{AppHandle, Manager, UserAttentionType};
 
 /// Whether the person waits for a translation to be read, not for a document.
 static TRANSLATION: AtomicBool = AtomicBool::new(false);
+/// Long work has begun and its end has not been told. The work itself may take less time than one look at it.
+static BEGUN: AtomicBool = AtomicBool::new(false);
 
 /// Follows the long work of the core. The window cannot do it: a minimised page is put to sleep.
 pub fn follow(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut working = false;
+        let mut waiting = false;
         loop {
             std::thread::sleep(Duration::from_millis(300));
+            // Looked at before the state: a state read earlier would belong to the work before.
+            if !BEGUN.load(Ordering::Relaxed) {
+                continue;
+            }
             let status = app.state::<Office>().desk.call("status", &Value::Null).unwrap_or_default();
             let state = status["state"].as_str().unwrap_or_default();
-            if working {
+            if state != "working" {
+                BEGUN.store(false, Ordering::Relaxed);
                 match state {
                     "ready" if TRANSLATION.load(Ordering::Relaxed) => say(&app, texts::TRANSLATION_READ),
                     "ready" => say(&app, texts::DOCUMENT_READ),
@@ -27,21 +34,35 @@ pub fn follow(app: AppHandle) {
                     _ => {}
                 }
             }
-            working = state == "working";
+            let battery = status["battery"] == true;
+            if battery && !waiting {
+                say(&app, texts::BATTERY);
+            }
+            waiting = battery;
         }
     });
 }
 
 /// Commands that begin or end a step.
 pub fn after(app: &AppHandle, command: &str, answer: &Result<Value, String>) {
+    // The core shows the work as begun before it answers, so an earlier result is never taken for this one.
+    let begun = match (command, answer) {
+        ("open" | "translated" | "pasted" | "compared" | "turn", Ok(_)) => true,
+        ("resume", Ok(v)) => v["step"] == "reading" || v["step"] == "matching",
+        _ => false,
+    };
     match (command, answer) {
-        ("open", Ok(_)) => TRANSLATION.store(false, Ordering::Relaxed),
+        ("compared" | "turn" | "open", Ok(_)) => TRANSLATION.store(false, Ordering::Relaxed),
         ("translated" | "pasted", Ok(_)) => TRANSLATION.store(true, Ordering::Relaxed),
+        ("resume", Ok(v)) => TRANSLATION.store(v["step"] == "matching", Ordering::Relaxed),
         ("save", Ok(v)) if v["path"].is_string() => say(app, texts::MASKED_READY),
         ("save", Ok(_)) => say(app, texts::ANSWER_NEEDED),
         ("finish", Ok(_)) => say(app, texts::TRANSLATION_READY),
         ("save" | "finish", Err(_)) => say(app, texts::STEP_FAILED),
         _ => {}
+    }
+    if begun {
+        BEGUN.store(true, Ordering::Relaxed);
     }
 }
 

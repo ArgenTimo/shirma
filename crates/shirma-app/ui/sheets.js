@@ -1,0 +1,258 @@
+"use strict";
+/* Draws a Word document made by this program the way Word will show it: sheet by sheet, with tables, pictures and headers.
+   It knows exactly what `blocks.rs` writes and nothing more. Lines and pages are broken by the browser itself: the text
+   of a section stands in columns as large as the text area of its sheet, and one column is one sheet.
+   Text goes in only through textContent. */
+
+const Sheets = (() => {
+  const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main", R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const U = 2; // pixels in a point: twice the usual size, so that rounding does not move the lines
+  const px = v => `${v * U}px`, twips = v => (+v || 0) / 20, emu = v => (+v || 0) / 12700;
+  const kids = (e, name) => e ? [...e.children].filter(c => c.localName === name) : [];
+  const kid = (e, name) => kids(e, name)[0];
+  const at = (e, name) => e ? e.getAttributeNS(W, name) : null;
+  const val = (e, name) => at(kid(e, name), "val");
+  const color = v => /^[0-9A-F]{6}$/i.test(v || "") ? `#${v}` : "";
+  const node = (tag, css = {}, ...inside) => { const e = document.createElement(tag); Object.assign(e.style, css); e.append(...inside); return e; };
+  const pen = document.createElement("canvas").getContext("2d");
+
+  /* Line height of the fonts for size 1. */
+  const LINE = { "Courier New": 1.133, "Calibri": 1.221, "Cambria": 1.172, "Verdana": 1.215, "Tahoma": 1.207, "Georgia": 1.136, "Consolas": 1.17 };
+
+  function look(rPr) {
+    const raise = val(rPr, "vertAlign");
+    return {
+      font: at(kid(rPr, "rFonts"), "ascii") || "Times New Roman", size: (+val(rPr, "sz") || 22) / 2, bold: !!kid(rPr, "b"), italic: !!kid(rPr, "i"),
+      strike: !!kid(rPr, "strike"), under: !!kid(rPr, "u"), color: color(val(rPr, "color")), back: color(at(kid(rPr, "shd"), "fill")),
+      spacing: twips(val(rPr, "spacing")), stretch: (+val(rPr, "w") || 100) / 100, raise,
+    };
+  }
+  /* The width of a text, and the distance between its letters: a stretched font is shown with wider or narrower gaps. */
+  function measure(text, l) {
+    const size = l.size * (l.raise ? .65 : 1);
+    pen.font = `${l.italic ? "italic " : ""}${l.bold ? "bold " : ""}${size * U}px "${l.font}"`;
+    pen.fontKerning = "none";
+    pen.textRendering = "geometricPrecision";
+    const n = [...text].length || 1, own = pen.measureText(text).width / U;
+    const gap = l.spacing + own * (l.stretch - 1) / n;
+    return { gap, width: own + gap * n };
+  }
+  function style(l, gap) {
+    return {
+      fontFamily: `"${l.font}"`, fontSize: px(l.size * (l.raise ? .65 : 1)), fontWeight: l.bold ? 700 : 400, fontStyle: l.italic ? "italic" : "normal",
+      textDecoration: [l.under && "underline", l.strike && "line-through"].filter(Boolean).join(" ") || "none", color: l.color || "#000", backgroundColor: l.back,
+      letterSpacing: px(gap), verticalAlign: l.raise === "superscript" ? "super" : l.raise === "subscript" ? "sub" : "",
+    };
+  }
+
+  /* `make.part` is the part being drawn, `make.width` the room for its text. */
+  function paragraph(p, make) {
+    const pPr = kid(p, "pPr"), ind = kid(pPr, "ind"), gaps = kid(pPr, "spacing");
+    const left = twips(at(ind, "left")), right = twips(at(ind, "right")), first = twips(at(ind, "firstLine")) - twips(at(ind, "hanging"));
+    const mark = look(kid(pPr, "rPr")), align = val(pPr, "jc"), rule = at(gaps, "lineRule"), line = +at(gaps, "line") || 0;
+    const out = node("p", {
+      margin: `${px(twips(at(gaps, "before")))} ${px(right)} ${px(twips(at(gaps, "after")))} ${px(left)}`, textIndent: px(first),
+      textAlign: { both: "justify", center: "center", right: "right" }[align] || "left", backgroundColor: color(at(kid(pPr, "shd"), "fill")),
+      breakBefore: kid(pPr, "pageBreakBefore") ? "column" : "",
+    });
+    for (const [side, name] of [["top", "borderTop"], ["bottom", "borderBottom"]]) out.style[name] = border(kid(kid(pPr, "pBdr"), side));
+    // Pieces of the text in order: words, tabs, ends of lines and pictures.
+    const list = [];
+    let field = false;
+    for (const r of kids(p, "r")) {
+      const l = look(kid(r, "rPr"));
+      for (const c of r.children) {
+        if (c.localName === "fldChar") field = at(c, "fldCharType") === "begin";
+        else if (c.localName === "instrText" && field) list.push({ l, field: c.textContent.trim(), text: "0" });
+        else if (c.localName === "t") list.push({ l, text: c.textContent });
+        else if (c.localName === "tab") list.push({ l, tab: true });
+        else if (c.localName === "br") list.push({ l, end: true });
+        else if (c.localName === "drawing") list.push({ l, drawing: c.firstElementChild });
+      }
+    }
+    const written = list.filter(x => x.text);
+    const least = written.length ? Math.min(...written.map(x => x.l.size)) : mark.size;
+    const exact = rule === "exact", times = line && rule === "auto" ? line / 240 : 0;
+    Object.assign(out.style, { fontFamily: `"${(written[0] || { l: mark }).l.font}"`, fontSize: px(least), lineHeight: exact || rule === "atLeast" ? px(twips(line)) : times ? times * (LINE[mark.font] || 1.15) : "normal" });
+    out.style.textUnderlineOffset = ".12em";
+    const inner = exact ? "0" : l => times ? String(times * (LINE[l.font] || 1.15)) : "normal";
+    const stops = kids(kid(pPr, "tabs"), "tab").map(t => ({ at: twips(at(t, "pos")), kind: at(t, "val"), leader: at(t, "leader") })).sort((a, b) => a.at - b.at);
+    const room = make.width - right;
+    const wide = [];
+    let x = left + first, fits = true;
+    const sizes = list.map(x => x.text ? measure(x.text, x.l) : null);
+    list.forEach((it, i) => {
+      if (it.text) {
+        const s = node("span", { ...style(it.l, sizes[i].gap), lineHeight: it.l.raise ? "0" : typeof inner === "string" ? inner : inner(it.l) }, it.text);
+        if (it.field) s.dataset.field = it.field;
+        else if (it.l.stretch !== 1) wide.push([s, it.l, sizes[i].width]);
+        out.append(s);
+        x += sizes[i].width;
+      } else if (it.end) {
+        fits &&= x <= room;
+        out.append(node("br"));
+        x = left;
+      } else if (it.tab) {
+        const stop = stops.find(t => t.at > x + .5) || (first < 0 && left > x + .5 ? { at: left } : { at: (Math.floor(x / 36 + .02) + 1) * 36 });
+        let next = 0;
+        for (let k = i + 1; k < list.length && !list[k].tab && !list[k].end; k++) next += sizes[k]?.width || 0;
+        const width = Math.max(0, stop.at - x - (stop.kind === "right" ? next + .3 : stop.kind === "center" ? next / 2 : 0));
+        const s = node("i", { display: "inline-block", textIndent: 0, width: px(width), borderBottom: stop.leader === "dot" ? `${px(.8)} dotted #000` : stop.leader || it.l.under ? `${px(.5)} solid #000` : "" });
+        out.append(s);
+        x += width;
+      } else if (it.drawing) {
+        x += drawing(it.drawing, out, make);
+      }
+    });
+    fits &&= x <= room;
+    // What fits in one line in Word stays in one line here, whatever a fraction of a pixel says.
+    out.style.whiteSpace = fits && list.length ? "pre" : "pre-wrap";
+    // A stretched font cannot be broken into lines, so it is really stretched only where nothing has to be broken.
+    if (fits) for (const [s, l, width] of wide) Object.assign(s.style, { display: "inline-block", textIndent: 0, letterSpacing: px(l.spacing), transformOrigin: "0 0", transform: `scaleX(${l.stretch})`, marginRight: px(width - (width - l.spacing * s.textContent.length) / l.stretch - l.spacing * s.textContent.length) });
+    // Word makes the spaces of a full line a little narrower when one more word fits in then.
+    if (!fits && align === "both") out.style.wordSpacing = "-.07em";
+    if (!written.length && !list.some(x => x.drawing?.localName === "inline")) out.append(node("br"));
+    out.dataset.n = make.numbers.get(p);
+    out.dataset.part = make.part;
+    return out;
+  }
+  function border(b) {
+    const kind = at(b, "val");
+    if (!b || kind === "nil" || kind === "none") return "none";
+    return `${Math.max(1, (+at(b, "sz") || 4) / 8 * U)}px ${kind === "double" ? "double" : "solid"} ${color(at(b, "color")) || "#000"}`;
+  }
+  function drawing(d, out, make) {
+    const size = kid(d, "extent"), w = emu(size.getAttribute("cx")), h = emu(size.getAttribute("cy"));
+    const link = d.getElementsByTagNameNS("*", "blip")[0]?.getAttributeNS(R, "embed");
+    const img = node("img", { width: px(w), height: px(h) });
+    img.alt = "";
+    Object.assign(img.dataset, { part: make.part, link });
+    if (d.localName === "inline") { out.append(img); return w; }
+    const place = name => emu(kid(kid(d, name), "posOffset")?.textContent);
+    const mark = node("i");
+    out.append(mark);
+    Object.assign(img.style, { position: "absolute", left: px(place("positionH")), top: px(place("positionV")) });
+    make.loose.push({ mark, what: img, behind: d.getAttribute("behindDoc") === "1" });
+    return 0;
+  }
+  function table(t, make) {
+    const pr = kid(t, "tblPr"), widths = kids(kid(t, "tblGrid"), "gridCol").map(c => twips(at(c, "w"))), pads = kid(pr, "tblCellMar");
+    const pad = [twips(at(kid(pads, "left"), "w")), twips(at(kid(pads, "right"), "w"))];
+    const out = node("table", { tableLayout: "fixed", borderCollapse: "collapse", width: px(widths.reduce((a, b) => a + b, 0)), marginLeft: px(twips(at(kid(pr, "tblInd"), "w"))) });
+    out.append(node("colgroup", {}, ...widths.map(w => node("col", { width: px(w) }))));
+    const head = node("thead"), body = node("tbody"), merged = new Map();
+    for (const r of kids(t, "tr")) {
+      const trPr = kid(r, "trPr"), height = twips(val(trPr, "trHeight")), row = node("tr", { height: height ? px(height) : "" });
+      let col = 0;
+      for (const c of kids(r, "tc")) {
+        const cPr = kid(c, "tcPr"), span = +val(cPr, "gridSpan") || 1, merge = kid(cPr, "vMerge"), from = col, sides = kid(cPr, "tcBorders");
+        col += span;
+        const lines = Object.fromEntries(["top", "right", "bottom", "left"].map(s => [s, border(kid(sides, s))]));
+        if (merge && at(merge, "val") !== "restart") {
+          const above = merged.get(from);
+          if (above) { above.rowSpan++; above.style.borderBottom = lines.bottom; }
+          continue;
+        }
+        const width = widths.slice(from, col).reduce((a, b) => a + b, 0);
+        const cell = node("td", { padding: `0 ${px(pad[1])} 0 ${px(pad[0])}`, verticalAlign: { center: "middle", bottom: "bottom" }[val(cPr, "vAlign")] || "top", backgroundColor: color(at(kid(cPr, "shd"), "fill")) });
+        for (const s in lines) cell.style[`border${s[0].toUpperCase()}${s.slice(1)}`] = lines[s];
+        cell.colSpan = span;
+        if (merge) merged.set(from, cell); else merged.delete(from);
+        const turn = val(cPr, "textDirection"), inside = blocks(c, { ...make, width: turn ? height || 200 : width - pad[0] - pad[1] });
+        // Text that runs up is text that runs down, turned over.
+        cell.append(...turn ? [node("div", { writingMode: "vertical-rl", height: height ? px(height) : "", margin: "auto", transform: turn === "btLr" ? "rotate(180deg)" : "" }, ...inside)] : inside);
+        row.append(cell);
+      }
+      (kid(trPr, "tblHeader") && !body.children.length ? head : body).append(row);
+    }
+    if (head.children.length) out.append(head);
+    out.append(body);
+    const place = kid(pr, "tblpPr");
+    if (!place) return out;
+    const mark = node("div");
+    Object.assign(out.style, { position: "absolute", marginLeft: 0, left: px(twips(at(place, "tblpX"))), top: px(twips(at(place, "tblpY"))) });
+    make.loose.push({ mark, what: out, next: true });
+    return mark;
+  }
+  const blocks = (from, make) => [...from.children].flatMap(b => b.localName === "p" ? [paragraph(b, make)] : b.localName === "tbl" ? [table(b, make)] : []);
+
+  /* `under` is a hidden place in the window: sizes are known only for what stands in it.
+     Returns the sheets; `open(n)` gives a sheet to show, `where` tells on which sheets a paragraph stands. */
+  function lay(parts, under) {
+    const read = name => { const d = new DOMParser().parseFromString(parts[name], "application/xml"); return { root: d.documentElement, numbers: new Map([...d.getElementsByTagNameNS(W, "p")].map((p, i) => [p, i])) }; };
+    const main = read("word/document.xml"), body = kid(main.root, "body"), targets = {};
+    for (const l of new DOMParser().parseFromString(parts["word/_rels/document.xml.rels"] || "<a/>", "application/xml").documentElement.children) targets[l.getAttribute("Id")] = `word/${l.getAttribute("Target")}`;
+    const sections = [];
+    let some = [];
+    for (const b of body.children) {
+      if (b.localName === "sectPr") { sections.push({ pr: b, some }); break; }
+      some.push(b);
+      const pr = kid(kid(b, "pPr"), "sectPr");
+      if (pr) { sections.push({ pr, some }); some = []; }
+    }
+    const sheets = [], where = new Map(), holder = node("div", { position: "absolute", left: 0, top: 0, visibility: "hidden" });
+    holder.className = "leaf";
+    under.append(holder);
+    const note = (p, n) => { const k = `${p.dataset.part} ${p.dataset.n}`; if (!where.has(k)) where.set(k, new Set()); where.get(k).add(n); };
+    let number = 0;
+    for (const { pr, some } of sections) {
+      const size = kid(pr, "pgSz"), mar = kid(pr, "pgMar"), of = k => twips(at(mar, k));
+      const width = twips(at(size, "w")), height = twips(at(size, "h")), room = width - of("left") - of("right");
+      const edges = {};
+      for (const kind of ["header", "footer"]) for (const ref of kids(pr, `${kind}Reference`)) {
+        const name = targets[ref.getAttributeNS(R, "id")];
+        if (!parts[name]) continue;
+        const part = read(name), loose = [], box = node("div", { position: "absolute", left: px(of("left")), width: px(room) }, ...blocks(part.root, { part: name, numbers: part.numbers, width: room, loose }));
+        box.style[kind === "header" ? "top" : "bottom"] = px(of(kind));
+        box.style.display = "flow-root";
+        holder.append(box);
+        edges[kind + at(ref, "type")] = { box, loose, high: box.offsetHeight / U };
+        box.remove();
+      }
+      const high = kind => Math.max(0, ...["default", "first"].map(t => edges[kind + t]?.high || 0));
+      // A tall header moves the text down, as in Word.
+      const top = Math.max(of("top"), high("header") > 2 ? of("header") + high("header") : 0), bottom = Math.max(of("bottom"), high("footer") > 2 ? of("footer") + high("footer") : 0);
+      const loose = [], holds = node("w"), make = { part: "word/document.xml", numbers: main.numbers, width: room, loose };
+      some.forEach(b => holds.append(...b.localName === "p" ? [paragraph(b, make)] : b.localName === "tbl" ? [table(b, make)] : []));
+      const flow = node("div", { position: "absolute", left: px(of("left")), top: px(top), width: px(room), height: px(Math.max(20, height - top - bottom)), columnWidth: px(room), columnGap: px(width), columnFill: "auto", widows: 1, orphans: 1 }, ...holds.childNodes);
+      holder.append(flow);
+      const step = (room + width) * U, start = flow.getBoundingClientRect().left;
+      const column = r => Math.max(0, Math.floor((r.left - start + step / 2 - room * U / 2) / step + .25));
+      const base = sheets.length, count = Math.max(1, Math.round((flow.scrollWidth + width * U) / step));
+      const from = at(kid(pr, "pgNumType"), "start");
+      if (from) number = +from - 1;
+      for (let i = 0; i < count; i++) sheets.push({ width, height, flow, shift: i * step, left: px(of("left")), number: ++number, over: [], behind: [], edges: ["header", "footer"].map(k => edges[k + (i === 0 && kid(pr, "titlePg") ? "first" : "default")]).filter(Boolean) });
+      const last = r => Math.min(base + column(r), sheets.length - 1);
+      for (const p of flow.querySelectorAll("p")) for (const r of p.getClientRects()) note(p, last(r));
+      for (const x of loose) {
+        const mark = x.next ? x.mark.nextElementSibling || x.mark : x.mark, r = mark.getClientRects()[0], n = r ? last(r) : base;
+        sheets[n][x.behind ? "behind" : "over"].push(x.what);
+        for (const p of x.what.querySelectorAll("p")) note(p, n);
+      }
+      for (const img of flow.querySelectorAll("img")) img.dataset.sheet = last(img.getClientRects()[0] || flow.getBoundingClientRect());
+      for (let i = base; i < sheets.length; i++) for (const e of sheets[i].edges) for (const p of e.box.querySelectorAll("p")) note(p, i);
+      for (const f of flow.querySelectorAll("[data-field]")) f.textContent = f.dataset.field === "PAGE" ? sheets[last(f.getClientRects()[0])].number : f.dataset.field;
+      flow.remove();
+    }
+    if (!sheets.length) throw new Error("no sheets"); // damaged XML: the caller goes on without the picture
+    for (const s of sheets) for (const f of s.flow.querySelectorAll("[data-field=NUMPAGES]")) f.textContent = sheets.length;
+    holder.remove();
+    /* A sheet scaled to `scale`; the same text may stand on two sheets at once, so everything shown is a copy. */
+    const open = (n, scale) => {
+      const s = sheets[n], leaf = node("div", { width: px(s.width), height: px(s.height), transform: `scale(${scale / U})` }), window = node("div", { position: "absolute", inset: 0, overflow: "hidden" });
+      leaf.className = "leaf";
+      const flow = s.flow.cloneNode(true);
+      flow.style.left = `calc(${s.left} - ${s.shift}px)`;
+      window.append(flow);
+      const edges = s.edges.flatMap(e => [...e.loose.map(x => x.what), e.box]).map(e => e.cloneNode(true));
+      for (const e of edges) for (const f of e.querySelectorAll("[data-field]")) f.textContent = f.dataset.field === "PAGE" ? s.number : sheets.length;
+      leaf.append(...edges, ...s.behind.map(e => e.cloneNode(true)), window, ...s.over.map(e => e.cloneNode(true)));
+      const box = node("div", { width: `${s.width * scale}px`, height: `${s.height * scale}px` }, leaf);
+      box.className = "leaves";
+      box.pictures = [...leaf.querySelectorAll("img")].filter(i => i.dataset.sheet === undefined || +i.dataset.sheet === n);
+      return box;
+    };
+    return { sheets, where, open };
+  }
+  return { lay };
+})();

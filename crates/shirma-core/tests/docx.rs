@@ -161,7 +161,7 @@ fn a_number_with_non_breaking_hyphens_is_hidden_and_comes_back() {
     let p = package(body);
     let ps = p.paragraphs().unwrap();
     let at = ps[0].text.find("700-11-22").unwrap();
-    let findings = vec![vec![Finding { range: at..at + 9, kind: Kind::Phone }]];
+    let findings = vec![vec![Finding::new(at..at + 9, Kind::Phone)]];
     let h = hide::hide(&p, &ps, &findings, 1).unwrap();
     assert!(h.leaks.is_empty());
     let out = Package::read(&h.file).unwrap();
@@ -264,7 +264,7 @@ fn a_waiting_person_hears_how_much_is_restored() {
     let ps = p.paragraphs().unwrap();
     let mark = |i: usize, word: &str, kind| {
         let at = ps[i].text.find(word).unwrap();
-        Finding { range: at..at + word.len(), kind }
+        Finding::new(at..at + word.len(), kind)
     };
     let found = [
         vec![mark(0, "Зуев Игорь", Kind::Person), mark(0, "482913", Kind::DocNumber)],
@@ -277,4 +277,192 @@ fn a_waiting_person_hears_how_much_is_restored() {
     restore::restore_telling(&source, &sent, h.lang, &[], &|percent| heard.borrow_mut().push(percent)).unwrap();
     let heard = heard.into_inner();
     assert!(heard.is_sorted() && heard.first() == Some(&5) && heard.last() == Some(&90), "{heard:?}");
+}
+
+fn run(look: &str, text: &str) -> String {
+    let look = if look.is_empty() { String::new() } else { format!("<w:rPr>{look}</w:rPr>") };
+    format!("<w:r>{look}<w:t xml:space=\"preserve\">{text}</w:t></w:r>")
+}
+
+/// The words of the finished document that are bold, one string for each run.
+fn bold(p: &Package) -> Vec<String> {
+    let runs = doc(p).split("<w:r>").filter(|r| r.contains("<w:b/>"));
+    runs.filter_map(|r| r.split_once("preserve\">")?.1.split_once("</w:t>")).map(|(t, _)| t.to_string()).collect()
+}
+
+#[test]
+fn bold_words_in_another_order_stay_bold_where_the_translator_put_them() {
+    let body = format!("<w:p>{}{}{}</w:p>", run("", "Право имеет "), run("<w:b/>", "покупатель"), run("", " товара"));
+    let sent = format!("{}{}", run("<w:b/>", "The buyer"), run("", " of the goods has the right"));
+    let p = back(&body, |t| t.replace(&body, &format!("<w:p>{sent}</w:p>")));
+    assert_eq!(bold(&p), ["The buyer"]);
+    assert_eq!(p.paragraphs().unwrap()[0].text, "The buyer of the goods has the right");
+}
+
+#[test]
+fn text_put_into_one_run_does_not_become_bold_as_a_whole() {
+    let body = format!(
+        "<w:p>{}{}{}</w:p>",
+        run("<w:b/>", "Продавец:"),
+        run("", " фирма, именуемая «"),
+        run("<w:b/>", "Сторона") + &run("", "», обязуется передать товар")
+    );
+    let flat = "Seller: a company referred to as the “Party”, undertakes to hand over the goods";
+    let sent = format!("<w:p>{}{}</w:p>", run("<w:b/>", flat), run("", ""));
+    let p = back(&body, |t| t.replace(&body, &sent));
+    assert_eq!(bold(&p), ["Seller:", "Party"]);
+    assert_eq!(p.paragraphs().unwrap()[0].text, flat);
+}
+
+#[test]
+fn a_hidden_name_takes_its_bold_type_to_its_new_place() {
+    let body =
+        format!("<w:p>{}{}{}</w:p>", run("", "Ключи получил "), run("<w:b/>", "Зуев Игорь"), run("", " вчера днём"));
+    let p = package(&body);
+    let ps = p.paragraphs().unwrap();
+    let at = ps[0].text.find("Зуев").unwrap();
+    let findings = vec![vec![Finding::new(at..at + "Зуев Игорь".len(), Kind::Person)]];
+    let h = hide::hide(&p, &ps, &findings, 1).unwrap();
+    let mut sent = p.clone();
+    let text = format!("<w:p>{}</w:p>", run("", &format!("{} отримав ключі вчора вдень", h.replacements[0].mock)));
+    sent.set("word/document.xml", doc(&p).replace(&body, &text).into_bytes());
+    let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::Ru, &[]).unwrap();
+    let out = Package::read(&r.file).unwrap();
+    assert_eq!(bold(&out), ["Зуев Игорь"]);
+    assert_eq!(out.paragraphs().unwrap()[0].text, "Зуев Игорь отримав ключі вчора вдень");
+}
+
+#[test]
+fn a_new_paragraph_stands_beside_its_neighbour_without_a_number() {
+    let item = |t: &str| {
+        format!(
+            "<w:p><w:pPr><w:numPr><w:numId w:val=\"1\"/></w:numPr><w:jc w:val=\"both\"/></w:pPr>{}</w:p>",
+            run("", t)
+        )
+    };
+    let first = item("Стороны подписали договор аренды помещения в двух экземплярах");
+    let second = item("Арендная плата вносится до 5 числа каждого месяца");
+    let p = back(&format!("{first}{second}"), |_| {
+        let lines = [
+            "The parties signed the lease agreement for the premises in two copies",
+            "The rent is paid before the 5 day of every month",
+            "Translator’s remark",
+        ];
+        format!("<w:document xmlns:w=\"{W}\"><w:body>{}</w:body></w:document>", lines.map(item).concat())
+    });
+    let xml = doc(&p);
+    assert_eq!(xml.matches("<w:numPr>").count(), 2);
+    assert!(
+        xml.contains("<w:p><w:pPr><w:jc w:val=\"both\"/></w:pPr><w:r><w:t xml:space=\"preserve\">Translator’s remark")
+    );
+}
+
+#[test]
+fn pictures_that_the_translator_dropped_are_still_there() {
+    let picture = "<w:p><w:r><w:drawing><q:x xmlns:q=\"urn:q\"/></w:drawing></w:r></w:p>";
+    let body = format!("<w:p>{}</w:p>{picture}<w:p>{}</w:p>", run("", "Справка о здоровье"), run("", "Подпись врача"));
+    let p = back(&body, |t| {
+        t.replace(picture, "").replace("Справка о здоровье", "Health certificate").replace("Подпись врача", "Signature")
+    });
+    let expected = body.replace("Справка о здоровье", "Health certificate").replace("Подпись врача", "Signature");
+    assert!(doc(&p).contains(&expected), "{}", doc(&p));
+}
+
+#[test]
+fn a_row_with_an_exact_height_grows_only_when_its_text_is_cut() {
+    let row = |t: &str| {
+        format!(
+            "<w:tr><w:trPr><w:trHeight w:val=\"300\" w:hRule=\"exact\"/></w:trPr><w:tc><w:tcPr><w:tcW w:w=\"1800\" w:type=\"dxa\"/></w:tcPr><w:p>{}</w:p></w:tc></w:tr>",
+            run("", t)
+        )
+    };
+    let body = format!("<w:tbl>{}{}</w:tbl>", row("Подпись"), row("Дата"));
+    let p = back(&body, |t| t.replace("Подпись", "Signature of the authorised person").replace("Дата", "Date"));
+    assert_eq!(doc(&p).matches("w:hRule=\"exact\"").count(), 1);
+    assert_eq!(doc(&p).matches("w:hRule=\"atLeast\"").count(), 1);
+}
+
+#[test]
+fn a_formula_is_never_rewritten() {
+    let formula = "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>S=a·b</m:t></m:r></m:oMath>";
+    let body = format!("<w:p>{formula}{}</w:p>", run("", " — формула площади"));
+    let p = back(&body, |t| t.replace("формула площади", "the formula of the area"));
+    assert!(doc(&p).contains(formula));
+    assert_eq!(p.paragraphs().unwrap()[0].text, "S=a·b — the formula of the area");
+}
+
+#[test]
+fn a_script_that_reads_only_plain_runs_sees_links_and_controls() {
+    let link = format!("<w:hyperlink w:anchor=\"a\">{}</w:hyperlink>", run("<w:u w:val=\"single\"/>", "сайте"));
+    let control = format!(
+        "<w:sdt><w:sdtPr><w:id w:val=\"7\"/></w:sdtPr><w:sdtContent><w:p>{}</w:p></w:sdtContent></w:sdt>",
+        run("", "Город Лида")
+    );
+    let body = format!("<w:p>{}{link}{}</w:p>{control}", run("", "Опубликовано на "), run("", " вчера"));
+    let p = package(&body);
+    let ps = p.paragraphs().unwrap();
+    let h = hide::hide(&p, &ps, &vec![vec![]; ps.len()], 1).unwrap();
+    let mut sent = Package::read(&h.file).unwrap();
+    for tag in ["w:hyperlink", "w:sdt"] {
+        assert!(!doc(&sent).contains(tag), "{}", doc(&sent));
+    }
+    let to = |t: &str| {
+        t.replace("Опубликовано на", "Published on")
+            .replace("сайте", "the site")
+            .replace("вчера", "yesterday")
+            .replace("Город Лида", "City of Lida")
+    };
+    let text = to(doc(&sent));
+    sent.set("word/document.xml", text.into_bytes());
+    let source = Source { package: &p, paragraphs: &ps, replacements: &[], lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::En, &[]).unwrap();
+    assert!(doc(&Package::read(&r.file).unwrap()).contains(&to(&body)));
+}
+
+#[test]
+fn text_without_a_place_between_tabs_is_neither_lost_nor_doubled() {
+    let body =
+        "<w:p><w:r><w:tab/><w:t>Гринько Артём</w:t><w:tab/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r></w:p>";
+    for text in ["one\ttwo\tthree", "\t\tone two three", "one two three\t\t", "one\t\t two three\t\t"] {
+        let new = back(body, |t| {
+            let start = t.find("<w:tab/>").unwrap();
+            let end = t.rfind("</w:p>").unwrap();
+            let runs = text.replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">");
+            format!("{}<w:t xml:space=\"preserve\">{runs}</w:t></w:r>{}", &t[..start], &t[end..])
+        });
+        let found = new.paragraphs().unwrap()[0].text.clone();
+        assert_eq!(found.split_whitespace().collect::<Vec<_>>(), ["one", "two", "three"], "{text:?} {found:?}");
+    }
+}
+
+#[test]
+fn a_file_made_anew_gets_the_original_pictures() {
+    let mut p = package(&format!("<w:p>{}</w:p>", run("", "Справка о здоровье пациента")));
+    p.add("word/media/image1.png", b"first".to_vec());
+    p.add("word/media/image2.png", b"second".to_vec());
+    let ps = p.paragraphs().unwrap();
+    let h = hide::hide(&p, &ps, &vec![vec![]; ps.len()], 1).unwrap();
+    let grey = Package::read(&h.file).unwrap();
+    let grey = &grey.entries.iter().find(|e| e.name.contains("media/")).unwrap().data;
+    let foreign = "A long story that has nothing to do with the certificate at all, not a single word. ";
+    let mut sent = package(&format!("<w:p>{}</w:p>", run("", foreign)).repeat(20));
+    sent.add("word/media/image2.png", grey.clone());
+    let source = Source { package: &p, paragraphs: &ps, replacements: &[], lang: Lang::Ru };
+    let r = restore::restore(&source, &sent, Lang::En, &[]).unwrap();
+    assert_eq!(r.mode, restore::Mode::AsSent);
+    let file = Package::read(&r.file).unwrap();
+    assert!(file.entries.iter().any(|e| e.name == "word/media/image2.png" && e.data == b"second"));
+}
+
+#[test]
+fn a_text_that_unpacks_beyond_measure_is_refused() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    for _ in 0..65 {
+        std::io::Write::write_all(&mut zip, &vec![b' '; 1 << 20]).unwrap();
+    }
+    let file = zip.finish().unwrap().into_inner();
+    assert!(file.len() < 1 << 20);
+    assert!(matches!(Package::read(&file), Err(shirma_core::docx::DocxError::TooLarge)));
 }

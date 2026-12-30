@@ -34,6 +34,11 @@ with sync_playwright() as p:
         time.sleep(2)
     assert new != old, "the version has not changed"
     say("updated to", new); g.screenshot(path=shots / "3.png")
+    g.locator(".news").wait_for(timeout=10000)
+    assert g.locator(".news li").count() and g.locator("#notice").is_hidden(), "the news are not a quiet panel"
+    button(g, "newsRead").click()
+    g.locator(".news").wait_for(state="detached", timeout=10000)
+    assert g.evaluate("core('news')")["since"] is None, "the news were not remembered as read"
 
     offline()
     button(g, "update").click()
@@ -42,7 +47,7 @@ with sync_playwright() as p:
     say("offline, the update button says:", g.locator("#notice p").inner_text())
     button(g, "close").click()
 
-    say("PDF:", read(g, source, "4"))
+    say("PDF:", read(g, source, "4", word=["Ковалевич", "2847561", "Барыкина", "BY86AKBB30120000751930000000"]))
     masked = save(g); g.screenshot(path=shots / "5.png")
     hidden = text(masked)
     for secret in SECRETS:

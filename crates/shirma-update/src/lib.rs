@@ -19,6 +19,8 @@ pub enum UpdateError {
     /// The signature, checksum or description does not match.
     Untrusted,
     Disk,
+    /// The person has stopped the download. What is here stays for the next time.
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,9 +38,13 @@ pub struct Release {
 const MAX_ABOUT: u64 = 64 * 1024;
 const MAX_INSTALLER: u64 = 1 << 30;
 /// A connection is given up only when nothing at all arrives for this long. The whole download has no time limit.
-const STALL: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 60_000 });
+const STALL: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 20_000 });
 /// How many times in a row a download may fail to move forward before the person is told.
-const TRIES: u32 = 3;
+/// Each next pause is longer: about five minutes in all, enough to restart a router or to change the network.
+const TRIES: u32 = if cfg!(test) { 3 } else { 30 };
+/// The site answers, but not with the file: waiting helps little.
+const WRONG: u32 = TRIES / 3;
+const LONGEST: u32 = 5;
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 2_000 });
 /// The signature applies only to Shirma releases: it will not fit anywhere else.
 const PURPOSE: &[u8] = b"shirma release v1\n";
@@ -174,11 +180,12 @@ impl Updates {
 
     /// Downloads the installer. A file with an executable name appears only after the checksum is verified.
     /// A broken download goes on from where it stopped, also after a restart of the program.
+    /// `progress` gets the bytes here and in all; it is also asked while the network is away. `false` stops.
     pub fn download(
         &self,
         release: &Release,
         folder: &Path,
-        mut progress: impl FnMut(u64, u64),
+        mut progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<PathBuf, UpdateError> {
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -219,11 +226,17 @@ impl Updates {
     }
 
     /// Brings all bytes, over as many connections as it takes, while each few attempts move it forward.
-    fn fetch(&self, release: &Release, part: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), UpdateError> {
+    fn fetch(
+        &self,
+        release: &Release,
+        part: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<(), UpdateError> {
         let (mut best, mut idle) = (length(part), 0);
         loop {
-            match self.connect(release, part, progress) {
+            match self.connect(release, part, &mut idle, progress) {
                 Err(UpdateError::Network) => {}
+                Err(UpdateError::Stopped) => return Err(UpdateError::Stopped),
                 Err(e) => {
                     // Not our file, or no room: do not keep the space taken.
                     let _ = std::fs::remove_file(part);
@@ -234,15 +247,27 @@ impl Updates {
             let now = length(part);
             idle = if now > best { 0 } else { idle + 1 };
             best = best.max(now);
-            if idle == TRIES {
+            if idle >= TRIES {
                 return Err(UpdateError::Network);
             }
-            std::thread::sleep(PAUSE);
+            // In short steps: the person may press the button meanwhile.
+            for _ in 0..idle.clamp(1, LONGEST) {
+                std::thread::sleep(PAUSE);
+                if !progress(now.min(release.size), release.size) {
+                    return Err(UpdateError::Stopped);
+                }
+            }
         }
     }
 
     /// One connection: adds to the part what the site gives.
-    fn connect(&self, release: &Release, part: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), UpdateError> {
+    fn connect(
+        &self,
+        release: &Release,
+        part: &Path,
+        idle: &mut u32,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<(), UpdateError> {
         let disk = |_| UpdateError::Disk;
         let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(part).map_err(disk)?;
         let mut done = file.seek(SeekFrom::End(0)).map_err(disk)?;
@@ -256,8 +281,10 @@ impl Updates {
         let answer = match self.get(&release.file, done) {
             Ok(answer) => answer,
             Err(e) => {
-                if matches!(e, ureq::Error::StatusCode(416)) {
-                    file.set_len(0).map_err(disk)?;
+                match e {
+                    ureq::Error::StatusCode(416) => file.set_len(0).map_err(disk)?,
+                    ureq::Error::StatusCode(_) => *idle += WRONG,
+                    _ => {}
                 }
                 return Err(UpdateError::Network);
             }
@@ -267,6 +294,7 @@ impl Updates {
         // A web page or a cut answer must not replace the bytes that are already here.
         let page = answer.headers().get("content-type").is_some_and(|t| t.as_bytes().starts_with(b"text/html"));
         if page || answer.body().content_length().is_some_and(|l| l < rest) {
+            *idle += WRONG;
             return Err(UpdateError::Network);
         }
         if !goes_on {
@@ -275,7 +303,7 @@ impl Updates {
         }
         let mut from = answer.into_body().into_reader().take(rest + 1);
         let mut buffer = vec![0u8; 1 << 16];
-        progress(done, release.size);
+        let mut go = progress(done, release.size);
         while done <= release.size {
             let n = match from.read(&mut buffer) {
                 Ok(0) => break,
@@ -287,9 +315,15 @@ impl Updates {
             };
             file.write_all(&buffer[..n]).map_err(disk)?;
             done += n as u64;
-            progress(done.min(release.size), release.size);
+            go = progress(done.min(release.size), release.size);
+            if !go {
+                break;
+            }
         }
         file.sync_all().map_err(disk)?;
+        if !go && done < release.size {
+            return Err(UpdateError::Stopped);
+        }
         match done.cmp(&release.size) {
             std::cmp::Ordering::Less => Err(UpdateError::Network),
             std::cmp::Ordering::Equal => Ok(()),
@@ -455,7 +489,10 @@ mod tests {
             let updates = Updates { address, key: key.clone(), current: "0.1.0".into() };
             let release = updates.check().unwrap().unwrap();
             let mut last = 0;
-            let got = updates.download(&release, &folder.0, |done, _| last = done);
+            let got = updates.download(&release, &folder.0, |done, _| {
+                last = done;
+                true
+            });
             assert_eq!(got.as_ref().map(|_| ()).map_err(|e| *e), want);
             assert_eq!(files(&folder).iter().any(|f| f.ends_with(".exe")), want.is_ok());
             if let Ok(path) = got {
@@ -482,7 +519,12 @@ mod tests {
             }
         });
         let (folder, mut seen) = (folder("slow"), vec![]);
-        updates.download(&release, &folder.0, |done, all| seen.push((done, all))).unwrap();
+        updates
+            .download(&release, &folder.0, |done, all| {
+                seen.push((done, all));
+                true
+            })
+            .unwrap();
         assert!(seen.len() >= 10 && seen.is_sorted() && seen.iter().all(|s| s.1 == 300_000), "{seen:?}");
     }
 
@@ -499,7 +541,7 @@ mod tests {
             }
         });
         let folder = folder("breaks");
-        let path = updates.download(&release, &folder.0, |_, _| {}).unwrap();
+        let path = updates.download(&release, &folder.0, |_, _| true).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), data());
         assert_eq!(*asked.lock().unwrap(), [0, 50_000, 100_000, 150_000, 200_000, 250_000]);
     }
@@ -521,12 +563,17 @@ mod tests {
             }
         });
         let folder = folder("second");
-        assert_eq!(updates.download(&release, &folder.0, |_, _| {}), Err(UpdateError::Network));
+        assert_eq!(updates.download(&release, &folder.0, |_, _| true), Err(UpdateError::Network));
         let part = folder.0.join(&files(&folder)[0]);
         assert_eq!(std::fs::read(&part).unwrap(), data()[..40_000]);
         up.store(true, Ordering::Relaxed);
         let mut first = None;
-        let path = updates.download(&release, &folder.0, |done, _| _ = first.get_or_insert(done)).unwrap();
+        let path = updates
+            .download(&release, &folder.0, |done, _| {
+                first.get_or_insert(done);
+                true
+            })
+            .unwrap();
         assert_eq!((first, std::fs::read(&path).unwrap()), (Some(40_000), data()));
 
         // A leftover that is damaged, complete but damaged, or too long does not get in the way.
@@ -534,10 +581,40 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&part, leftover).unwrap();
             std::fs::write(folder.0.join("Old.exe"), "old").unwrap();
-            updates.download(&release, &folder.0, |_, _| {}).unwrap();
+            updates.download(&release, &folder.0, |_, _| true).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), data());
             assert_eq!(files(&folder), ["S.exe", "latest.json", "latest.json.sig"]);
         }
+    }
+
+    #[test]
+    fn a_stopped_download_keeps_its_part_and_goes_on() {
+        let away = Arc::new(AtomicBool::new(false));
+        let lost = away.clone();
+        let (updates, release) = release(move |from, to| {
+            if !lost.load(Ordering::Relaxed) {
+                honest(to, "S.exe", from, &[], "", &data());
+            }
+        });
+        let folder = folder("stopped");
+        assert_eq!(updates.download(&release, &folder.0, |done, _| done < 100_000), Err(UpdateError::Stopped));
+        let kept = length(&folder.0.join(&files(&folder)[0]));
+        assert!((100_000..300_000).contains(&kept));
+        // The button works also while there is no network.
+        away.store(true, Ordering::Relaxed);
+        let mut asked = 0;
+        let stop = |done, _| {
+            asked += 1;
+            done == kept && asked < 2
+        };
+        assert_eq!(updates.download(&release, &folder.0, stop), Err(UpdateError::Stopped));
+        away.store(false, Ordering::Relaxed);
+        let mut first = None;
+        let path = updates.download(&release, &folder.0, |done, _| {
+            first.get_or_insert(done);
+            true
+        });
+        assert_eq!((first, std::fs::read(path.unwrap()).unwrap()), (Some(kept), data()));
     }
 
     #[test]
@@ -551,7 +628,7 @@ mod tests {
         let folder = folder("ready");
         // Two presses at once.
         std::thread::scope(|s| {
-            let both = [(); 2].map(|()| s.spawn(|| updates.download(&release, &folder.0, |_, _| {}).unwrap()));
+            let both = [(); 2].map(|()| s.spawn(|| updates.download(&release, &folder.0, |_, _| true).unwrap()));
             for press in both {
                 assert_eq!(std::fs::read(press.join().unwrap()).unwrap(), data());
             }
@@ -559,7 +636,7 @@ mod tests {
         assert_eq!(count.load(Ordering::Relaxed), 1);
         // Replaced in the meantime.
         std::fs::write(folder.0.join("S.exe"), vec![1; 300_000]).unwrap();
-        let path = updates.download(&release, &folder.0, |_, _| {}).unwrap();
+        let path = updates.download(&release, &folder.0, |_, _| true).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), data());
         assert_eq!(count.load(Ordering::Relaxed), 2);
     }
@@ -569,7 +646,7 @@ mod tests {
         let (updates, release) = release(|from, to| honest(to, "S.exe", from, &[], "", &data()));
         let folder = folder("unfinished");
         assert_eq!(updates.unfinished(&folder.0), None);
-        let path = updates.download(&release, &folder.0, |_, _| {}).unwrap();
+        let path = updates.download(&release, &folder.0, |_, _| true).unwrap();
         assert_eq!(updates.unfinished(&folder.0), Some(path.clone()));
         let at = |current: &str| Updates { address: String::new(), key: updates.key.clone(), current: current.into() };
         assert_eq!(at("0.2.0").unfinished(&folder.0), Some(path.clone()), "the program file may be new already");
@@ -610,7 +687,7 @@ mod tests {
         let mut updates = Updates { address, key, current: "0.1.0".into() };
         let folder = folder("redirects");
         let release = updates.check().unwrap().unwrap();
-        assert!(updates.download(&release, &folder.0, |_, _| {}).is_ok());
+        assert!(updates.download(&release, &folder.0, |_, _| true).is_ok());
         updates.address += "/loop";
         assert_eq!(updates.check(), Err(UpdateError::Network));
     }
@@ -634,11 +711,11 @@ mod tests {
         let (updates, release) = release(|from, to| honest(to, "S.exe", from, &[], "", &data()));
         let folder = folder("disk");
         std::fs::write(&folder.0, "a file, not a folder").unwrap();
-        assert_eq!(updates.download(&release, &folder.0, |_, _| {}), Err(UpdateError::Disk));
+        assert_eq!(updates.download(&release, &folder.0, |_, _| true), Err(UpdateError::Disk));
         std::fs::remove_file(&folder.0).unwrap();
         if let Some(small) = std::env::var_os("SHIRMA_SMALL_DISK") {
             let small = Folder(PathBuf::from(small).join("update"));
-            assert_eq!(updates.download(&release, &small.0, |_, _| {}), Err(UpdateError::Disk));
+            assert_eq!(updates.download(&release, &small.0, |_, _| true), Err(UpdateError::Disk));
             assert_eq!(files(&small), Vec::<String>::new(), "the space is given back");
         }
     }

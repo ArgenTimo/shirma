@@ -9,7 +9,9 @@ use std::io::{Cursor, Read, Write};
 use std::ops::Range;
 
 const MAX_ENTRIES: usize = 10_000;
-const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
+const MAX_UNPACKED: u64 = 500 << 20;
+/// One part of text. A thousand full pages take about a third of it; in memory they take many times more.
+const MAX_TEXT: u64 = 64 << 20;
 
 /// Errors carry no document content, so they are safe to log.
 #[derive(Debug)]
@@ -46,6 +48,15 @@ pub struct Entry {
     pub data: Vec<u8>,
 }
 
+/// Pieces of text with their run properties.
+pub(crate) type Runs = Vec<(String, &'static str)>;
+
+/// A line of a text pasted from a chat.
+pub(crate) enum Line {
+    Text(Runs),
+    Row(Vec<Runs>),
+}
+
 #[derive(Clone)]
 pub struct Package {
     pub entries: Vec<Entry>,
@@ -59,7 +70,50 @@ impl Package {
                 l.split('\t').map(|p| format!("<w:t xml:space=\"preserve\">{}</w:t>", xml::escape(p))).collect();
             format!("<w:p><w:r>{}</w:r></w:p>", parts.join("<w:tab/>"))
         };
-        let body: String = lines.iter().map(text).collect();
+        Self::with_body(&lines.iter().map(text).collect::<String>())
+    }
+
+    /// The same for text with bold and italic words and tables. Without `tables` a row becomes a line with tabs.
+    pub(crate) fn pasted(lines: &[Line], tables: bool) -> Self {
+        let runs = |list: &Runs| -> String {
+            let run = |(t, look): &(String, &str)| {
+                let text = xml::escape(t).replace('\t', "</w:t><w:tab/><w:t xml:space=\"preserve\">");
+                format!("<w:r><w:rPr>{look}</w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r>")
+            };
+            list.iter().map(run).collect()
+        };
+        let mut body = String::new();
+        let mut open = false;
+        for (n, line) in lines.iter().enumerate() {
+            let table = tables && matches!(line, Line::Row(_));
+            if table && !open {
+                let cells = |l: &Line| if let Line::Row(cells) = l { Some(cells.len()) } else { None };
+                let columns = lines[n..].iter().map_while(cells).max().unwrap_or(1).max(1);
+                let grid = format!("<w:gridCol w:w=\"{}\"/>", 9000 / columns).repeat(columns);
+                body.push_str(&format!(
+                    "<w:tbl><w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid>"
+                ));
+            } else if open && !table {
+                body.push_str("</w:tbl>");
+            }
+            open = table;
+            match line {
+                Line::Text(list) => body.push_str(&format!("<w:p>{}</w:p>", runs(list))),
+                Line::Row(cells) if table => {
+                    let cells: String = cells.iter().map(|c| format!("<w:tc><w:p>{}</w:p></w:tc>", runs(c))).collect();
+                    body.push_str(&format!("<w:tr>{cells}</w:tr>"));
+                }
+                Line::Row(cells) => {
+                    let cells: Vec<String> = cells.iter().map(runs).collect();
+                    body.push_str(&format!("<w:p>{}</w:p>", cells.join("<w:r><w:tab/></w:r>")));
+                }
+            }
+        }
+        body.push_str(if open { "</w:tbl><w:p/>" } else { "" });
+        Self::with_body(&body)
+    }
+
+    pub(crate) fn with_body(body: &str) -> Self {
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
         let word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
         let office = "http://schemas.openxmlformats.org/package/2006";
@@ -110,7 +164,12 @@ impl Package {
             let name = file.name().map_err(|_| DocxError::NotDocx)?.into_owned();
             let mut data = Vec::new();
             // The size in the header is not trusted: we count the unpacked bytes ourselves.
-            file.take(left + 1).read_to_end(&mut data).map_err(|e| DocxError::Io(e.kind()))?;
+            let text = std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("xml"));
+            let most = if text { left.min(MAX_TEXT) } else { left };
+            file.take(most + 1).read_to_end(&mut data).map_err(|e| DocxError::Io(e.kind()))?;
+            if data.len() as u64 > most {
+                return Err(DocxError::TooLarge);
+            }
             left = left.checked_sub(data.len() as u64).ok_or(DocxError::TooLarge)?;
             entries.push(Entry { name, data });
         }
@@ -153,6 +212,11 @@ impl Package {
     }
 
     pub fn paragraphs(&self) -> Result<Vec<Paragraph>, DocxError> {
+        Ok(self.placed_paragraphs()?.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// The same paragraphs with their places.
+    pub(crate) fn placed_paragraphs(&self) -> Result<Vec<(Paragraph, Place)>, DocxError> {
         let mut out = Vec::new();
         for part in self.text_parts() {
             let text = self.part_str(&part)?;
@@ -176,19 +240,6 @@ impl Package {
         self.entries.push(Entry { name: name.to_string(), data });
     }
 
-    /// A header or footer: the part itself, its type and the reference to it.
-    pub(crate) fn attach(&mut self, kind: &str, text: &str, rels: &mut String, id: usize) {
-        let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-        rels.push_str(&format!("<Relationship Id=\"rId{id}\" Type=\"{office}/{kind}\" Target=\"{kind}1.xml\"/>"));
-        let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
-        let types = self.part_str("[Content_Types].xml").unwrap_or_default().replace(
-            "</Types>",
-            &format!("<Override PartName=\"/word/{kind}1.xml\" ContentType=\"{main}.{kind}+xml\"/></Types>"),
-        );
-        self.set("[Content_Types].xml", types.into_bytes());
-        self.add(&format!("word/{kind}1.xml"), text.as_bytes().to_vec());
-    }
-
     /// Translates «Статья %1.» in automatic numbering.
     pub fn translate_numbering(&mut self, from: Lang, to: Lang) -> Result<(), DocxError> {
         let part = self.entries.iter().map(|e| e.name.clone()).find(|n| is_kind(n, &["numbering"]));
@@ -205,6 +256,60 @@ impl Package {
         let new = xml::splice(src, edits);
         self.set(part, new.into_bytes());
         Ok(())
+    }
+
+    /// Rows with an exact height cut a text that became longer. Only such rows may grow; the others stay exact.
+    pub(crate) fn loosen_rows(&mut self, original: &Self) -> Result<(), DocxError> {
+        let sizes = original.font_sizes();
+        for part in self.text_parts() {
+            let (Ok(old), new) = (original.part_str(&part), self.part_str(&part)?) else { continue };
+            if !old.contains("\"exact\"") {
+                continue;
+            }
+            let (before, after) = (exact_rows(old, &sizes), exact_rows(new, &sizes));
+            if before.len() != after.len() {
+                continue;
+            }
+            let edits: Vec<_> = before
+                .iter()
+                .zip(after)
+                .filter(|(b, a)| a.need > a.height && a.need > b.need)
+                .map(|(_, a)| (a.rule, "atLeast".to_string()))
+                .collect();
+            if !edits.is_empty() {
+                let new = xml::splice(new, edits);
+                self.set(&part, new.into_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Half-points by the identifier of a paragraph style; the empty one is the default of the document.
+    fn font_sizes(&self) -> std::collections::BTreeMap<String, f32> {
+        let mut out = std::collections::BTreeMap::from([(String::new(), 20.0)]);
+        let part = self.entries.iter().map(|e| e.name.as_str()).find(|n| is_kind(n, &["styles"]));
+        let Some(src) = part.and_then(|p| self.part_str(p).ok()) else { return out };
+        let mut style = None;
+        for t in Scanner::new(src).flatten().filter(|t| matches!(t.kind, TokenKind::Open | TokenKind::Empty)) {
+            let value = |key: &str| attribute(src, &t.range, key);
+            match t.name.rsplit(':').next().unwrap_or("") {
+                "docDefaults" => style = Some(String::new()),
+                "style" => {
+                    style = value("styleId").map(str::to_string);
+                    // The default paragraph style speaks for the whole document.
+                    if value("default") == Some("1") && value("type") == Some("paragraph") {
+                        style = Some(String::new());
+                    }
+                }
+                "sz" => {
+                    if let (Some(s), Some(v)) = (&style, value("val").and_then(|v| v.parse().ok())) {
+                        out.insert(s.clone(), v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Proofing language: otherwise Word underlines the whole translation in red.
@@ -267,6 +372,78 @@ impl Package {
     }
 }
 
+pub(crate) fn attribute<'a>(src: &'a str, tag: &Range<usize>, key: &str) -> Option<&'a str> {
+    let hit = xml::attributes(src, tag.clone()).into_iter().find(|(k, _)| k.rsplit(':').next() == Some(key));
+    hit.map(|(_, r)| &src[r])
+}
+
+struct ExactRow {
+    /// The place of the word `exact`.
+    rule: Range<usize>,
+    height: f32,
+    /// A rough height of the highest cell with its text, in the same twentieths of a point.
+    need: f32,
+}
+
+/// Rows of an exact height in the order of the document.
+fn exact_rows(src: &str, sizes: &std::collections::BTreeMap<String, f32>) -> Vec<ExactRow> {
+    #[derive(Default)]
+    struct Row {
+        exact: Option<(Range<usize>, f32)>,
+        need: f32,
+        width: f32,
+        cell: f32,
+        line: f32,
+        size: f32,
+    }
+    let default = sizes.get("").copied().unwrap_or(20.0);
+    let mut open: Vec<Row> = Vec::new();
+    let mut out = Vec::new();
+    let mut text = false;
+    for t in Scanner::new(src).flatten() {
+        let name = t.name.rsplit(':').next().unwrap_or("");
+        if name == "tr" && t.kind == TokenKind::Open {
+            open.push(Row::default());
+            continue;
+        }
+        let Some(row) = open.last_mut() else { continue };
+        let value = |key: &str| attribute(src, &t.range, key);
+        match (t.kind, name) {
+            (TokenKind::Close, "tr") => {
+                let row = open.pop().unwrap_or_default();
+                out.extend(row.exact.map(|(rule, height)| ExactRow { rule, height, need: row.need }));
+            }
+            (TokenKind::Empty | TokenKind::Open, "trHeight") if value("hRule") == Some("exact") => {
+                let rule = xml::attributes(src, t.range.clone()).into_iter().find(|(k, _)| k.ends_with("hRule"));
+                let height = value("val").and_then(|v| v.parse().ok());
+                row.exact = rule.map(|(_, r)| r).zip(height);
+            }
+            (TokenKind::Open, "tc") => (row.cell, row.width) = (0.0, 0.0),
+            (TokenKind::Empty | TokenKind::Open, "tcW") if value("type") == Some("dxa") => {
+                // The usual margins on both sides.
+                row.width = value("w").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) - 216.0;
+            }
+            (TokenKind::Open, "p") => (row.line, row.size) = (0.0, default),
+            (TokenKind::Empty, "pStyle") => {
+                row.size = value("val").and_then(|v| sizes.get(v)).copied().unwrap_or(default);
+            }
+            (TokenKind::Empty, "sz") => row.size = value("val").and_then(|v| v.parse().ok()).unwrap_or(row.size),
+            (TokenKind::Open, "t") => text = true,
+            (TokenKind::Close, "t") => text = false,
+            // A letter is about half as wide as it is high; a half-point is ten twentieths of a point.
+            (TokenKind::Text, _) if text => {
+                row.line += xml::unescape(&src[t.range.clone()]).chars().count() as f32 * row.size * 5.0;
+            }
+            (TokenKind::Close, "p") if row.width > 0.0 => {
+                row.cell += (row.line / row.width).ceil().max(1.0) * row.size * 11.5;
+                row.need = row.need.max(row.cell);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn is_main_part(name: &str) -> bool {
     let number = name.strip_prefix("word/document").and_then(|n| n.strip_suffix(".xml"));
     number.is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
@@ -308,6 +485,18 @@ pub struct Segment {
     role: Role,
     /// The segment is a whole tag (a non-breaking hyphen); a replacement needs this text tag around it.
     text_tag: Option<String>,
+    /// The `w:rPr` of its run in the XML.
+    properties: Option<Range<usize>>,
+    /// The prefix of a Word run (`w:`); `None` where a run cannot be cut in two.
+    prefix: Option<String>,
+    /// Deleted or moved away with tracked changes: not a part of the visible text.
+    pub(crate) deleted: bool,
+    /// The visible result of a field, such as a page number.
+    pub(crate) result: bool,
+    /// Inside a hyperlink.
+    pub(crate) link: bool,
+    /// A part of a formula.
+    pub(crate) math: bool,
 }
 
 /// A field inside a field, or the end of a paragraph, cuts a field code into pieces.
@@ -338,10 +527,78 @@ impl Segment {
         self.xml.is_none()
     }
 
-    fn is_code(&self) -> bool {
+    pub(crate) fn is_code(&self) -> bool {
         matches!(self.role, Role::Code { .. })
     }
+
+    /// Its run can be split, so text with another formatting can stand in the middle of it.
+    pub(crate) fn can_be_cut(&self) -> bool {
+        self.prefix.is_some()
+    }
+
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.role == Role::Tracked
+    }
 }
+
+/// Where a paragraph stands in its part.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Place {
+    /// The whole tag of the paragraph; empty for text outside paragraphs.
+    pub whole: Range<usize>,
+    /// Its `w:pPr`.
+    pub properties: Option<Range<usize>>,
+    pub cell: Option<Cell>,
+    /// Holds nothing but text, so it can be removed without losing a picture, a bookmark or a section.
+    pub simple: bool,
+}
+
+impl Place {
+    /// It stands between two other paragraphs: a cell, a header or a section never loses its last one.
+    pub fn removable(&self, src: &str) -> bool {
+        let before = src[..self.whole.start].trim_end();
+        let after = src[self.whole.end..].trim_start();
+        let Some(tag) = src[self.whole.clone()].strip_prefix('<').and_then(|t| t.split(['>', ' ', '/']).next()) else {
+            return false;
+        };
+        let opens =
+            |t: &str| t.strip_prefix('<').and_then(|t| t.strip_prefix(tag)).is_some_and(|t| t.starts_with([' ', '>']));
+        self.simple && before.ends_with(&format!("</{tag}>")) && opens(after)
+    }
+}
+
+/// The end of the outermost table around this place, or the place itself.
+pub(crate) fn table_end(src: &str, at: usize) -> usize {
+    let mut depth = 0usize;
+    let mut inside = false;
+    for t in Scanner::new(src).flatten() {
+        inside |= t.range.start >= at && depth > 0;
+        if t.range.start >= at && !inside {
+            break;
+        }
+        if t.name.rsplit(':').next() == Some("tbl") {
+            match t.kind {
+                TokenKind::Open => depth += 1,
+                TokenKind::Close => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if inside && depth == 0 {
+                return t.range.end;
+            }
+        }
+    }
+    at
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Cell {
+    pub table: usize,
+    pub row: usize,
+    pub column: usize,
+}
+
+/// New text for one segment: pieces with the number of the segment whose formatting they take.
+pub(crate) type Dressed = Vec<(usize, Vec<(String, usize)>)>;
 
 #[derive(Debug, Clone)]
 pub struct Paragraph {
@@ -351,6 +608,8 @@ pub struct Paragraph {
     /// A new page starts before this paragraph (according to Word's markup).
     pub page_break_before: bool,
     pub segments: Vec<Segment>,
+    /// Pictures that stand in this paragraph: their relationship ids in the part.
+    pub pictures: Vec<String>,
 }
 
 pub struct ParagraphEdit {
@@ -362,6 +621,11 @@ pub struct ParagraphEdit {
 type Edits = Vec<(Range<usize>, String)>;
 
 impl Paragraph {
+    /// Where its text begins in the XML of the part.
+    pub(crate) fn start(&self) -> Option<usize> {
+        self.segments.iter().find_map(|s| s.xml.as_ref()).map(|x| x.start)
+    }
+
     /// Where the field codes are in the text, and whether the code starts there: a field inside a field cuts the
     /// outer code. Word may also cut one code into several runs.
     pub(crate) fn codes(&self) -> Vec<(Range<usize>, Piece)> {
@@ -436,6 +700,92 @@ impl Paragraph {
             }
         }
         Some(visible.iter().zip(&chunks).flat_map(|(segments, text)| share(&self.text, segments, text)).collect())
+    }
+
+    /// A new paragraph that looks like this one, but without its number, page break and section.
+    pub(crate) fn like(&self, src: &str, place: &Place, text: &str) -> String {
+        const DROPPED: [&str; 6] = ["numPr", "sectPr", "pageBreakBefore", "framePr", "pPrChange", "outlineLvl"];
+        let longest = self.segments.iter().filter(|s| s.prefix.is_some() && !s.deleted).max_by_key(|s| s.text.len());
+        let tag = src[place.whole.clone()].trim_start_matches('<').split(['>', ' ', '/']).next().unwrap_or("w:p");
+        let w = tag.strip_suffix('p').unwrap_or("w:");
+        let mut settings = String::new();
+        if let Some(r) = &place.properties {
+            let inner = &src[r.clone()];
+            let mut edits = Vec::new();
+            let mut open: Option<(usize, &str)> = None;
+            for t in Scanner::new(inner).flatten() {
+                let name = t.name.rsplit(':').next().unwrap_or("");
+                match (&open, t.kind) {
+                    (Some((from, tag)), TokenKind::Close) if *tag == name => {
+                        edits.push((*from..t.range.end, String::new()));
+                        open = None;
+                    }
+                    (None, TokenKind::Open) if DROPPED.contains(&name) => open = Some((t.range.start, name)),
+                    (None, TokenKind::Empty) if DROPPED.contains(&name) => edits.push((t.range, String::new())),
+                    _ => {}
+                }
+            }
+            settings = xml::splice(inner, edits);
+        }
+        let look = longest.and_then(|s| s.properties.clone()).map_or("", |r| &src[r]);
+        let text = xml::escape(text)
+            .replace('\t', &format!("</{w}t><{w}tab/><{w}t xml:space=\"preserve\">"))
+            .replace('\n', &format!("</{w}t><{w}br/><{w}t xml:space=\"preserve\">"));
+        format!("<{w}p>{settings}<{w}r>{look}<{w}t xml:space=\"preserve\">{text}</{w}t></{w}r></{w}p>")
+    }
+
+    /// XML edits that put the pieces into the segments. A piece with somebody else's formatting gets a run of its own.
+    pub(crate) fn dress(&self, src: &str, dressed: &Dressed) -> Vec<(Range<usize>, String)> {
+        let mut edits = Vec::new();
+        for (n, pieces) in dressed {
+            let seg = &self.segments[*n];
+            let Some(range) = &seg.xml else { continue };
+            let whole: String = pieces.iter().map(|(t, _)| t.as_str()).collect();
+            let own = |like: usize| {
+                // The number of the zone in front of the properties does not matter here.
+                let look = |i: usize| self.segments[i].format.trim_start_matches(|c: char| c.is_ascii_digit());
+                like == *n || look(like) == look(*n) || self.segments[like].prefix.is_none()
+            };
+            if whole == self.text[seg.text.clone()] && pieces.iter().all(|(_, like)| own(*like)) {
+                continue;
+            }
+            if let Some(tag) = &seg.text_tag {
+                let text = xml::escape(&whole);
+                let text =
+                    if whole.is_empty() { whole } else { format!("<{tag} xml:space=\"preserve\">{text}</{tag}>") };
+                edits.push((range.clone(), text));
+                continue;
+            }
+            let Some(w) = seg.prefix.as_ref().filter(|_| !pieces.iter().all(|(_, like)| own(*like))) else {
+                if let Some(at) = seg.space_at.filter(|_| whole.starts_with(' ') || whole.ends_with(' ')) {
+                    edits.push((at..at, " xml:space=\"preserve\"".to_string()));
+                }
+                edits.push((range.clone(), xml::escape(&whole)));
+                continue;
+            };
+            edits.extend(seg.space_at.map(|at| (at..at, " xml:space=\"preserve\"".to_string())));
+            let properties = |of: usize| self.segments[of].properties.clone().map_or("", |r| &src[r]);
+            let mut new = String::new();
+            let mut now = *n;
+            let turn = |new: &mut String, of: usize| {
+                let look = properties(of);
+                new.push_str(&format!("</{w}t></{w}r><{w}r>{look}<{w}t xml:space=\"preserve\">"));
+            };
+            for (text, like) in pieces.iter().filter(|(t, _)| !t.is_empty()) {
+                let like = if own(*like) { *n } else { *like };
+                if like != now {
+                    turn(&mut new, like);
+                    now = like;
+                }
+                new.push_str(&xml::escape(text));
+            }
+            // The rest of the run (a tab, a picture) keeps its own formatting.
+            if now != *n {
+                turn(&mut new, *n);
+            }
+            edits.push((range.clone(), new));
+        }
+        edits
     }
 
     fn xml_edits(&self, replacements: &[(Range<usize>, String)]) -> Vec<(Range<usize>, String)> {
@@ -560,6 +910,8 @@ struct Building {
     segments: Vec<Segment>,
     page_break: bool,
     in_table: bool,
+    pictures: Vec<String>,
+    place: Place,
 }
 
 /// Prefixes under which the file declares the namespaces we need.
@@ -620,7 +972,10 @@ const M_NS: [&str; 2] =
 const C_NS: [&str; 2] =
     ["http://schemas.openxmlformats.org/drawingml/2006/chart", "http://purl.oclc.org/ooxml/drawingml/chart"];
 
-fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
+/// Tags of a paragraph that holds nothing but text.
+const SIMPLE: [&str; 9] = ["p", "r", "t", "tab", "br", "cr", "proofErr", "noBreakHyphen", "lastRenderedPageBreak"];
+
+fn scan_part(part: &str, src: &str) -> Result<Vec<(Paragraph, Place)>, DocxError> {
     let bad = |offset| DocxError::BadXml { part: part.to_string(), offset };
     let ns = |uris: &[&str]| prefixes(src, uris).map_err(|e| bad(e.offset));
     let (w, a, c, m) = (ns(&W_NS)?, ns(&A_NS)?, ns(&C_NS)?, ns(&M_NS)?);
@@ -645,11 +1000,19 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
         (ns, local.to_string())
     };
 
-    let mut done: Vec<(usize, Paragraph)> = Vec::new();
+    let mut done: Vec<Found> = Vec::new();
     // Paragraphs can be nested: a text box sits inside a paragraph.
     let mut stack: Vec<(usize, Building)> = Vec::new();
     let mut order = 0;
     let mut table_depth = 0usize;
+    // Open tables with the current row and column.
+    let mut tables: Vec<Cell> = Vec::new();
+    let mut table_count = 0;
+    let mut properties: Option<Range<usize>> = None;
+    let mut properties_from = 0;
+    // Inside `w:pPr` or `w:rPr`: these tags say nothing about the content of the paragraph.
+    let mut settings = 0usize;
+    let mut deleted = 0usize;
     let mut pending_break = false;
     let mut current = (' ', String::new());
     let mut format = String::new();
@@ -661,10 +1024,12 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
     let mut tracked = 0usize;
     // Open fields: the number, and whether their code has already begun.
     let mut fields: Vec<(usize, bool)> = Vec::new();
+    let mut simple_fields = 0usize;
+    let mut links = 0usize;
     // The open text node: the end of its opening tag, where an attribute can be inserted.
     let mut text_node: Option<(usize, Option<usize>)> = None;
 
-    let finish = |idx: usize, b: Building, done: &mut Vec<(usize, Paragraph)>| {
+    let finish = |idx: usize, b: Building, done: &mut Vec<Found>| {
         done.push((
             idx,
             Paragraph {
@@ -673,7 +1038,9 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                 in_table: b.in_table,
                 page_break_before: b.page_break,
                 segments: b.segments,
+                pictures: b.pictures,
             },
+            b.place,
         ));
     };
 
@@ -697,6 +1064,12 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                     format: String::new(),
                     role: Role::Plain,
                     text_tag: None,
+                    properties: None,
+                    prefix: None,
+                    deleted: false,
+                    result: false,
+                    link: false,
+                    math: false,
                 }];
                 done.push((
                     order,
@@ -706,19 +1079,56 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                         in_table: table_depth > 0,
                         page_break_before: false,
                         segments,
+                        pictures: Vec::new(),
                     },
+                    Place { cell: tables.last().copied(), ..Place::default() },
                 ));
                 order += 1;
             }
             continue;
         }
         let (ns, local) = split(token.name);
+        if matches!(local.as_str(), "blip" | "imagedata")
+            && let Some((_, b)) = stack.last_mut()
+        {
+            // The compatibility copy of a drawing repeats the same picture.
+            let ids = xml::attributes(src, token.range.clone()).into_iter();
+            for (_, at) in ids.filter(|(name, _)| matches!(name.rsplit(':').next(), Some("embed" | "id" | "pict"))) {
+                let id = xml::unescape(&src[at]);
+                if !b.pictures.contains(&id) {
+                    b.pictures.push(id);
+                }
+            }
+        }
         current = if token.kind == TokenKind::Open { (ns, local.clone()) } else { (' ', String::new()) };
+        if ns == 'w' && matches!(local.as_str(), "pPr" | "rPr") {
+            match token.kind {
+                TokenKind::Open => settings += 1,
+                TokenKind::Close => settings = settings.saturating_sub(1),
+                _ => {}
+            }
+        } else if settings == 0
+            && let Some((_, b)) = stack.last_mut()
+            && (ns != 'w' || !SIMPLE.contains(&local.as_str()) || src[token.range.clone()].contains("\"page\""))
+        {
+            b.place.simple = false;
+        }
+        if local == "sectPr"
+            && let Some((_, b)) = stack.last_mut()
+        {
+            b.place.simple = false;
+        }
         match (token.kind, ns, local.as_str()) {
             (TokenKind::Open, 'w' | 'a', "p") | (TokenKind::Open, 'c', "v") => {
                 let b = Building {
                     page_break: std::mem::take(&mut pending_break),
                     in_table: table_depth > 0,
+                    place: Place {
+                        whole: token.range.clone(),
+                        cell: tables.last().copied(),
+                        simple: ns == 'w',
+                        properties: None,
+                    },
                     ..Default::default()
                 };
                 stack.push((order, b));
@@ -728,13 +1138,26 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                 }
             }
             (TokenKind::Close, 'w' | 'a', "p") => {
-                let (idx, b) = stack.pop().ok_or(bad(token.range.start))?;
+                let (idx, mut b) = stack.pop().ok_or(bad(token.range.start))?;
+                b.place.whole.end = token.range.end;
                 finish(idx, b, &mut done);
             }
-            (TokenKind::Open, 'w', "r") => format.clear(),
+            (TokenKind::Open, 'w', "r") => {
+                format.clear();
+                properties = None;
+            }
+            (TokenKind::Open, 'w', "pPr") => properties_from = token.range.start,
+            (TokenKind::Close, 'w', "pPr") => {
+                if let Some((_, b)) = stack.last_mut() {
+                    b.place.properties.get_or_insert(properties_from..token.range.end);
+                }
+            }
             (TokenKind::Open, 'w', "rPr") => {
                 format_depth += 1;
-                format_from.get_or_insert(token.range.end);
+                if format_from.is_none() {
+                    format_from = Some(token.range.end);
+                    properties = Some(token.range.clone());
+                }
             }
             (TokenKind::Close, 'w', "rPr") => {
                 format_depth = format_depth.saturating_sub(1);
@@ -742,11 +1165,18 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                     && let Some(start) = format_from.take()
                 {
                     format = without_language(&src[start..token.range.start]);
+                    if let Some(r) = &mut properties {
+                        r.end = token.range.end;
+                    }
                 }
             }
-            (TokenKind::Open, 'w', "ins" | "del" | "moveFrom" | "moveTo") => (zone, tracked) = (zone + 1, tracked + 1),
+            (TokenKind::Open, 'w', "ins" | "del" | "moveFrom" | "moveTo") => {
+                (zone, tracked) = (zone + 1, tracked + 1);
+                deleted += usize::from(matches!(local.as_str(), "del" | "moveFrom"));
+            }
             (TokenKind::Close, 'w', "ins" | "del" | "moveFrom" | "moveTo") => {
                 (zone, tracked) = (zone + 1, tracked.saturating_sub(1));
+                deleted = deleted.saturating_sub(usize::from(matches!(local.as_str(), "del" | "moveFrom")));
             }
             (TokenKind::Open | TokenKind::Empty, 'w', "fldChar") => {
                 zone += 1;
@@ -757,9 +1187,31 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                     fields.pop();
                 }
             }
-            (TokenKind::Open | TokenKind::Close, 'w', "fldSimple" | "hyperlink") => zone += 1,
-            (TokenKind::Open, 'w', "tbl") => table_depth += 1,
-            (TokenKind::Close, 'w', "tbl") => table_depth = table_depth.saturating_sub(1),
+            (TokenKind::Open | TokenKind::Close, 'w', "fldSimple" | "hyperlink") => {
+                zone += 1;
+                let count = if local == "fldSimple" { &mut simple_fields } else { &mut links };
+                *count = if token.kind == TokenKind::Open { *count + 1 } else { count.saturating_sub(1) };
+            }
+            (TokenKind::Open, 'w', "tbl") => {
+                table_depth += 1;
+                tables.push(Cell { table: table_count, row: 0, column: 0 });
+                table_count += 1;
+            }
+            (TokenKind::Close, 'w', "tbl") => {
+                table_depth = table_depth.saturating_sub(1);
+                tables.pop();
+            }
+            // Rows and columns are counted from one.
+            (TokenKind::Open, 'w', "tr") => {
+                if let Some(c) = tables.last_mut() {
+                    (c.row, c.column) = (c.row + 1, 0);
+                }
+            }
+            (TokenKind::Open, 'w', "tc") => {
+                if let Some(c) = tables.last_mut() {
+                    c.column += 1;
+                }
+            }
             (TokenKind::Open, 'w', "t" | "delText" | "instrText" | "delInstrText")
             | (TokenKind::Open, 'a' | 'm', "t") => {
                 let tag = &src[token.range.clone()];
@@ -790,6 +1242,7 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                     let xml_range = start..token.range.start;
                     let from = b.text.len();
                     b.text.push_str(&xml::unescape(&src[xml_range.clone()]));
+                    let code = matches!(role, Role::Code { .. });
                     b.segments.push(Segment {
                         text: from..b.text.len(),
                         xml: Some(xml_range),
@@ -797,6 +1250,13 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                         format: format!("{zone}{format}"),
                         role,
                         text_tag: None,
+                        properties: properties.clone().filter(|_| ns == 'w'),
+                        prefix: (local == "t" && ns == 'w')
+                            .then(|| token.name.strip_suffix('t').unwrap_or("").to_string()),
+                        deleted: deleted > 0,
+                        result: !code && (simple_fields > 0 || !fields.is_empty()),
+                        link: links > 0,
+                        math: ns == 'm',
                     });
                 }
                 if (ns == 'c' || alone)
@@ -828,6 +1288,12 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
                         format: if hyphen { format!("{zone}{format}") } else { String::new() },
                         role: if hyphen && tracked > 0 { Role::Tracked } else { Role::Plain },
                         text_tag: hyphen.then(|| format!("{prefix}t")),
+                        properties: properties.clone().filter(|_| hyphen),
+                        prefix: None,
+                        deleted: deleted > 0,
+                        result: false,
+                        link: links > 0,
+                        math: ns == 'm',
                     });
                 }
             }
@@ -841,15 +1307,18 @@ fn scan_part(part: &str, src: &str) -> Result<Vec<Paragraph>, DocxError> {
     if !stack.is_empty() {
         return Err(bad(src.len()));
     }
-    done.sort_by_key(|(i, _)| *i);
+    done.sort_by_key(|(i, ..)| *i);
     cut_rests(&mut done);
-    Ok(done.into_iter().map(|(_, p)| p).collect())
+    Ok(done.into_iter().map(|(_, p, place)| (p, place)).collect())
 }
 
+/// A paragraph with its number in the part.
+type Found = (usize, Paragraph, Place);
+
 /// The command at the start of a field decides about the rest of its code, in the next paragraphs too.
-fn cut_rests(paragraphs: &mut [(usize, Paragraph)]) {
+fn cut_rests(paragraphs: &mut [Found]) {
     let mut whole: std::collections::BTreeMap<usize, String> = Default::default();
-    for (_, p) in paragraphs.iter() {
+    for (_, p, _) in paragraphs.iter() {
         for s in &p.segments {
             if let Role::Code { field, .. } = s.role {
                 whole.entry(field).or_default().push_str(&p.text[s.text.clone()]);
@@ -858,7 +1327,7 @@ fn cut_rests(paragraphs: &mut [(usize, Paragraph)]) {
     }
     let kept: std::collections::BTreeMap<usize, bool> =
         whole.into_iter().map(|(field, code)| (field, crate::sanitize::keeps_text(&code))).collect();
-    for s in paragraphs.iter_mut().flat_map(|(_, p)| &mut p.segments) {
+    for s in paragraphs.iter_mut().flat_map(|(_, p, _)| &mut p.segments) {
         if let Role::Code { field, piece } = &mut s.role
             && *piece == Piece::Rest
             && !kept[field]

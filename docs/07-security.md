@@ -10,7 +10,7 @@ The content of documents and the "mock → original" table.
 | Data in invisible parts of the file | Search in all text parts, cleaning of properties and attributes, removal of unknown parts, picture replacement |
 | A person can be recognised from the meaning of the text | The program does not solve this and does not warn about it yet |
 | Someone else's access to cases on disk | XChaCha20-Poly1305 encryption, key protected by DPAPI on Windows; on Linux a plain file with mode 0600: any program of the same user can read it. A system key store is an [open question](13-open-questions.md) |
-| Old cases pile up | A "Delete" button for each document. There is no automatic deletion: an [open question](13-open-questions.md) |
+| Old cases pile up | A "Delete" button for each document. Page pictures of finished cases are removed after 30 days, more when the total passes 1 GiB, see [Architecture](03-architecture.md#steps-and-checks). The replacement table of a finished case stays until "Delete" |
 | Update substitution | ed25519 signature, public key built into the program; the button installs nothing without a valid signature and checksum |
 | Model substitution | Not checked when the program starts, only that the file exists: an [open question](13-open-questions.md). Checksums for the build are in `models.lock.json` |
 | A hidden place cannot be restored | A record for every hidden place, checked before the file is made; without it there is no file |

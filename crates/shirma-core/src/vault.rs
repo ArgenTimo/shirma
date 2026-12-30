@@ -3,11 +3,11 @@
 use crate::hide::Replacement;
 use crate::lang::Lang;
 use crate::restore::Spelling;
-use crate::rules::Finding;
+use crate::rules::{Finding, Kind};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -15,6 +15,18 @@ use std::path::{Path, PathBuf};
 
 const VERSION: u8 = 1;
 const NONCE: usize = 24;
+
+const CASE: &str = "case";
+/// The Word document the marks belong to.
+pub const DOCUMENT: &str = "document";
+/// The file as the person gave it, only until it has been read.
+pub const SOURCE: &str = "source";
+/// The translation, until its data is back.
+pub const TRANSLATION: &str = "translation";
+/// Finished pieces of an unfinished reading.
+pub const PIECE: &str = "piece-";
+/// A small picture of a scanned page.
+pub const LOOK: &str = "look-";
 
 #[derive(Debug)]
 pub enum VaultError {
@@ -52,6 +64,58 @@ pub struct Review {
     /// What the person left visible after that warning, in the form of [`crate::hide::forms`].
     #[serde(default)]
     pub allowed: BTreeSet<String>,
+    /// Kinds the person has left visible. Their findings stay in the list, so they can be hidden again.
+    #[serde(default)]
+    pub open: BTreeSet<Kind>,
+    /// Hidden by hand, in lower case: a switch does not open these.
+    #[serde(default)]
+    pub by_hand: BTreeSet<String>,
+}
+
+/// A document whose reading is not finished yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    /// Recognises the same file when it is chosen again.
+    pub print: String,
+    /// How far the reading is, for the list of documents.
+    pub page: usize,
+    pub pages: usize,
+    /// The Word document has been made from the source; only the search is left.
+    pub converted: bool,
+    /// Making it took long: pages were read from a PDF or from pictures.
+    pub costly: bool,
+    /// The person compares the pages with the original; the search waits for that.
+    #[serde(default)]
+    pub compare: Option<Compare>,
+}
+
+/// How far the person is with comparing the pages of a PDF or a scan with what was read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compare {
+    /// The page being looked at, counted from 1.
+    pub page: usize,
+    pub good: BTreeSet<usize>,
+    /// The paragraph where each page begins.
+    pub starts: Vec<usize>,
+    /// Pages that were read with doubts.
+    pub poor: BTreeSet<usize>,
+    /// Pages read from a picture: they can be turned and read again.
+    pub seen: BTreeSet<usize>,
+    /// Quarters of a circle by which the person has turned a page.
+    pub turns: BTreeMap<usize, u8>,
+    /// All pages are approved. What to do with the document is not chosen yet.
+    #[serde(default)]
+    pub agreed: bool,
+}
+
+/// A correction of the text: which letters of a part gave way to which. The original on the disk stays as it was, so
+/// the case is the only file that changes and a sudden stop leaves either the old text or the new one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    pub part: String,
+    pub at: usize,
+    pub old: String,
+    pub new: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +150,26 @@ pub struct Case {
     /// How the original was read when the marks were made. Empty in cases of earlier versions.
     #[serde(default)]
     pub reading: String,
+    #[serde(default)]
+    pub unread: Option<Unread>,
+    /// Corrections of the text, in the order they were made.
+    #[serde(default)]
+    pub patches: Vec<Patch>,
+    /// The replacements belong to the text with these corrections, not with all of them.
+    #[serde(default)]
+    pub base: Option<Vec<Patch>>,
+    /// Like `earlier`, for files whose places a later correction has removed: each with the corrections of its time.
+    #[serde(default)]
+    pub frozen: Vec<(Vec<Replacement>, Vec<Patch>)>,
+    /// Pages with a stored picture: the number and the paragraph where the page begins.
+    #[serde(default)]
+    pub looks: Vec<(usize, usize)>,
+    /// A translation is stored and its data has not been put back yet.
+    #[serde(default)]
+    pub returned: bool,
+    /// Finished long ago: the text and pictures were removed to free the disk, only the list entry is left.
+    #[serde(default)]
+    pub light: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,14 +180,59 @@ pub struct Made {
 }
 
 impl Case {
+    pub fn new(title: String, lang: Lang) -> Self {
+        Self {
+            created: now(),
+            title,
+            lang,
+            replacements: vec![],
+            earlier: vec![],
+            spellings: None,
+            review: Review::default(),
+            seen: vec![],
+            masked: None,
+            finished: None,
+            made: vec![],
+            tracked: true,
+            reading: String::new(),
+            unread: None,
+            patches: vec![],
+            base: None,
+            frozen: vec![],
+            looks: vec![],
+            returned: false,
+            light: false,
+        }
+    }
+
     /// Puts the current replacements aside; `new` takes their place.
     pub fn replace(&mut self, new: Vec<Replacement>) {
         let old = std::mem::replace(&mut self.replacements, new);
+        let base = self.base.take();
         self.earlier.retain(|e| *e != self.replacements && *e != old);
+        self.frozen.retain(|(e, _)| *e != self.replacements && *e != old);
         if !old.is_empty() && old != self.replacements {
-            self.earlier.push(old);
+            match base {
+                None => self.earlier.push(old),
+                Some(patches) => self.frozen.push((old, patches)),
+            }
         }
     }
+
+    /// Moves the records of earlier files along with a correction. A record that does not fit the new text keeps
+    /// the text of its time. Call it before `patches` change.
+    pub fn carry(&mut self, mut to: impl FnMut(&Vec<Replacement>) -> Option<Vec<Replacement>>) {
+        for list in std::mem::take(&mut self.earlier) {
+            match to(&list) {
+                Some(new) => self.earlier.push(new),
+                None => self.frozen.push((list, self.patches.clone())),
+            }
+        }
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 pub struct Vault {
@@ -129,8 +258,7 @@ impl Vault {
         } else {
             if renewed {
                 // A new key lets the person go on working. The old one stays nearby: it may still be repaired.
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                std::fs::rename(&path, dir.join(format!("key.damaged-{now}")))?;
+                std::fs::rename(&path, dir.join(format!("key.damaged-{}", now())))?;
             }
             let key = random::<32>()?;
             write_private(&path, &protect(&key)?)?;
@@ -144,7 +272,9 @@ impl Vault {
     pub fn add(&self, case: &Case, original: &[u8]) -> Result<String, VaultError> {
         let id: String = random::<8>()?.iter().map(|b| format!("{b:02x}")).collect();
         create_private_dir(&self.folder(&id)?)?;
-        if let Err(e) = self.seal(&id, "document", original).and_then(|()| self.update(&id, case)) {
+        // An unfinished reading keeps the file as the person gave it; the document appears when it is made.
+        let name = if case.unread.is_some() { SOURCE } else { DOCUMENT };
+        if let Err(e) = self.seal(&id, name, original).and_then(|()| self.update(&id, case)) {
             // Half a case is of no use and takes the space that is already short.
             let _ = self.delete(&id);
             return Err(e);
@@ -156,18 +286,31 @@ impl Vault {
     pub fn room(&self, size: usize) -> Result<(), VaultError> {
         let path = self.dir.join("cases").join("room");
         create_private_dir(&self.dir.join("cases"))?;
-        write_private(&path, &vec![0; size + 65_536])?;
-        Ok(std::fs::remove_file(path)?)
+        let written = (|| {
+            let mut file = private().create(true).truncate(true).open(&path)?;
+            // In pieces: a large document must not take its size in memory once more.
+            let (piece, mut left) = ([0; 65_536], size + 65_536);
+            while left > 0 {
+                let now = left.min(piece.len());
+                file.write_all(&piece[..now])?;
+                left -= now;
+            }
+            file.sync_all()
+        })();
+        // Also after a failure: the disk is short of space.
+        let removed = std::fs::remove_file(&path);
+        written?;
+        Ok(removed?)
     }
 
     pub fn update(&self, id: &str, case: &Case) -> Result<(), VaultError> {
         let json = serde_json::to_vec(case).map_err(|_| VaultError::Unreadable)?;
-        self.seal(id, "case", &json)
+        self.seal(id, CASE, &json)
     }
 
     pub fn case(&self, id: &str) -> Result<Case, VaultError> {
         let mut case: Case =
-            serde_json::from_slice(&self.open_sealed(id, "case")?).map_err(|_| VaultError::Unreadable)?;
+            serde_json::from_slice(&self.open_sealed(id, CASE)?).map_err(|_| VaultError::Unreadable)?;
         if !case.tracked {
             for path in [&case.masked, &case.finished].into_iter().flatten() {
                 if case.made.iter().all(|m| m.path != *path) {
@@ -179,7 +322,37 @@ impl Vault {
     }
 
     pub fn document(&self, id: &str) -> Result<Vec<u8>, VaultError> {
-        self.open_sealed(id, "document")
+        self.open_sealed(id, DOCUMENT)
+    }
+
+    /// Stores something that belongs to the case, encrypted like the rest. It replaces what had this name.
+    pub fn put(&self, id: &str, name: &str, data: &[u8]) -> Result<(), VaultError> {
+        self.seal(id, name, data)
+    }
+
+    pub fn get(&self, id: &str, name: &str) -> Result<Vec<u8>, VaultError> {
+        self.open_sealed(id, name)
+    }
+
+    /// Names and sizes of everything stored for the case.
+    pub fn parts(&self, id: &str) -> Result<Vec<(String, u64)>, VaultError> {
+        let files = std::fs::read_dir(self.folder(id)?)?.flatten();
+        let named = files.map(|f| (f.file_name().to_string_lossy().into_owned(), f.metadata().map_or(0, |m| m.len())));
+        Ok(named.collect())
+    }
+
+    /// Removes the parts with these names; the case itself always stays.
+    pub fn drop_parts(&self, id: &str, which: impl Fn(&str) -> bool) -> Result<(), VaultError> {
+        for (name, _) in self.parts(id)?.into_iter().filter(|(n, _)| n != CASE && which(n)) {
+            std::fs::remove_file(self.folder(id)?.join(name))?;
+        }
+        Ok(())
+    }
+
+    /// When the case was changed last, in seconds since 1970.
+    pub fn touched(&self, id: &str) -> u64 {
+        let time = self.folder(id).ok().and_then(|f| std::fs::metadata(f.join(CASE)).ok()?.modified().ok());
+        time.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
     }
 
     /// All readable cases, newest first. A damaged case does not affect the others.
@@ -214,6 +387,9 @@ impl Vault {
 
     fn seal(&self, id: &str, name: &str, data: &[u8]) -> Result<(), VaultError> {
         let nonce = random::<NONCE>()?;
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(VaultError::Unreadable);
+        }
         // The case id and file kind are part of the signature, so files cannot be swapped for one another.
         let aad = format!("{VERSION}/{id}/{name}");
         let body = self
@@ -245,7 +421,10 @@ fn random<const N: usize>() -> Result<[u8; N], VaultError> {
 }
 
 /// Write next to the file, then move into place: a power cut leaves either the old file or the new one.
-fn write_private(path: &Path, data: &[u8]) -> Result<(), VaultError> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<(), VaultError> {
+    // One at a time: two threads saving the same case would take the temporary file from each other.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let temporary = path.with_extension("new");
     let written = (|| {
         let mut file = private().create(true).truncate(true).open(&temporary)?;
@@ -364,6 +543,27 @@ fn unprotect(sealed: &[u8]) -> Result<Vec<u8>, VaultError> {
     Ok(sealed.to_vec())
 }
 
+/// Bytes inside a saved piece as a string of hexadecimal digits: a JSON list of numbers takes twice the space.
+pub mod bytes {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(data: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let digit = |b: u8| char::from(DIGITS[usize::from(b)]);
+        to.serialize_str(&data.iter().flat_map(|b| [digit(b >> 4), digit(b & 15)]).collect::<String>())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(from)?;
+        let digit = |b: u8| char::from(b).to_digit(16).and_then(|d| u8::try_from(d).ok());
+        let pairs = text.as_bytes().chunks(2);
+        pairs
+            .map(|p| Some(digit(p[0])? << 4 | digit(*p.get(1)?)?))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error::custom("damaged bytes"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,21 +580,23 @@ mod tests {
             Replacement {
                 paragraph: 0, range: 0..4, kind: Kind::Person, original: "Зуев".into(), mock: "Лось".into()
             };
-        Case {
-            created,
-            title: "договор.docx".into(),
-            lang: Lang::Ru,
-            replacements: vec![r],
-            earlier: vec![],
-            seen: vec![],
-            spellings: None,
-            review: Review::default(),
-            masked: None,
-            finished: None,
-            made: vec![],
-            tracked: true,
-            reading: String::new(),
-        }
+        Case { created, replacements: vec![r], ..Case::new("договор.docx".into(), Lang::Ru) }
+    }
+
+    #[test]
+    fn two_threads_may_save_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("shirma-two-{}", std::process::id()));
+        create_private_dir(&dir).unwrap();
+        let path = dir.join("case");
+        std::thread::scope(|s| {
+            for n in 0..4u8 {
+                let path = &path;
+                s.spawn(move || (0..40).for_each(|_| write_private(path, &[n; 3000]).unwrap()));
+            }
+        });
+        let data = std::fs::read(&path).unwrap();
+        assert!(data.len() == 3000 && data.iter().all(|b| *b == data[0]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -430,6 +632,36 @@ mod tests {
         assert!(matches!(v.case(&a), Err(VaultError::Unreadable)));
         assert_eq!(v.list().unwrap().len(), 1, "a damaged case does not affect the others");
         assert!(v.case("../../../../etc").is_err() && v.delete("..").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parts_are_sealed_replaced_and_dropped() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct Holder(#[serde(with = "bytes")] Vec<u8>);
+        let all = Holder((0..=255).collect());
+        let json = serde_json::to_string(&all).unwrap();
+        assert_eq!(serde_json::from_str::<Holder>(&json).unwrap(), all);
+        assert!(
+            serde_json::from_str::<Holder>("\"abc\"").is_err() && serde_json::from_str::<Holder>("\"zz\"").is_err()
+        );
+
+        let dir = folder("parts");
+        let v = Vault::open(&dir).unwrap();
+        let unread = Case { unread: Some(Unread::default()), ..case(1) };
+        let id = v.add(&unread, b"source").unwrap();
+        assert!(v.document(&id).is_err());
+        assert_eq!(v.get(&id, SOURCE).unwrap(), b"source");
+        for text in ["Зуев", "Зуев 2"] {
+            v.put(&id, "piece-1", text.as_bytes()).unwrap();
+            assert_eq!(v.get(&id, "piece-1").unwrap(), text.as_bytes());
+        }
+        let raw = std::fs::read(dir.join("cases").join(&id).join("piece-1")).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("Зуев"));
+        assert!(v.put(&id, "../x", b"x").is_err() && v.put(&id, "a.new", b"x").is_err());
+        v.drop_parts(&id, |_| true).unwrap();
+        assert_eq!(v.parts(&id).unwrap().len(), 1, "the case itself stays");
+        assert_eq!(v.case(&id).unwrap(), unread);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

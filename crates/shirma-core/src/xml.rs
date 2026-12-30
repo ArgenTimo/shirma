@@ -189,6 +189,7 @@ pub fn escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             // Control characters not allowed in XML.
             c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
             c => out.push(c),
         }
     }

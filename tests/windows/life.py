@@ -31,6 +31,14 @@ def refresh(g):
     g.wait_for_selector(".card")
 
 
+def forget(g):
+    """Removes the documents that were not read to the end."""
+    g.evaluate("""async () => {
+        for (const c of (await core("home")).cases) if (c.state === "reading") await core("delete", { id: c.id });
+        await home();
+    }""")
+
+
 def message(g, limit=60):
     g.wait_for_selector("#notice:not([hidden])", timeout=limit * 1000)
     said = g.locator("#notice p").first.inner_text()
@@ -128,6 +136,15 @@ with sync_playwright() as p:
         w.stop()
         g = w.launch(p)
         assert gone, f"still running: {left}"
+        # The program offers to go on, and going on does not begin from the first page again.
+        case = next(c for c in g.evaluate("core('home')")["cases"] if c["state"] == "reading")
+        assert g.locator(".go").count() == 1 and case["page"] >= page["page"], case
+        w.button(g, "goOn").first.click()
+        on = w.until(lambda: (lambda s: s if s.get("step") == "reading" and s.get("page", 0) >= case["page"] else None)(g.evaluate("core('status')")), 60)
+        w.button(g, "cancel").click()
+        g.wait_for_selector(".card", timeout=60000)
+        forget(g)
+        assert on, "it did not go on from the saved page"
         return f"page {page['page'] + 1} of {page['pages']}, all gone in {took:.1f} s; documents after the start: {len(titles(g))}"
     w.check("closing the window in the middle of reading", lambda: middle(w.close))
 
@@ -147,6 +164,7 @@ with sync_playwright() as p:
         state = g.evaluate("core('status')")
         w.button(g, "cancel").click()
         g.wait_for_selector(".card", timeout=60000)
+        forget(g)
         assert came and state["state"] == "working", state
         return "the model was started again; Cancel works"
     w.check("the model crashes in the middle of reading", crash_model)
@@ -154,11 +172,11 @@ with sync_playwright() as p:
     def survive():
         global g
         w.read(g, word)
-        marks = g.locator("mark:not(.Doubt)").count()
-        g.locator("mark:not(.Doubt)").first.click()
+        marks = g.locator("mark:not(.Doubt):not(.open)").count()
+        g.locator("mark:not(.Doubt):not(.open)").first.click()
         w.button(g, "showIt").first.click()
         time.sleep(1)
-        after = g.locator("mark:not(.Doubt)").count()
+        after = g.locator("mark:not(.Doubt):not(.open)").count()
         kill()
         w.until(lambda: not w.running(), 20)
         time.sleep(1)
@@ -166,7 +184,7 @@ with sync_playwright() as p:
         assert word.name in titles(g), titles(g)
         w.button(g, "openCase").first.click()
         g.wait_for_selector(".sheet", timeout=60000)
-        now = g.locator("mark:not(.Doubt)").count()
+        now = g.locator("mark:not(.Doubt):not(.open)").count()
         assert now == after and after < marks, (marks, after, now)
         refresh(g)
         return "the document and the last mark are there"

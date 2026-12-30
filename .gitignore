@@ -10,6 +10,10 @@ dist
 *.doc
 *.pdf
 !tests/fixtures/synthetic/**
+!tests/fixtures/corpus/**
 .env
 *.key
 /crates/shirma-app/gen
+__pycache__
+/tests/tools/word_check/bin
+/tests/tools/word_check/obj

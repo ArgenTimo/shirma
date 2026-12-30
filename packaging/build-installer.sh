@@ -20,7 +20,7 @@ cp "$root/models/pdfium-win/bin/pdfium.dll" "$stage/llama/"
 # Reading scans: ONNX Runtime and PP-OCR models.
 unzip -qjo "$root/models/dl/onnxruntime-win-x64-1.32.0.zip" '*/lib/onnxruntime.dll' -d "$stage/llama/"
 unzip -qjo "$root/models/dl/onnxruntime-win-x64-1.32.0.zip" '*/LICENSE' '*/ThirdPartyNotices.txt' -d "$stage/licenses/onnxruntime"
-for f in lines.onnx letters.onnx letters.txt latin.onnx latin.txt; do cp "$root/models/ocr/$f" "$stage/llama/"; done
+for f in lines.onnx layout.onnx letters-small.onnx letters-medium.onnx letters.onnx letters.txt latin.onnx latin.txt; do cp "$root/models/ocr/$f" "$stage/llama/"; done
 cp "$root/models/pdfium-win/LICENSE" "$stage/licenses/PDFium.txt"
 cp "$LLAMA/LICENSE-LLVM-OpenMP" "$stage/licenses/"
 for f in msvcp140 msvcp140_1 vcruntime140 vcruntime140_1; do cp "$VCRT/$f.dll_amd64" "$stage/llama/$f.dll"; done

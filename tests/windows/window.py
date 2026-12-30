@@ -149,7 +149,9 @@ def stop():
 
 def button(g, key):
     """A button by its key in the localisation dictionary."""
-    return g.get_by_role("button", name=g.evaluate(f"T.{key}"), exact=True)
+    # The panel with the news has a button with the same word as a message.
+    root = g.locator("#notice") if key == "close" else g
+    return root.get_by_role("button", name=g.evaluate(f"T.{key}"), exact=True)
 
 
 def text(path):
@@ -162,13 +164,63 @@ def begin(g, path):
     g.evaluate("p => { run(() => openDocument(p)) }", str(path))
 
 
-def read(g, path, shot=None, limit=1200):
+def compare(g, shot=None):
+    """The pages of a PDF or a scan next to the Word document: looks at each one and agrees. Returns how many."""
+    pages = g.evaluate("comparing.c.pages")
+    for n in range(1, pages + 1):
+        shown = f"comparing.page === {n} && document.querySelector('.shot img')?.naturalWidth > 0"
+        assert until(lambda: g.evaluate(shown), 60), f"page {n} is not shown"
+        assert g.locator(".leaf p").count(), f"page {n} is empty"
+        drawn = "[...document.querySelectorAll('.leaf .kept')].every(i => i.naturalWidth > 0)"
+        assert until(lambda: g.evaluate(drawn), 30), f"pictures of page {n} are not shown"
+        if shot:
+            g.screenshot(path=shots / f"{shot}-compare-{n}.png")
+        button(g, "allGood").click()
+    return pages
+
+
+def as_word(g, expect, shot=None):
+    """On the screen of the choice: takes the Word file with the real data, then comes back to the choice."""
+    button(g, "choiceWord").click()
+    g.wait_for_selector(".path", timeout=60000)
+    path = pathlib.Path(g.locator(".path").inner_text().strip())
+    said = g.locator("#screen").inner_text()
+    if shot:
+        g.screenshot(path=shots / f"{shot}-word.png")
+    assert g.evaluate("T.realData") in said, "nothing says that the data is real"
+    assert "настоящие данные" in path.name, path.name
+    have = text(path)
+    for value in expect:
+        assert value in have, "not in the Word file: " + value
+    button(g, "again").click()
+    g.wait_for_selector(".go", timeout=60000)
+    button(g, "goOn").first.click()
+    # The start screen has cards too, so wait for this very button.
+    assert until(lambda: button(g, "choiceHide").count(), 60), "the document did not return to the choice"
+    return path
+
+
+def read(g, path, shot=None, limit=1200, word=None):
+    """`word`: words of the document; the Word file is taken on the way and must hold them."""
     begin(g, path)
-    g.wait_for_selector(".sheet, #notice:not([hidden])", timeout=limit * 1000)
+    g.wait_for_selector(".sheet, .leaf, #notice:not([hidden])", timeout=limit * 1000)
+    paper = pathlib.Path(path).suffix.lower() != ".docx"
+    if g.locator(".leaf").count():
+        assert paper, "a Word document must not be compared"
+        say("compared pages:", compare(g, shot))
+        # Not wait_for_function: it needs eval in the page, and the window forbids it.
+        chosen = "!!document.querySelector('.card') && !document.querySelector('.leaf')"
+        assert until(lambda: g.evaluate(chosen), 60), "the choice after comparing is not shown"
+        if word:
+            say("Word file:", as_word(g, word, shot).name)
+        button(g, "choiceHide").click()
+        g.wait_for_selector(".sheet, #notice:not([hidden])", timeout=limit * 1000)
+    else:
+        assert not paper or g.locator("#notice:not([hidden])").count(), "the pages were not shown for comparing"
     if shot:
         g.screenshot(path=shots / f"{shot}.png")
     assert g.locator(".sheet").count(), "message: " + g.locator("#notice p").first.inner_text()
-    return (f"hidden {g.locator('mark:not(.Doubt)').count()}, doubts {g.locator('mark.Doubt').count()}, "
+    return (f"hidden {g.locator('mark:not(.Doubt):not(.open)').count()}, doubts {g.locator('mark.Doubt').count()}, "
             f"unchecked {g.locator('p.unchecked').count()}")
 
 
@@ -218,9 +270,16 @@ def contract(path, copies=1):
     """The invented contract of the test set as a Word file; many copies make a document that takes long to read."""
     corpus = json.loads(pathlib.Path("tests/fixtures/synthetic/corpus.json").read_text(encoding="utf-8"))
     d = Document()
-    for _ in range(copies):
+    for n in range(copies):
         for line in re.sub(r"\[\[\w+\|(.*?)\]\]", r"\1", corpus["ru"]).splitlines():
-            d.add_paragraph(line)
+            # Copies differ: a page read once is remembered, and equal pages would take no time.
+            d.add_paragraph(f"{line} ({n})" if n and line.strip() else line)
+        if n:
+            # The model is asked only about names not met before, so every page gets new ones.
+            for k in range(8):
+                parts = "бра вул гон дем жур зал кор лим".split()
+                a, b = parts[n % 8] + parts[n // 8], parts[k]
+                d.add_paragraph(f"Осмотр квартиры провёл {a.capitalize()}{b}ич, ключи принял {b.capitalize()}{a}юк.")
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     d.save(path)

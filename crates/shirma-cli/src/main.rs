@@ -7,8 +7,9 @@ use shirma_core::docx::{Package, Paragraph};
 use shirma_core::layout;
 use shirma_core::ocr::{Eyes, Picture};
 use shirma_core::pdf::{self, Page, Quality};
-use shirma_core::vault::{Case, Review, Vault};
-use shirma_core::{detect, hide, llm, restore, rules::Kind};
+use shirma_core::speed::{self, Speed};
+use shirma_core::vault::{Case, Vault};
+use shirma_core::{detect, hide, llm, restore, rules::Kind, scan};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,23 +19,28 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "usage:
   shirma-cli roundtrip <in.docx> <out.docx>
-  shirma-cli pdf <in.pdf> <out.docx>            PDF to Word, needs SHIRMA_PDFIUM
+  shirma-cli pdf <in.pdf|jpg|png…> <out.docx>   PDF or a picture to Word, needs SHIRMA_PDFIUM
   shirma-cli find <in.docx>                     how much of what is found, without document text
   shirma-cli hide <in.docx> <out.docx>          replace the data with invented data
   shirma-cli restore <translation.docx> <out.docx>  bring the real data back
   shirma-cli bench <set.json> [name…]           recall on a marked-up set
 
 The model is set by SHIRMA_SERVER (llama-server), SHIRMA_MODEL (.gguf) and
-SHIRMA_DEVICE (for example Vulkan0 or cpu). The folder with cases is SHIRMA_HOME.";
+SHIRMA_DEVICE (for example Vulkan0 or cpu). The folder with cases is SHIRMA_HOME.
+SHIRMA_SPEED is fast, balanced or cool.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(speed) = std::env::var("SHIRMA_SPEED").ok().and_then(|s| Speed::from_code(&s)) {
+        speed::set(speed);
+    }
     let result = match args.as_slice() {
         ["roundtrip", input, output] => roundtrip(input, output),
         #[cfg(all(feature = "preview", unix))]
         ["serve", ui, port] => serve::run(ui, port),
         ["probe-mask", corpus, lang, dir] => probe::mask(corpus, lang, dir),
+        ["probe-hide", input, words, dir] => probe::hide_words(input, words, dir),
         ["probe-back", dir] => probe::back(dir, None),
         ["probe-back", dir, file] => probe::back(dir, Some(file)),
         ["pdf", input, output] => pdf_to_word(input, output),
@@ -60,8 +66,23 @@ fn pdf_to_word(input: &str, output: &str) -> Result<()> {
     let mut eyes = Eyes::open(Path::new(&library).parent().unwrap_or(Path::new("")));
     let mut sure = Vec::new();
     let see = |picture: &Picture, page: &mut Page| sure.extend(eyes.as_mut().and_then(|e| e.read(picture, page)));
-    let pages = pdf::read(Path::new(&library), &std::fs::read(input)?, see, |_, _| true)
-        .map_err(|e| format!("PDF not read: {e:?}"))?;
+    let data = std::fs::read(input)?;
+    let pages = if data.starts_with(b"%PDF") {
+        let mut pages =
+            pdf::read(Path::new(&library), &data, see, |_, _| true).map_err(|e| format!("PDF not read: {e:?}"))?;
+        if let Some(eyes) = &mut eyes {
+            for p in &mut pages {
+                eyes.read_pictures(p);
+            }
+        }
+        pages
+    } else {
+        let eyes = eyes.as_mut().ok_or("no recognition models")?;
+        let (pages, clear) =
+            scan::image_document(&data, eyes, |_, _| true).map_err(|e| format!("picture not read: {e:?}"))?;
+        sure = clear;
+        pages
+    };
     let glyphs: usize = pages.iter().map(|p| p.glyphs.len()).sum();
     let bad: Vec<usize> = pages
         .iter()
@@ -114,10 +135,12 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
     let ps = pkg.paragraphs()?;
     let mut server = server()?;
     let d = detect::detect(&ps, &mut server, |n, all| eprintln!("page {n} of {all}"));
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     // The standard library keys its hashes with system randomness.
     let seed = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0);
-    let h = hide::hide(&pkg, &ps, &d.findings, seed)?;
+    let findings = detect::chosen(&d.findings, Kind::hidden_by_default);
+    // Whoever has read the doubtful places and hidden none of them leaves them visible: they do not stop the file.
+    let left = d.doubts.iter().filter(|_| reviewed).map(|(i, r)| ps[*i].text[r.clone()].to_string()).collect();
+    let h = hide::hide_allowing(&pkg, &ps, &findings, seed, &left)?;
     println!("language: {}, replacements: {}, removed: {:?}", h.lang.code(), h.replacements.len(), h.cleaned);
     println!("doubts: {}, unchecked pages: {}", d.doubts.len(), d.unchecked_pages.len());
     if !(d.unchecked_pages.is_empty() && d.doubts.is_empty()) && !reviewed {
@@ -129,21 +152,7 @@ fn hide_file(input: &str, output: &str, reviewed: bool) -> Result<()> {
         return Err(format!("no file created: real data is left in paragraphs {:?}", h.leaks).into());
     }
     let title = Path::new(input).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let case = Case {
-        created: now.as_secs(),
-        title,
-        lang: h.lang,
-        replacements: h.replacements,
-        earlier: vec![],
-        seen: vec![],
-        spellings: None,
-        review: Review::default(),
-        masked: None,
-        finished: None,
-        made: vec![],
-        tracked: true,
-        reading: String::new(),
-    };
+    let case = Case { replacements: h.replacements, ..Case::new(title, h.lang) };
     println!("case {}", vault.add(&case, &original)?);
     std::fs::write(output, h.file)?;
     Ok(())

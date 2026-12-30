@@ -1,7 +1,8 @@
 //! Picks plausible replacements.
 //!
 //! Names change word by word: the stem comes from a dictionary of the same declension, and the case ending
-//! is carried over from the original. So «Ковалёвой» → «Дубровой», and «Ковалёв» → «Дубров».
+//! is carried over from the original. So «Ковалёвой» → «Орловой», and «Ковалёв» → «Орлов». The words are natural ones of
+//! the same sort: an adjective for an adjective, a town for a town. The translator model must read a normal text.
 
 use crate::lang::year_word;
 use crate::lang::{Date, Lang, date_in_words, dates, distance, is_cyrillic, like_case, plain_date, skeleton};
@@ -63,6 +64,16 @@ pub enum Class {
     LatinGivenM,
     LatinGivenF,
     LatinWord,
+    /// -ый / -ая that is not -ский: «Садовая», «Старый»
+    Quality,
+    /// Towns: -ск, other consonants, -ь, -а, plural, -о (not declined)
+    TownSk,
+    TownHard,
+    TownSoft,
+    TownA,
+    TownPlural,
+    TownO,
+    LatinTown,
 }
 
 /// First names in the nominative: used to tell a first name from a surname and to find the gender.
@@ -74,7 +85,8 @@ const MALE: &str = "александр алексей анатолий андр�
 міхаіл міхась алег павел пётр сяргей сцяпан юрый яраслаў олександр олексій анатолій андрій борис вадим валентин \
 валерій василь віктор віталій володимир владислав геннадій григорій данило дмитро євген іван ігор ілля кирило \
 костянтин леонід максим михайло микола олег павло петро роман сергій станіслав тарас тимофій федір юрій ярослав \
-богдан остап назар";
+богдан остап назар рустам руслан тимур марат ринат ильдар эльдар захар егор макар мирон арсений савелий родион \
+ростислав святослав вениамин альберт денис данила захар мацвей мірон лукаш казімір матвій захар лук'ян мирослав";
 const FEMALE: &str = "александра алина алла анастасия анна валентина валерия вера вероника виктория галина дарья диана \
 евгения екатерина елена елизавета жанна зинаида инна ирина карина кристина ксения лариса лидия лилия людмила маргарита \
 марина мария надежда наталья наталия нина оксана олеся ольга полина раиса регина светлана софия софья снежана тамара \
@@ -83,9 +95,22 @@ const FEMALE: &str = "александра алина алла анастаси�
 надзея наталля ніна аксана алеся вольга паліна раіса рэгіна святлана сафія таццяна юлія олександра аліна алла \
 анастасія ганна валентина валерія віра вероніка вікторія дарія діана євгенія катерина олена єлизавета зінаїда інна \
 ірина карина христина ксенія лариса лідія лілія людмила маргарита марина марія надія наталія ніна оксана олеся \
-раїса світлана соломія софія тетяна юлія яна";
+раїса світлана соломія софія тетяна юлія яна тамара зоя инга кира римма антонина клавдия алевтина фаина эльвира \
+ульяна арина варвара таисия нелли милана ядвіга тамара ульяна варвара антаніна зоя уляна орина мар'яна роксолана \
+мирослава варвара антоніна";
 
 pub(crate) fn known_name(word: &str) -> Option<(bool, &'static str)> {
+    let w = word.to_lowercase().replace('ё', "е");
+    match known_names(word) {
+        (Some(m), Some(f)) => Some(if f.replace('ё', "е") == w { (false, f) } else { (true, m) }),
+        (Some(m), None) => Some((true, m)),
+        (None, Some(f)) => Some((false, f)),
+        _ => None,
+    }
+}
+
+/// The man's and the woman's name this word may be a form of: «Валерии» is both.
+pub(crate) fn known_names(word: &str) -> (Option<&'static str>, Option<&'static str>) {
     let w = word.to_lowercase().replace('ё', "е");
     let fits = |n: &str| {
         let n = n.replace('ё', "е");
@@ -99,12 +124,7 @@ pub(crate) fn known_name(word: &str) -> Option<(bool, &'static str)> {
         tail.is_some_and(|t| t.chars().count() <= 2 && t.chars().all(|c| "аяоеуюыиіїйємьў".contains(c)))
     };
     let pick = |list: &'static str| list.split_whitespace().find(|n| fits(n));
-    match (pick(MALE), pick(FEMALE)) {
-        (Some(m), Some(f)) => Some(if f.replace('ё', "е") == w { (false, f) } else { (true, m) }),
-        (Some(m), None) => Some((true, m)),
-        (None, Some(f)) => Some((false, f)),
-        _ => None,
-    }
+    (pick(MALE), pick(FEMALE))
 }
 
 /// Splits a word into stem and ending.
@@ -157,10 +177,10 @@ pub fn split(word: &str, given: bool) -> (Class, String, String) {
             return x;
         }
     }
-    cut(Class::Adjective, &["ск", "цк", "зк"], &adjective)
+    cut(Class::Adjective, &["ськ", "цьк", "зьк", "ск", "цк", "зк"], &adjective)
         .or_else(|| cut(Class::Ov, &["ов", "ев", "ёв", "ав", "яв", "аў", "оў", "еў", "ёў"], &possessive))
         .or_else(|| cut(Class::In, &["ин", "ын", "ін", "їн"], &possessive))
-        .or_else(|| cut(Class::Ko, &["енк", "анк", "ейк"], &["о", "а"]))
+        .or_else(|| cut(Class::Ko, &["енк", "анк", "ейк", "энк"], &["о", "а"]))
         .unwrap_or_else(|| {
             for (class, endings) in [
                 (Class::Soft, &["ь"][..]),
@@ -182,6 +202,7 @@ pub fn split(word: &str, given: bool) -> (Class, String, String) {
         })
 }
 
+/// Roots for names made of two when the lists below are over.
 const ROOTS: [&str; 24] = [
     "дубр",
     "ветр",
@@ -208,18 +229,10 @@ const ROOTS: [&str; 24] = [
     "снегир",
     "журавл",
 ];
-const PREFIXES: [&str; 5] = ["", "за", "под", "над", "пере"];
 
 fn pool(class: Class, lang: Lang) -> Vec<String> {
     let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-    let roots = |suffix: &str| {
-        PREFIXES
-            .iter()
-            .flat_map(|p| ROOTS.iter().map(move |r| format!("{p}{}", r.trim_end_matches('ь'))))
-            .map(|r| format!("{r}{suffix}"))
-            .collect::<Vec<_>>()
-    };
-    let list = match (class, lang) {
+    match (class, lang) {
         (Class::PatronymicM, Lang::Be) => words(
             "аркадзевіч цімафеевіч антонавіч германавіч лявонавіч захаравіч макаравіч эдуардавіч робертавіч давыдавіч нестаравіч альбертавіч",
         ),
@@ -257,14 +270,109 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
         (Class::NameYa, Lang::Be) => words("аўрэлі эмілі клаўдзі стэфані карнэлі"),
         (Class::NameYa, Lang::Uk) => words("аврелі емілі клавді стефані корнелі"),
         (Class::NameYa, _) => words("аврели эмили клавди стефани корнели"),
-        (Class::Adjective, _) => roots("овск"),
-        (Class::Ov, _) => roots("ов"),
-        (Class::In, _) => roots("ин"),
-        (Class::Ko, _) => roots("енк"),
-        (Class::Hard, _) => roots("ук"),
-        (Class::Soft, _) => roots("опол"),
-        (Class::A, _) => roots("ог"),
-        (Class::Plural, _) => roots("ич"),
+        (Class::Adjective, Lang::Be) => words(
+            "сакалоўск вішнеўск дуброўск бярозаўск каменск бароўск альхоўск палянск калінаўск рудніцк астроўск яворск \
+             высоцк макаўск ліпніцк савіцк крыніцк гарэцк ясенеўск лугаўск завадск марозаўск зялінск тапольск",
+        ),
+        (Class::Adjective, Lang::Uk) => words(
+            "соколовськ вишневськ дубровськ березовськ каменськ боровськ ольховськ полянськ калиновськ рудницьк \
+             островськ яворськ висоцьк маковськ липницьк савицьк криницьк горецьк ясеневськ луговськ заводськ морозовськ \
+             зелінськ топольськ",
+        ),
+        (Class::Adjective, _) => words(
+            "соколовск вишневск дубровск березовск каменск боровск ольховск полянск калиновск рудницк островск яворск \
+             высоцк маковск липницк савицк крыницк горецк ясеневск луговск заводск морозовск зелинск топольск",
+        ),
+        (Class::Ov, Lang::Be) => words(
+            "арлов громав цітов фралов гусев камаров драздов жукав крылав назарав суворав ушаков чарнов абрамав савельев \
+             макарав філатав зайцав бяляев шчарбаков логінав трафімав панфілав харытонав яфімав біруков рагожав селіванав \
+             карпав лявонав анісімав еўсеев баранав капылов тарасав",
+        ),
+        (Class::Ov, Lang::Uk) => words(
+            "орлов громов тітов фролов гусєв комаров дроздов жуков крилов назаров суворов ушаков чернов абрамов савельєв \
+             макаров філатов зайцев бєляєв щербаков логінов трофімов панфілов харитонов єфімов бірюков селіванов карпов \
+             леонов анісімов баранов копилов тарасов",
+        ),
+        (Class::Ov, _) => words(
+            "орлов громов титов фролов гусев комаров дроздов жуков крылов назаров суворов ушаков чернов абрамов савельев \
+             макаров филатов зайцев беляев щербаков логинов трофимов панфилов харитонов ефимов бирюков рогожев селиванов \
+             карпов леонов анисимов евсеев баранов копылов тарасов",
+        ),
+        (Class::In, Lang::Be) => words(
+            "нікіцін лапін фамін калінін варонін барадзін сарокін дзёмін шчукін шышкін рабінін мішын грышын зімін \
+             кузьмін цялегін малінін асокін куліцын аксюцін даўгушын яшын",
+        ),
+        (Class::In, Lang::Uk) => words(
+            "нікітін лапін фомін калінін воронін бородін сорокін дьомін щукін шишкін рябінін мішин гришин зімін кузьмін \
+             телегін малінін осокін куліцин аксютін довгушин яшин",
+        ),
+        (Class::In, _) => words(
+            "никитин лапин фомин калинин воронин бородин сорокин демин щукин шишкин рябинин мишин гришин зимин кузьмин \
+             телегин малинин осокин кулицын аксютин долгушин яшин",
+        ),
+        (Class::Ko, Lang::Be) => words(
+            "цімашэнк марчанк бандарэнк кавалэнк шаўчэнк ганчарэнк паўленк краўчанк ткачэнк лысенк юрчанк васіленк \
+             назаранк захаранк даніленк піліпенк",
+        ),
+        (Class::Ko, Lang::Uk) => words(
+            "тимошенк марченк бондаренк коваленк шевченк гончаренк павленк кравченк ткаченк лисенк юрченк василенк \
+             назаренк захаренк даниленк пилипенк",
+        ),
+        (Class::Ko, _) => words(
+            "тимошенк марченк бондаренк коваленк шевченк гончаренк павленк кравченк ткаченк лысенк юрченк василенк \
+             назаренк захаренк даниленк пилипенк",
+        ),
+        (Class::Hard, Lang::Be) => words(
+            "саўчук ткачук бандарчук мельнічук кавальчук раманюк гаўрылюк данілюк краўчук марчук семянюк астапчук \
+             ліцвінчук панасюк клімчук дземчук пятрук ігнацюк уласюк стасюк карнейчук якімчук",
+        ),
+        (Class::Hard, Lang::Uk) => words(
+            "савчук ткачук бондарчук мельничук ковальчук романюк гаврилюк данилюк кравчук марчук семенюк остапчук \
+             литвинчук панасюк климчук демчук петрук ігнатюк власюк стасюк корнійчук якимчук",
+        ),
+        (Class::Hard, _) => words(
+            "савчук ткачук бондарчук мельничук ковальчук романюк гаврилюк данилюк кравчук марчук семенюк остапчук \
+             литвинчук панасюк климчук демчук петрук игнатюк власюк стасюк корнейчук якимчук",
+        ),
+        (Class::Soft, _) => words("корол мигал москал скрипал журавел кисел ковал шемел рогал гужел стрел"),
+        (Class::A, Lang::Be) => words("калін верб бяроз лаз гайд шульг скіб бурд журб слабад крапів груш вярб голуб"),
+        (Class::A, _) => words("калин верб берез гайд шульг скиб бурд журб слобод крапив груш голуб дубин"),
+        (Class::Plural, _) => words("савич вербич липич дубич соснич раевич"),
+        (Class::Quality, Lang::Be) => {
+            words("садов лугов кветкав сонечн берагав рабінав палев азёрн рачн цяніст альхов яблынев каштанав кляновы")
+        }
+        (Class::Quality, Lang::Uk) => words(
+            "садов лугов квітков сонячн берегов горобинов кленов польов озерн річков тінист вільхов яблунев каштанов",
+        ),
+        (Class::Quality, _) => words(
+            "садов лугов цветочн солнечн берегов рябинов кленов полев озёрн речн тенист ольхов яблонев каштанов сиренев",
+        ),
+        (Class::TownSk, Lang::Be) => {
+            words("азёрск зеленагорск лясногорск прыморск дубраўск светлагорск краснагорск каменск сасноўск рачынск")
+        }
+        (Class::TownSk, Lang::Uk) => {
+            words("озерськ зеленогірськ лісогірськ приморськ дубровськ світлогірськ сосновськ каменськ борівськ")
+        }
+        (Class::TownSk, _) => {
+            words("озерск зеленогорск лесногорск приморск дубровск светлогорск красногорск каменск сосновск речинск")
+        }
+        (Class::TownHard, Lang::Be) => words("зеленаград святлаград краснабор вышгарад міргарад наваград старабор"),
+        (Class::TownHard, Lang::Uk) => words("зеленоград світлоград краснобор вишгород миргород новоград старобор"),
+        (Class::TownHard, _) => words("зеленоград светлоград краснобор вышгород миргород новоград старобор"),
+        (Class::TownSoft, Lang::Be) => words("соснапал златапал краснапал азёрнапал ліпапал вышгапал"),
+        (Class::TownSoft, _) => words("соснопол златопол краснопол озернопол липопол вышгопол"),
+        (Class::TownA, Lang::Be) => words("сасноўк дубраўк альхоўк бярозаўк малінаўк каменк калінаўк вішнёўк"),
+        (Class::TownA, Lang::Uk) => words("соснівк дубравк вільхівк березівк малинівк каменк калинівк вишнівк"),
+        (Class::TownA, _) => words("сосновк дубравк ольховк березовк малиновк каменк калиновк вишневк"),
+        (Class::TownPlural, Lang::Be) => words("дубровіч ліпавіч ясяніч альшаніч гаравіч берастовіч"),
+        (Class::TownPlural, Lang::Uk) => words("дубрович липович ясенич вільшанич горович берестович"),
+        (Class::TownPlural, _) => words("дубрович липович ясенич ольшанич горович берестович"),
+        (Class::TownO, Lang::Uk) => words("соснове вільхове вишневе лісове каштанове березове"),
+        (Class::TownO, _) => words("сосново ольхово вишнево лесково березино марьино"),
+        (Class::LatinTown, Lang::It) => words(
+            "Montefiore Castelverde Roccabianca Borgosano Villachiara Pontenuovo Collalto Serravento Fontespina Valmarina",
+        ),
+        (Class::LatinTown, _) => pool(Class::LatinWord, lang),
         (Class::LatinGivenM, Lang::It) => words("Matteo Davide Pietro Marcello Tommaso Edoardo Fabrizio Gaetano"),
         (Class::LatinGivenF, Lang::It) => words("Roberta Elisa Martina Silvia Federica Ornella Beatrice Loredana"),
         (Class::LatinGivenM, _) => words("Martin Howard Gordon Stuart Leonard Clifford Edmund Vincent"),
@@ -280,14 +388,13 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
             let starts = ["Hart", "Lang", "Pember", "Ash", "Brad", "Cot", "Dun", "Elm", "Farn", "Gris", "Holl", "Wex"];
             ends.iter().flat_map(|e| starts.iter().map(move |s| format!("{s}{e}"))).collect()
         }
-    };
-    list.into_iter().map(|w| spell(&w, class, lang)).collect()
+    }
 }
 
 /// Words for a document with more names than the dictionary has.
 fn made_of_two(class: Class, lang: Lang) -> Vec<String> {
     let end = match class {
-        Class::LatinGivenM | Class::LatinGivenF | Class::LatinWord => {
+        Class::LatinGivenM | Class::LatinGivenF | Class::LatinWord | Class::LatinTown => {
             let list = pool(Class::LatinWord, lang);
             return list.iter().flat_map(|a| list.iter().map(move |b| format!("{a}{}", b.to_lowercase()))).collect();
         }
@@ -296,7 +403,12 @@ fn made_of_two(class: Class, lang: Lang) -> Vec<String> {
         Class::NameJ => "е",
         Class::NameYa => "и",
         Class::NameA | Class::A => "ог",
-        Class::Adjective => "овск",
+        Class::Adjective | Class::TownSk => "овск",
+        Class::Quality => "н",
+        Class::TownA => "овк",
+        Class::TownSoft => "опол",
+        Class::TownPlural | Class::Plural => "ич",
+        Class::TownO => "ово",
         Class::Ov => "ов",
         Class::In => "ин",
         Class::Ko => "енк",
@@ -304,20 +416,46 @@ fn made_of_two(class: Class, lang: Lang) -> Vec<String> {
     };
     let bare = |r: &str| r.trim_end_matches('ь').to_string();
     let pairs = ROOTS.iter().flat_map(|a| ROOTS.iter().map(move |b| (a, b))).filter(|(a, b)| a != b);
-    pairs.map(|(a, b)| spell(&format!("{}о{}{end}", bare(a), bare(b)), Class::Ov, lang)).collect()
+    pairs.map(|(a, b)| spell(&format!("{}о{}{end}", bare(a), bare(b)), lang)).collect()
 }
 
 /// The roots are written in Russian; here they are converted to the letters of the target language.
-fn spell(word: &str, class: Class, lang: Lang) -> String {
-    let from_roots = matches!(
-        class,
-        Class::Adjective | Class::Ov | Class::In | Class::Ko | Class::Hard | Class::Soft | Class::A | Class::Plural
-    );
+fn spell(word: &str, lang: Lang) -> String {
     match lang {
-        Lang::Be if from_roots => word.replace("овск", "оўск").replace('и', "і").replace("ере", "ера"),
-        Lang::Uk if from_roots => word.replace("ин", "ін").replace("ракит", "ракіт"),
+        Lang::Be => word.replace("овск", "оўск").replace('и', "і").replace("ере", "ера"),
+        Lang::Uk => word.replace("овск", "овськ").replace("ин", "ін").replace("ракит", "ракіт"),
         _ => word.to_string(),
     }
+}
+
+/// Where a word stands: it decides what sort of a word replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Person,
+    Town,
+    Street,
+    Firm,
+}
+
+/// An adjective in the name of a place or an institution: «Садовая», «Полесского», «Зарічний».
+fn adjective(word: &str) -> Option<(Class, String, String)> {
+    const SURE: [&str; 38] = [
+        "ыми", "ими", "ого", "его", "ому", "ему", "ага", "яга", "аму", "яму", "ая", "яя", "ую", "юю", "ое", "ее", "ае",
+        "яе", "ый", "ий", "ій", "ые", "ие", "ыя", "ія", "ых", "их", "іх", "ым", "им", "ім", "ої", "ою", "ой", "ай",
+        "аю", "ом", "ы",
+    ];
+    let w = word.to_lowercase();
+    let (class, stem, ending) = split(&w, false);
+    if class == Class::Adjective {
+        return Some((class, stem, ending));
+    }
+    let ending = SURE.iter().find(|e| w.ends_with(**e))?;
+    let stem = w.strip_suffix(ending)?;
+    // «Горького», «Чехова ой»: -ы, -ой, -ом are endings of nouns too, so the stem must look like a quality.
+    let doubtful = ["ой", "ою", "ай", "аю", "ом", "ым", "им", "ім", "ы", "ої"].contains(ending);
+    let quality = stem.ends_with(['н', 'в']) && !stem.ends_with("ин") && !stem.ends_with("ін");
+    (stem.chars().count() >= 3 && (!doubtful || quality && *ending != "ом" && *ending != "ым"))
+        .then(|| (Class::Quality, stem.to_string(), (*ending).to_string()))
 }
 
 /// Words that stay in place inside a name, address or title.
@@ -330,7 +468,7 @@ plc inc corp gmbh srl spa snc sas s r l p a n c \
 банк банка банку банком компания общество предприятие прадпрыемства филиал управление министерство инспекция суд \
 нотариальная контора отдел рувд ровд раус гровд увд загс района районный раёна області область области вобласць \
 республика республики bank company court tribunale ministry inspectorate office cooperativa società banca comune \
-ул улица вул вуліца вулиця пр проспект праспект пер переулок пл площадь плошча площа бул бульвар ш шоссе наб мкр \
+ул улица улице вул вуліца вуліцы вулиця вулиці пос дер аг смт гор город города городе місто міста місті горада горадзе деревня деревни вёска вёскі посёлок поселок село обл р-н пр проспект праспект пер переулок пл площадь плошча площа бул бульвар ш шоссе наб мкр \
 д дом буд корп кв оф г м город горад місто via viale piazza corso largo vicolo street st road rd avenue ave lane \
 drive close court square way place flat apt suite unit terrace quay";
 
@@ -518,6 +656,8 @@ pub struct Mocker {
     numbers: BTreeMap<String, String>,
     /// Numbers that stay visible in the document: a short mock must differ from them.
     visible: BTreeSet<String>,
+    /// Dates that stay visible: a mock must not be taken for one of them.
+    open_dates: BTreeSet<Date>,
     /// Where each group of close dates begins (in days) and its own shift.
     groups: Vec<(i64, i64)>,
     /// The document in lower case: invented addresses must not occur in it.
@@ -553,6 +693,7 @@ impl Mocker {
             mock_skeletons: BTreeSet::new(),
             numbers: BTreeMap::new(),
             visible: BTreeSet::new(),
+            open_dates: BTreeSet::new(),
             groups: Vec::new(),
             document: document.to_lowercase(),
             taken,
@@ -563,6 +704,7 @@ impl Mocker {
     /// The text around the hidden places.
     pub fn stays_visible(&mut self, text: &str) {
         self.visible.extend(number_groups(text));
+        self.open_dates.extend(dates(text).into_iter().map(|d| d.date).chain(date_in_words(text)));
     }
 
     /// Dates far from each other move apart: a period that is easy to guess must not give away a birth date.
@@ -572,7 +714,7 @@ impl Mocker {
         let of = |s: &str| date_in_words(s).into_iter().chain(dates(s).into_iter().map(|d| d.date)).collect::<Vec<_>>();
         let mut days: Vec<i64> = surfaces
             .iter()
-            .filter(|(k, _)| *k == Kind::Date)
+            .filter(|(k, _)| matches!(k, Kind::Date | Kind::Birth))
             .flat_map(|(_, s)| of(s))
             .filter_map(Date::number)
             .collect();
@@ -686,14 +828,22 @@ impl Mocker {
                     let name = self.person(original);
                     if name.contains(|c: char| c.is_ascii_digit()) { self.digits(&name, false) } else { name }
                 }
-                Kind::City | Kind::Other => self.proper(original),
+                Kind::City => self.proper(original, Sort::Town),
+                Kind::Other
+                    if crate::rules::is_login(original)
+                        || !original.contains(char::is_whitespace)
+                            && original.contains(|c: char| c.is_ascii_digit()) =>
+                {
+                    self.login(original)
+                }
+                Kind::Other => self.proper(original, Sort::Person),
                 Kind::Address => {
-                    let words = self.proper(original);
+                    let words = self.proper(original, Sort::Street);
                     self.digits(&words, false)
                 }
                 Kind::Org => self.org(original),
                 Kind::Position => self.position(original),
-                Kind::Date => self.date(original),
+                Kind::Date | Kind::Birth => self.date(original),
                 Kind::Amount | Kind::Number => {
                     if original.chars().any(|c| c.is_ascii_digit()) {
                         let longer = if bare && attempt >= 60 { format!("{original}1") } else { original.to_string() };
@@ -714,8 +864,15 @@ impl Mocker {
             };
             // Names are built from words that are already unique; numbers are compared whole.
             let clear = !numeric || self.distinct(kind, original, &mock);
+            // The digits of an address change more than once and may come back: the house must not stay by chance.
+            let same = kind == Kind::Address
+                && number_groups(&mock)
+                    .iter()
+                    .zip(&number_groups(original))
+                    .any(|(m, o)| m == o && !o.starts_with('0'));
+            let clear = clear && !same;
             // Two ways to write one date have one mock.
-            let date = kind == Kind::Date && !dates(&mock).is_empty();
+            let date = matches!(kind, Kind::Date | Kind::Birth) && !dates(&mock).is_empty();
             if mock != original && clear && (is_wordy(kind) || self.used.insert(mock.clone()) || date) {
                 unique = true;
                 break;
@@ -740,10 +897,8 @@ impl Mocker {
 
     fn fresh(&mut self, class: Class, avoid: &str) -> String {
         let list = pool(class, self.lang);
-        // Simple words first, then prefixed ones: «Дубров» is better than «Поддубров».
-        let plain = list.len().min(ROOTS.len());
-        let start = self.rng.below(plain);
-        let order: Vec<&String> = list[..plain].iter().cycle().skip(start).take(plain).chain(&list[plain..]).collect();
+        let start = self.rng.below(list.len());
+        let order: Vec<&String> = list.iter().cycle().skip(start).take(list.len()).collect();
         let begin = |w: &str| w.to_lowercase().chars().take(4).collect::<String>();
         // One letter apart, two names could be taken for each other in another alphabet.
         let near = |w: &str| {
@@ -774,7 +929,7 @@ impl Mocker {
         word
     }
 
-    fn word(&mut self, word: &str, given: bool, latin_class: Class) -> String {
+    fn word(&mut self, word: &str, given: bool, latin_class: Class, sort: Sort) -> String {
         if !word.chars().any(is_cyrillic) {
             let key = word.to_lowercase();
             if !self.stems.contains_key(&key) {
@@ -783,7 +938,9 @@ impl Mocker {
             }
             return like_case_latin(word, &self.stems[&key]);
         }
-        let (guess, mut stem, mut ending) = split(word, given);
+        let quality = if sort == Sort::Person { None } else { adjective(word) };
+        let sure = quality.is_some();
+        let (guess, mut stem, mut ending) = quality.unwrap_or_else(|| split(word, given));
         // «Кавалёў» and «Кавалёва» are one surname.
         let short_u = stem.ends_with('ў');
         stem = root(stem);
@@ -805,9 +962,47 @@ impl Mocker {
             ending = lower[known.len()..].to_string();
             stem = known.clone();
         }
-        if let Some(c) = self.classes.get(&stem) {
+        if !sure && let Some(c) = self.classes.get(&stem) {
             class = *c;
         }
+        // «вул. Соборності», «ул. Революции»: a notion, not a person.
+        let notion = ["ості", "ости", "асці", "ции", "ції", "цыі"].iter().any(|e| lower.ends_with(e));
+        if sort == Sort::Street && notion {
+            class = Class::A;
+            ending = if self.lang == Lang::Uk { "и" } else { "ы" }.to_string();
+        }
+        // «Чернівці»: a town in the plural.
+        if sort == Sort::Town && ["вці", "вцы", "вцах", "вцях"].iter().any(|e| lower.ends_with(e)) {
+            class = Class::Plural;
+        }
+        class = match (sort, class) {
+            (Sort::Town, Class::Ov | Class::In | Class::Ko | Class::Hard) if sure || !lower.ends_with('о') => {
+                if stem.ends_with("ск") || stem.ends_with("цк") || stem.ends_with("ськ") || stem.ends_with("цьк")
+                {
+                    Class::TownSk
+                } else {
+                    Class::TownHard
+                }
+            }
+            // «Минска» looks like a short adjective.
+            (Sort::Town, Class::Adjective)
+                if ["", "а", "у", "ом", "е"].contains(&ending.as_str()) && !lower.ends_with("ська") =>
+            {
+                Class::TownSk
+            }
+            (Sort::Town, Class::Ov | Class::In | Class::Ko | Class::Hard) => {
+                stem.clone_from(&lower);
+                ending.clear();
+                Class::TownO
+            }
+            (Sort::Town, Class::Soft) => Class::TownSoft,
+            (Sort::Town, Class::A) => Class::TownA,
+            (Sort::Town, Class::Plural) => Class::TownPlural,
+            // «ул. Горького» → «ул. Соколовского», «ул. Победы» → «ул. Калины».
+            (Sort::Street, Class::Quality) if ending == "ого" || ending == "его" => Class::Adjective,
+            (Sort::Street, Class::Plural) => Class::A,
+            (_, c) => c,
+        };
         if !self.stems.contains_key(&stem) {
             let m = self.fresh(class, &stem);
             self.stems.insert(stem.clone(), m);
@@ -863,7 +1058,7 @@ impl Mocker {
                 _ => Class::LatinWord,
             };
             let given = has_surname && index > 0 || known_name(piece).is_some();
-            let mock = self.word(piece, given, class);
+            let mock = self.word(piece, given, class, Sort::Person);
             // One person's initials must match their new name.
             if given || first_latin {
                 let (a, b) = (piece.chars().next(), mock.chars().next());
@@ -877,13 +1072,30 @@ impl Mocker {
         out
     }
 
+    /// A login of the same shape without any part of the original.
+    fn login(&mut self, original: &str) -> String {
+        const FIRST: [&str; 8] = ["river", "maple", "sunny", "garden", "forest", "meadow", "harbor", "copper"];
+        let word = FIRST[self.rng.below(FIRST.len())];
+        let at = if original.starts_with('@') { "@" } else { "" };
+        format!("{at}{word}{}", 1000 + self.rng.below(9000))
+    }
+
     /// Cities, streets, other names: words with a capital letter change.
-    fn proper(&mut self, original: &str) -> String {
+    fn proper(&mut self, original: &str, sort: Sort) -> String {
+        const TOWNS: &str =
+            " г гор город города городе м місто міста місті горад горада аг пос дер деревня вёска п с село смт ";
+        let latin = if sort == Sort::Town { Class::LatinTown } else { Class::LatinWord };
+        let mut sort = sort;
         let mut out = String::new();
         let mut changed = false;
         let parts = pieces(original);
         for (i, piece) in parts.iter().enumerate() {
             let upper = piece.chars().next().is_some_and(char::is_uppercase);
+            // «г. Минск, ул. Садовая»: the label before a word says what it is.
+            if sort != Sort::Person && sort != Sort::Firm && keeps(piece) && !upper {
+                let town = TOWNS.contains(&format!(" {} ", piece.to_lowercase()));
+                sort = if town { Sort::Town } else { Sort::Street };
+            }
             // Letters right next to digits are a code ("BS1 6QT"), not a word.
             let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
             let code =
@@ -892,7 +1104,7 @@ impl Mocker {
                 out.push_str(&self.digits(piece, true));
                 changed = true;
             } else if upper && piece.chars().count() > 1 && !keeps(piece) {
-                out.push_str(&self.word(piece, false, Class::LatinWord));
+                out.push_str(&self.word(piece, false, latin, sort));
                 changed = true;
             } else {
                 out.push_str(piece);
@@ -909,7 +1121,7 @@ impl Mocker {
                         || digit(parts.get(i + 1).and_then(|p| p.chars().next()));
                     let word = piece.chars().next().is_some_and(char::is_alphabetic) && piece.chars().count() > 2;
                     if word && !code && !keeps(piece) {
-                        self.word(piece, false, Class::LatinWord)
+                        self.word(piece, false, latin, sort)
                     } else {
                         (*piece).to_string()
                     }
@@ -934,20 +1146,27 @@ impl Mocker {
             }
         }
         let latin = !original.chars().any(is_cyrillic);
+        let single = name_words(original).iter().filter(|w| !keeps(w)).count() == 1;
+        if latin && single && legal_form(original).is_empty() {
+            return self.proper(original, if self.lang == Lang::It { Sort::Town } else { Sort::Firm });
+        }
+        if !latin && !single && !name_words(original).iter().any(|w| keeps(w) || adjective(w).is_some()) {
+            return like_case_latin_or_same(original, &self.org_name());
+        }
         if latin {
             // Only the legal form at the very end stays; everything before it is replaced whole.
             let tail = legal_form(original);
             let head = &original[..original.len() - tail.len()];
             let first = name_words(head).first().is_some_and(|w| !keeps(w));
             if first {
-                return format!("{}{tail}", self.org_name());
+                return format!("{}{tail}", like_case_latin_or_same(head, &self.org_name()));
             }
         }
-        self.proper(original)
+        self.proper(original, Sort::Firm)
     }
 
     fn proper_or_keep(&mut self, text: &str) -> String {
-        if text.chars().any(char::is_alphabetic) { self.proper(text) } else { text.to_string() }
+        if text.chars().any(char::is_alphabetic) { self.proper(text, Sort::Firm) } else { text.to_string() }
     }
 
     fn org_name(&mut self) -> String {
@@ -1057,7 +1276,11 @@ impl Mocker {
             return format!(" {} ", self.written_number(text));
         }
         let names = name_words(text).iter().any(|w| w.chars().next().is_some_and(char::is_uppercase) && !keeps(w));
-        if names || text.chars().any(|c| c.is_ascii_digit()) { self.proper(text) } else { text.to_string() }
+        if names || text.chars().any(|c| c.is_ascii_digit()) {
+            self.proper(text, Sort::Person)
+        } else {
+            text.to_string()
+        }
     }
 
     fn written_number(&mut self, original: &str) -> String {
@@ -1073,7 +1296,12 @@ impl Mocker {
 
     pub fn shift(&self, date: Date) -> Date {
         let group = date.number().and_then(|n| self.groups.iter().rev().find(|(start, _)| *start <= n));
-        date.shift(group.map_or(self.days, |(_, shift)| *shift))
+        let days = group.map_or(self.days, |(_, shift)| *shift);
+        // A visible date must not be taken for the mock.
+        (0..40)
+            .map(|i| date.shift(days + i * days.signum()))
+            .find(|d| !self.open_dates.contains(d))
+            .unwrap_or(date.shift(days))
     }
 
     /// A login keeps no part of the name: three or more letters attached to digits change («melnikova85»).
@@ -1194,6 +1422,12 @@ pub(crate) fn is_wordy(kind: Kind) -> bool {
     matches!(kind, Kind::Person | Kind::City | Kind::Org | Kind::Position | Kind::Other)
 }
 
+/// A line of capitals keeps its capitals.
+fn like_case_latin_or_same(sample: &str, name: &str) -> String {
+    let shouting = sample.chars().filter(|c| c.is_alphabetic()).count() > 3 && !sample.contains(char::is_lowercase);
+    if shouting { name.to_uppercase() } else { name.to_string() }
+}
+
 fn like_case_latin(sample: &str, word: &str) -> String {
     let letters: Vec<char> = sample.chars().filter(|c| c.is_alphabetic()).collect();
     if letters.len() > 1 && letters.iter().all(|c| c.is_uppercase()) {
@@ -1216,7 +1450,9 @@ pub(crate) fn join(mock: &str, ending: &str, original_stem: &str, lang: Lang) ->
     }
     let velar = "гкхжчшщ".contains(last);
     let ending = match (ending, lang) {
-        ("ы", Lang::Ru | Lang::Be) if velar => if lang == Lang::Be { "і" } else { "и" }.to_string(),
+        ("ы", Lang::Ru) if velar => "и".to_string(),
+        // Belarusian hushing consonants are hard: «Берастовічы», but «Дубкі».
+        ("ы", Lang::Be) if "гкх".contains(last) => "і".to_string(),
         ("и", Lang::Ru) if !velar && !"иьйр".contains(last) && !original_stem.ends_with(['и', 'ь']) => {
             "ы".to_string()
         }
@@ -1325,6 +1561,7 @@ mod tests {
                         "ADDRESS" => Kind::Address,
                         "CITY" => Kind::City,
                         "DATE" => Kind::Date,
+                        "BIRTH" => Kind::Birth,
                         "AMOUNT" => Kind::Amount,
                         "ACCOUNT" => Kind::Account,
                         "DOCNUM" => Kind::DocNumber,
@@ -1345,6 +1582,22 @@ mod tests {
                         println!("{code} {kind:?}: {value} → {mock}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_house_never_keeps_its_number() {
+        for (lang, address) in [
+            (Lang::En, "29 Larch Avenue"),
+            (Lang::En, "Unit 6, Fernbank Trading Estate"),
+            (Lang::It, "via Roma 14, int. 3"),
+            (Lang::Ru, "ул. Полевая, 8-23"),
+        ] {
+            for seed in 0..300 {
+                let mock = Mocker::new(lang, seed, "").mock(Kind::Address, address);
+                let pairs = number_groups(&mock).into_iter().zip(number_groups(address));
+                assert!(pairs.clone().count() > 0 && pairs.clone().all(|(m, o)| m != o), "{address} -> {mock}");
             }
         }
     }

@@ -1,4 +1,5 @@
 #![allow(clippy::single_range_in_vec_init)]
+use shirma_core::docx::{Package, Paragraph};
 use shirma_core::rules::{Kind, column_numbers, find, written_dates};
 
 fn hits(text: &str) -> Vec<(Kind, &str)> {
@@ -18,26 +19,94 @@ fn left(text: &str) -> String {
 type Gold = Vec<(String, std::ops::Range<usize>)>;
 
 const CORPUS: &str = include_str!("../../../tests/fixtures/synthetic/corpus.json");
+const POLICY: &str = include_str!("../../../tests/fixtures/synthetic/policy.json");
 const DOCUMENTS: &str = include_str!("../../../tests/fixtures/synthetic/documents.json");
 
 fn marked(raw: &str) -> Vec<(String, Gold)> {
     let docs: std::collections::BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
-    docs.into_values()
-        .flat_map(|d| d.lines().map(str::to_string).collect::<Vec<_>>())
-        .map(|line| {
-            let (mut text, mut gold, mut rest) = (String::new(), vec![], line.as_str());
-            while let Some(i) = rest.find("[[") {
-                text.push_str(&rest[..i]);
-                let end = rest.find("]]").unwrap();
-                let (kind, value) = rest[i + 2..end].split_once('|').unwrap();
-                gold.push((kind.to_string(), text.len()..text.len() + value.len()));
-                text.push_str(value);
-                rest = &rest[end + 2..];
+    docs.into_values().flat_map(|d| d.lines().map(parse).collect::<Vec<_>>()).collect()
+}
+
+fn parse(line: &str) -> (String, Gold) {
+    let (mut text, mut gold, mut rest) = (String::new(), vec![], line);
+    while let Some(i) = rest.find("[[") {
+        text.push_str(&rest[..i]);
+        let end = rest.find("]]").unwrap();
+        let (kind, value) = rest[i + 2..end].split_once('|').unwrap();
+        gold.push((kind.to_string(), text.len()..text.len() + value.len()));
+        text.push_str(value);
+        rest = &rest[end + 2..];
+    }
+    text.push_str(rest);
+    (text, gold)
+}
+
+/// Paragraphs of a document; a line that starts with a bar is a row of a table.
+fn cells(doc: &str) -> Vec<(Paragraph, Gold)> {
+    let mut out = vec![];
+    for line in doc.lines() {
+        let in_table = line.starts_with('|');
+        // The bar inside a mark does not divide cells.
+        let mut depth = 0;
+        let row = line.strip_prefix('|').unwrap_or(line);
+        let parts = row.split(|c: char| {
+            depth += match c {
+                '[' => 1,
+                ']' => -1,
+                _ => 0,
+            };
+            in_table && c == '|' && depth == 0
+        });
+        for part in parts {
+            let (text, gold) = parse(part);
+            out.push((text, in_table, gold));
+        }
+    }
+    let texts: Vec<&str> = out.iter().map(|(t, ..): &(String, bool, Gold)| t.as_str()).collect();
+    let mut ps = Package::plain(&texts).paragraphs().unwrap();
+    assert_eq!(ps.len(), out.len());
+    for (p, (_, in_table, _)) in ps.iter_mut().zip(&out) {
+        p.in_table = *in_table;
+    }
+    ps.into_iter().zip(out.into_iter().map(|(_, _, gold)| gold)).collect()
+}
+
+/// A model that never answers anything.
+struct Silent;
+impl shirma_core::detect::Finder for Silent {
+    fn find(&mut self, _: &str) -> Result<Vec<(Kind, String)>, shirma_core::detect::FindError> {
+        Ok(vec![])
+    }
+}
+
+/// What the rules do alone: no identifier is left, and next to nothing is hidden by mistake.
+#[test]
+fn identifiers_are_hidden_by_default_and_ordinary_words_stay() {
+    let (mut missed, mut wrong) = (vec![], vec![]);
+    for raw in [POLICY, CORPUS, DOCUMENTS] {
+        let docs: std::collections::BTreeMap<String, String> = serde_json::from_str(raw).unwrap();
+        for doc in docs.into_values() {
+            let (ps, gold): (Vec<_>, Vec<_>) = cells(&doc).into_iter().unzip();
+            let d = shirma_core::detect::detect(&ps, &mut Silent, |_, _| ());
+            for ((p, gold), list) in ps.iter().zip(&gold).zip(&d.findings) {
+                let on: Vec<_> = list.iter().filter(|f| f.kind.hidden_by_default()).collect();
+                for (kind, r) in
+                    gold.iter().filter(|(k, _)| ["ACCOUNT", "DOCNUM", "PHONE", "EMAIL", "BIRTH"].contains(&k.as_str()))
+                {
+                    let whole = p.text[r.clone()]
+                        .char_indices()
+                        .all(|(i, c)| !c.is_ascii_digit() || on.iter().any(|f| f.range.contains(&(r.start + i))));
+                    if !whole {
+                        missed.push(format!("{kind} {}", &p.text[r.clone()]));
+                    }
+                }
+                let marked = |f: &std::ops::Range<usize>| gold.iter().any(|(_, r)| r.start < f.end && f.start < r.end);
+                wrong.extend(on.iter().filter(|f| !marked(&f.range)).map(|f| p.text[f.range.clone()].to_string()));
             }
-            text.push_str(rest);
-            (text, gold)
-        })
-        .collect()
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+    assert!(wrong.len() <= 2, "{wrong:?}");
 }
 
 #[test]
@@ -242,7 +311,7 @@ fn the_word_year_belongs_to_a_written_date() {
 fn nine_digits_of_a_passport_are_not_a_phone() {
     assert_eq!(hits("holder of passport No. 831904825, residing"), [(Kind::DocNumber, "831904825")]);
     assert_eq!(hits("паспорт № 008417263 выдан"), [(Kind::DocNumber, "008417263")]);
-    assert_eq!(hits("номер 831904825"), [(Kind::Number, "831904825")]);
+    assert_eq!(hits("номер 831904825"), [(Kind::DocNumber, "831904825")]);
     for phone in ["8 (017) 392-48-16", "8 029 614-73-05", "80296147305", "8 (02233) 5-12-34", "8 (0212) 36-12-34"] {
         assert_eq!(hits(&format!("тел. {phone}")), [(Kind::Phone, phone)]);
     }
@@ -378,4 +447,57 @@ fn kopecks_in_words_are_an_amount() {
     let t = "шэсцьсот трыццаць сем рублёў трыццаць капеек";
     let got: Vec<&str> = shirma_core::rules::numerals(t).into_iter().map(|r| &t[r]).collect();
     assert_eq!(got.last(), Some(&"трыццаць"), "{got:?}");
+}
+
+/// What is hidden while the switches stand as they do at first.
+fn hidden(text: &str) -> Vec<&str> {
+    find(text).into_iter().filter(|f| f.kind.hidden_by_default()).map(|f| &text[f.range]).collect()
+}
+
+#[test]
+fn identifiers_are_hidden_whole() {
+    for (text, want) in [
+        ("NHS no. 948 512 3078, seen", "948 512 3078"),
+        ("Tel: 01632 960233  Fax", "01632 960233"),
+        ("IBAN DE83 9999 9999 0004 1728 30, Bank", "DE83 9999 9999 0004 1728 30"),
+        ("expiring 08/28, is", "08/28"),
+        ("срок действия 03/29. Чек", "03/29"),
+        ("отдел кадров, доб. 4417", "4417"),
+        ("the gate code is 4471#. Do", "4471#"),
+        ("код охранной сигнализации: 0711*3, договор", "0711*3"),
+        ("ключ Kontur$Zima-37 сменить", "Kontur$Zima-37"),
+        ("booking reference KQ7ZLM, and", "KQ7ZLM"),
+        ("номер в книге выдачи 3093, том", "3093"),
+        ("Кніга ўліку, радок 418", "418"),
+        ("member ID: NHP 8841 20973 01", "NHP 8841 20973 01"),
+        ("бланк 69 АА 000318, выданный", "69 АА 000318"),
+        ("vehicle registration is VX61 ZZT.", "VX61 ZZT"),
+        ("письмо № 05-11/2816 получено", "05-11/2816"),
+        ("ДИПЛОМ А № 2280417", "А № 2280417"),
+        ("тел. 41-27-19, вечером", "41-27-19"),
+        ("Reisepass C00X0T41K  Крім", "C00X0T41K"),
+        ("+7 900 000-60-12  12", "+7 900 000-60-12"),
+    ] {
+        assert_eq!(hidden(text), [want], "{text}");
+    }
+}
+
+#[test]
+fn quantities_dates_and_counted_things_stay_open() {
+    for text in [
+        "Чтение чертежей 318/14 5 (пять)",
+        "Договор от 12.03.2024 действует 36 месяцев",
+        "площадь 64,5 кв. м, 45 %, 3 этаж",
+        "протокол № 19 от 28 июня 2024 г.",
+        "средняя школа № 5, таблица № 3, приложение № 2",
+        "Hb 132 g/L, ICD-10 J45, 75 mg twice daily",
+        "Легковий автомобіль, 2019 р. в., сірий",
+        "в 2018/2019 учебном году, 1 курс",
+        "файл tariffs_1112.xlsx",
+        "постановлением Министерства по чрезвычайным ситуациям от 04.02.2011 № 91",
+        "постановлением Министерства лесного дела и охоты от 04.02.2011 № 17",
+        "Общая площадь 45",
+    ] {
+        assert!(hidden(text).is_empty(), "{text}: {:?}", hidden(text));
+    }
 }

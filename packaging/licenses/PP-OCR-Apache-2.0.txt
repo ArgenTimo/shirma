@@ -1,4 +1,4 @@
-PP-OCRv6_small_det, cyrillic_PP-OCRv5_mobile_rec, latin_PP-OCRv5_mobile_rec
+PP-OCRv6_small_det, PP-OCRv6_small_rec, PP-OCRv6_medium_rec, latin_PP-OCRv5_mobile_rec, PP-DocLayoutV4
 Copyright (c) PaddlePaddle Authors. https://github.com/PaddlePaddle/PaddleOCR
 
                                  Apache License

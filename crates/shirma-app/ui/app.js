@@ -75,22 +75,34 @@ function notice(text, ...buttons) {
 let atStart = false;
 async function home() {
   const mine = screen;
-  const { cases } = await core("home");
+  const { cases, last, full } = await core("home");
+  const state = c => T.state[c.agreed ? "agreed" : ["reading", "compare", "returned"].includes(c.state) || c.masked ? c.state : "review"];
+  const about = c => c.light ? T.light : c.state === "reading" && c.pages ? T.readPages(c.page, c.pages) : `${state(c)}, ${new Date(c.created * 1000).toLocaleDateString("ru")}`;
+  const stage = c => c.agreed ? "agreed" : c.state;
   const list = cases.map(c => el("li", {},
     el("span", { className: "name", textContent: c.title }),
-    el("span", { className: "state", textContent: `${T.state[c.masked ? c.state : "review"]}, ${new Date(c.created * 1000).toLocaleDateString("ru")}` }),
-    button(T.openCase, "plain", () => c.masked ? saved(c) : review(c.id)),
+    el("span", { className: "state", textContent: about(c) }),
+    c.light ? button(T.openDone, "plain", () => send("open_file", { path: c.finished })) : button(["reading", "compare"].includes(c.state) ? T.goOn : T.openCase, "plain", () => goOn(c)),
+    c.paper ? button(T.choiceWord, "link", () => word(c.id, c.state === "compare")) : null,
     button(T.remove, "link", () => notice(T.removeAsk, [T.no, "big", () => {}], [T.removeYes, "plain", async () => {
       const r = await core("delete", { id: c.id });
       await home();
       if (r && r.message) notice(r.message);
     }])),
   ));
+  // Where the person stopped last time: one press brings them back there.
+  const stopped = last && cases.find(c => c.id === last);
   const version = await send("version");
+  // What is new is never worth an error message.
+  const news = await core("news").catch(() => null), fresh = news && news.since ? newsAfter(news.since, version) : [];
   // The person has already gone somewhere else.
   if (mine !== screen) return;
   atStart = true;
+  const panel = fresh.length ? el("section", { className: "news", "aria-labelledby": "news" }, el("h2", { id: "news", textContent: T.newsTitle }), points(fresh),
+    button(T.newsRead, "plain", async () => { await core("news_read"); panel.remove(); $("screen").focus(); })) : null;
   show(0, el("div", { className: "page" },
+    panel,
+    stopped ? el("section", { className: "go" }, el("div", {}, el("h2", { textContent: T.goOnTitle }), el("p", { className: "name", textContent: stopped.title }), el("p", { className: "soft", textContent: T.goOnText[stage(stopped)] })), button(T.goOn, "big", () => goOn(stopped))) : null,
     el("h1", { textContent: T.start }),
     el("div", { className: "two" },
       el("section", { className: "card" }, el("h2", { textContent: T.hideTitle }), el("p", { textContent: T.hideText }), button(T.hideButton, "big", () => pick(openDocument))),
@@ -98,24 +110,84 @@ async function home() {
     el("p", { className: "soft" }, T.drop + " " + T.paste + " ", button(T.pasteLink, "link", () => paste())),
     list.length ? el("h2", { textContent: T.recent }) : null,
     el("ul", { className: "cases" }, ...list),
+    full ? el("p", { textContent: T.full }) : null,
     el("p", { className: "foot", textContent: T.local }),
-    el("div", { className: "row" }, el("span", { className: "soft", textContent: T.version(version) }), button(T.update, "plain", update))));
+    el("div", { className: "row" }, el("span", { className: "soft", textContent: T.version(version) }), button(T.newsLink, "link", () => whatsNew(version)), button(T.update, "plain", update), button(T.settings, "plain", settings))));
   dropped = openDocument;
   atStart = false;
+}
+/* Points of the versions after `since`, the newest first. */
+function newsAfter(since, version) {
+  const order = v => v.split(".").reduce((sum, n) => sum * 1000 + +n, 0);
+  return Object.keys(T.whatsNew).filter(v => order(v) > order(since) && order(v) <= order(version)).sort((a, b) => order(b) - order(a)).flatMap(v => T.whatsNew[v]);
+}
+const points = list => el("ul", {}, ...list.map(textContent => el("li", { textContent })));
+function whatsNew(version) {
+  show(0, el("div", { className: "page news-page" }, el("h1", { textContent: T.newsPage }), points(newsAfter("0.0.0", version)), button(T.back, "big", home)));
+  dropped = null;
 }
 async function update() {
   const found = await send("update_check");
   if (!found) return notice(T.newest);
   notice(T.updateFound(found.version, found.notes), [T.updateGo, "big", install], [T.later, "plain", () => {}]);
 }
+/* Back to where the document stopped. */
+async function goOn(c) {
+  if (c.state === "reading") { await core("resume", { id: c.id }); return progress(0, review, home); }
+  if (c.state === "returned") { await core("resume", { id: c.id }); return progress(3, spellings, home); }
+  return c.masked ? saved(c) : review(c.id);
+}
+
+const megabytes = n => Math.round(n / 1048576);
 async function install() {
-  const fill = el("i"), line = el("p", { "aria-live": "polite" });
+  const title = el("h1", { textContent: T.updating }), fill = el("i"), bar = el("div", { className: "bar" }, fill), line = el("p", { className: "time", "aria-live": "polite" }), time = el("p", { className: "time" }), help = el("p", { className: "soft", textContent: T.updatingHelp });
+  const stop = button(T.updateStop, "plain", () => send("update_cancel"));
   // The program closes by itself at the end: nothing else may be started meanwhile.
   $("home").disabled = true;
-  show(0, el("div", { className: "page" }, el("h1", { textContent: T.updating }), el("div", { className: "bar" }, fill), line, el("p", { className: "soft", textContent: T.updatingHelp })));
+  show(0, el("div", { className: "page" }, title, bar, line, time, help, stop));
   dropped = null;
-  const timer = setInterval(async () => { const n = await send("update_percent"); fill.style.width = `${n}%`; line.textContent = `${n}%`; }, 300);
-  try { await send("update_install"); } catch (e) { await home(); throw e; } finally { clearInterval(timer); $("home").disabled = false; }
+  const began = performance.now();
+  // What was here before this attempt says nothing about the speed.
+  let first = null, last = 0, moved = began, installing = false;
+  const timer = setInterval(async () => {
+    const p = await send("update_progress").catch(() => null), now = performance.now();
+    if (!p || installing) return;
+    if (p.installing) {
+      installing = true;
+      title.textContent = T.installing;
+      help.textContent = T.installingHelp;
+      bar.classList.add("wait");
+      fill.style.width = "";
+      line.textContent = time.textContent = "";
+      return stop.remove();
+    }
+    if (!p.all) return;
+    if (p.done !== last) { last = p.done; moved = now; }
+    if (first === null) first = { done: p.done, at: now };
+    const n = Math.floor(100 * p.done / p.all), rate = (p.done - first.done) / (now - first.at);
+    fill.style.width = `${n}%`;
+    line.textContent = `${n}% · ${T.megabytes(megabytes(p.done), megabytes(p.all))}`;
+    const left = rate > 0 && now - first.at > 2000 ? (p.all - p.done) / rate / 1000 : null;
+    time.textContent = now - moved > 6000 ? T.updateWaiting : `${T.passed(clock((now - began) / 1000))} · ${left === null ? T.counting : left < 5 ? T.almost : T.left(roughly(left))}`;
+  }, 300);
+  const again = text => notice(text, [T.updateGoOn, "big", install], [T.later, "plain", () => {}]);
+  try {
+    // An answer means that the person has stopped it: at the end of an update the program closes.
+    if (await send("update_install") === false) { await home(); again(T.updateStopped); }
+  } catch (e) { await home(); again(typeof e === "string" ? e : T.oops); } finally { clearInterval(timer); $("home").disabled = false; }
+}
+async function settings() {
+  let { speed } = await core("settings");
+  const choice = Object.entries(T.speeds).map(([k, [name, text]]) => {
+    const input = el("input", { type: "radio", name: "speed", value: k, checked: k === speed });
+    input.addEventListener("change", () => run(async () => {
+      try { ({ speed } = await core("set_speed", { speed: k })); } finally { document.querySelectorAll("[name=speed]").forEach(i => { i.checked = i.value === speed; }); }
+    }));
+    return el("label", {}, input, el("b", { textContent: name }), el("span", { textContent: text }));
+  });
+  show(0, el("div", { className: "page" }, el("h1", { id: "speed", textContent: T.settingsTitle }), el("p", { textContent: T.settingsHelp }),
+    el("div", { className: "speeds", role: "radiogroup", "aria-labelledby": "speed" }, ...choice), button(T.back, "big", home)));
+  dropped = null;
 }
 async function pick(then) {
   const path = await send("pick");
@@ -147,12 +219,22 @@ class Pace {
     this.known = { pages: 3, reading: 40 };
     try { Object.assign(this.known, JSON.parse(localStorage.getItem("pace"))); } catch { /* the first guess stays */ }
   }
+  wait(now = performance.now() / 1000) {
+    if (this.waited) { this.start += now - this.waited; this.turned += now - this.waited; }
+    this.waited = now;
+  }
   see(s, now = performance.now() / 1000) {
+    if (!s.battery) this.waited = 0;
     if (s.step !== this.step) Object.assign(this, { step: s.step, page: s.page, start: now, turned: now, first: s.page });
     if (!s.pages) { this.start = this.turned = now; return { done: 0, left: null }; }
     if (s.page !== this.page) {
+      const took = now - this.turned, before = this.page > this.first ? (this.turned - this.start) / (this.page - this.first) : took;
+      // Pages kept from the last time fly by. The first one that is really read starts the count.
+      const kept = s.step === "reading" && took < 1;
+      if (kept) Object.assign(this, { start: now, first: s.page });
+      else if (took > 5 * before) Object.assign(this, { start: this.turned, first: s.page - 1 });
       Object.assign(this, { page: s.page, turned: now });
-      this.known[s.step] = (now - this.start) / (s.page - this.first);
+      if (!kept) this.known[s.step] = (now - this.start) / (s.page - this.first);
       try { localStorage.setItem("pace", JSON.stringify(this.known)); } catch { /* only the next first guess is lost */ }
     }
     const inPage = now - this.turned;
@@ -173,9 +255,11 @@ async function progress(step, then, back) {
   // Reloading the window must not lose the work that still runs.
   try { sessionStorage.setItem("work", step); } catch { /* only a reload is affected */ }
   const title = el("h1"), line = el("p", { "aria-live": "polite" }), time = el("p", { className: "time" }), fill = el("i"), bar = el("div", { className: "bar wait" }, fill);
-  const cancel = el("button", { type: "button", className: "plain", textContent: T.cancel });
+  const cancel = el("button", { type: "button", id: "halt", className: "plain", textContent: T.cancel });
   cancel.addEventListener("click", () => run(async () => { cancel.disabled = stopping = true; line.textContent = T.stopping; await core("cancel"); }));
-  show(step, el("div", { className: "page" }, title, bar, line, time, el("p", { className: "soft", textContent: T.long }), cancel));
+  const power = button(T.batteryGo, "plain", () => core("ignore_battery"));
+  power.hidden = true;
+  show(step, el("div", { className: "page" }, title, bar, line, time, el("p", { className: "soft", textContent: T.long }), el("div", { className: "row" }, power, cancel)));
   dropped = null;
   const mine = screen, began = performance.now(), pace = new Pace();
   while (mine === screen) {
@@ -190,7 +274,10 @@ async function progress(step, then, back) {
     const { done, left } = pace.see(s);
     fill.style.width = known ? `${Math.max(3, 100 * done)}%` : "";
     time.textContent = stopping ? "" : `${T.passed(clock((performance.now() - began) / 1000))} · ${left === null ? T.counting : left < 5 ? T.almost : T.left(roughly(left))}`;
-    const text = known ? T.page(Math.min(s.page + 1, s.pages), s.pages) : "";
+    power.hidden = !s.battery || stopping;
+    // Waiting for the charger says nothing about the speed.
+    if (s.battery) { pace.wait(); if (!stopping) time.textContent = ""; }
+    const text = s.battery ? T.battery : known ? T.page(Math.min(s.page + 1, s.pages), s.pages) : "";
     if (!stopping && line.textContent !== text) line.textContent = text;
     await new Promise(r => setTimeout(r, 300));
   }
@@ -220,55 +307,273 @@ async function busy(text, work, percent) {
   }
 }
 
+// ---------------------------------------------------------------- comparing with the original
+
+/* Pages of a PDF or a scan, side by side with the Word document made of them. The search begins after that. */
+async function compare(id) {
+  const mine = screen, c = await core("compare", { id });
+  if (mine !== screen) return;
+  const under = el("div", { className: "under" });
+  document.body.append(under);
+  let drawn;
+  try { drawn = Sheets.lay(c.parts, under); } catch { /* seen below */ } finally { under.remove(); }
+  // A document that cannot be drawn must not stand in the way: the search and the review work without the picture.
+  if (!drawn) { await core("compare_agreed", { id }); return choice(id); }
+  const page = Math.min(Math.max(1, c.page), c.pages), good = new Set(c.good), sheetOf = i => Math.min(...drawn.where.get(key(c.lines[i])) || [Infinity]);
+  /* The sheets that hold a page of the original. As a rule there are as many sheets as pages. */
+  const sheets = n => {
+    if (drawn.sheets.length === c.pages) return [n - 1];
+    const last = drawn.sheets.length - 1, begin = k => Math.min(last, c.starts[k - 1] < c.lines.length ? sheetOf(c.starts[k - 1]) : last);
+    const from = n === 1 ? 0 : begin(n), to = n === c.pages ? last : Math.max(from, begin(n + 1) - 1);
+    return Array.from({ length: to - from + 1 }, (_, k) => from + k);
+  };
+  comparing = { id, c, drawn, page, good, sheets, zoom: comparing?.id === id ? comparing.zoom : 1 };
+  await showPage(page);
+}
+let comparing = null;
+const key = line => line && `${line.part} ${line.n}`;
+const ZOOMS = [1, 1.4, 2, 2.8];
+
+async function showPage(n) {
+  const s = comparing, { id, c, good } = s, mine = screen;
+  if (n !== c.page) await core("compare_page", { id, page: n });
+  if (mine !== screen) return;
+  s.page = c.page = n;
+  const nums = s.sheets(n), left = el("div", { className: "view", tabIndex: 0, role: "region", "aria-label": T.yours }), right = el("div", { className: "view", tabIndex: 0, role: "region", "aria-label": T.inWord });
+  const shot = el("div", { className: "shot" }), img = el("img", { alt: T.yours }), spot = el("i", { className: "spot", hidden: true });
+  shot.append(img, spot);
+  left.append(shot);
+  const go = (text, k) => { const b = button(text, "plain", () => showPage(k)); b.disabled = k < 1 || k > c.pages; return b; };
+  const zoom = by => { const k = Math.min(Math.max(ZOOMS.indexOf(s.zoom) + by, 0), ZOOMS.length - 1); s.zoom = ZOOMS[k]; fit(); };
+  const smaller = button(T.smaller, "plain", () => zoom(-1)), larger = button(T.larger, "plain", () => zoom(1));
+  const notes = el("div", { className: "notes" });
+  const say = text => notes.append(el("p", { textContent: text }));
+  if (c.poor.includes(n)) say(T.poorPage);
+  if (nums.length > 1) say(T.manySheets(nums.length));
+  const next = async () => {
+    await core("compare_page", { id, page: n, good: true });
+    good.add(n);
+    if (mine + 1 !== screen) return;
+    await (n < c.pages ? showPage(n + 1) : begin());
+  };
+  const begin = async () => { await core("compare_agreed", { id }); if (here === screen) choice(id); };
+  const rest = async () => {
+    const unseen = c.pages - new Set([...good, n]).size;
+    if (!unseen) return begin();
+    notice(T.restAsk(unseen), [T.restNo, "big", () => {}], [T.restYes, "plain", begin]);
+  };
+  const turn = by => async () => { await core("turn", { id, page: n, by }); await progress(0, review, () => review(id)); };
+  const wrong = () => notice(T.wrongAsk, [T.wrongText, "big", () => fixPage(n)],
+    ...c.seen.includes(n) ? [[T.wrongTurn, "plain", () => notice(T.turnAsk, [T.turnRight, "plain", turn(1)], [T.turnOver, "plain", turn(2)], [T.turnLeft, "plain", turn(3)], [T.wrongBack, "plain", () => {}])]] : [],
+    [T.wrongKeep, "plain", next], [T.wrongBack, "plain", () => {}]);
+  const yes = button(T.allGood, "big", next);
+  const all = c.pages > 1 ? button(T.allGoodRest, "plain", rest) : null;
+  show(1, el("div", { className: "compare" },
+    el("div", { className: "bar-top" }, el("div", {}, el("h1", { textContent: T.compareTitle }), el("p", { className: "soft", textContent: T.compareHelp })),
+      el("div", { className: "row" }, go(T.compareBack, n - 1), el("b", { className: "count", "aria-live": "polite" }, T.comparePage(n, c.pages), good.has(n) ? el("span", { textContent: `✓ ${T.pageGood}` }) : null), go(T.compareNext, n + 1), smaller, larger)),
+    el("section", { className: "side-one" }, el("h2", { textContent: T.yours }), left), el("section", { className: "side-two" }, el("h2", { textContent: T.inWord }), right),
+    notes, el("div", { className: "row stick" }, yes, button(T.notGood, "plain", wrong), all)));
+  dropped = null;
+  const here = screen;
+
+  /* Both sheets are as wide as their windows, times the zoom, and stay at the same place. */
+  const fit = () => {
+    const share = v => { const h = v.scrollHeight - v.clientHeight, w = v.scrollWidth - v.clientWidth; return [h > 0 ? v.scrollTop / h : 0, w > 0 ? v.scrollLeft / w : 0]; }, was = share(right);
+    smaller.disabled = s.zoom === ZOOMS[0];
+    larger.disabled = s.zoom === ZOOMS.at(-1);
+    shot.style.width = `${100 * s.zoom}%`;
+    const boxes = nums.map(k => { const b = s.drawn.open(k, Math.max(100, right.clientWidth - 2) * s.zoom / s.drawn.sheets[k].width); mark(b, k); return b; });
+    right.replaceChildren(...boxes);
+    for (const v of [left, right]) v.scrollTo((v.scrollWidth - v.clientWidth) * was[1], (v.scrollHeight - v.clientHeight) * was[0]);
+  };
+  const unclear = new Set(c.lines.filter(l => c.unclear.some(([a, b]) => l.i >= a && l.i < b)).map(key));
+  const pictures = new Set();
+  const mark = (box, k) => {
+    for (const p of box.querySelectorAll("p")) if (unclear.has(`${p.dataset.part} ${p.dataset.n}`) && p.textContent.trim()) p.classList.add("doubtful");
+    for (const i of box.pictures) {
+      const name = `${i.dataset.part} ${i.dataset.link}`;
+      pictures.add(name);
+      i.classList.add("kept");
+      (s.crops ??= new Map()).has(name) || s.crops.set(name, core("crop", { id, part: i.dataset.part, link: i.dataset.link }).catch(() => ""));
+      s.crops.get(name).then(src => { if (src) i.src = src; });
+    }
+    // The same place of the original: the sheets are alike, so it is found by its position.
+    if (nums.length > 1) return;
+    const point = (e, scroll) => {
+      const what = e.target.closest(".leaf p, .leaf img");
+      spot.hidden = !what || what.tagName === "P" && !what.textContent.trim();
+      if (spot.hidden) return;
+      const b = box.getBoundingClientRect(), all = [...what.getClientRects()].filter(r => r.left < b.right && r.right > b.left), r = all[0];
+      if (!r) return void (spot.hidden = true);
+      const pad = .006;
+      Object.assign(spot.style, { left: `${100 * ((r.left - b.left) / b.width - pad)}%`, top: `${100 * ((r.top - b.top) / b.height - pad)}%`, width: `${100 * (r.width / b.width + 2 * pad)}%`, height: `${100 * (r.height / b.height + 2 * pad)}%` });
+      if (scroll) spot.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+    box.addEventListener("mousemove", e => point(e, false));
+    box.addEventListener("click", e => point(e, true));
+    box.addEventListener("mouseleave", () => { spot.hidden = true; });
+  };
+  let leads = null, calm = 0;
+  for (const [a, b] of [[left, right], [right, left]]) a.addEventListener("scroll", () => {
+    if (leads && leads !== a) return;
+    leads = a;
+    clearTimeout(calm);
+    calm = setTimeout(() => { leads = null; }, 120);
+    b.scrollTop = a.scrollTop / Math.max(1, a.scrollHeight - a.clientHeight) * (b.scrollHeight - b.clientHeight);
+    b.scrollLeft = a.scrollLeft / Math.max(1, a.scrollWidth - a.clientWidth) * (b.scrollWidth - b.clientWidth);
+  });
+  // Notes take room from the pages, so they come first.
+  fit();
+  if (pictures.size) { say(T.keptPictures(pictures.size)); fit(); }
+  let wide = right.clientWidth;
+  const watch = new ResizeObserver(() => {
+    if (here !== screen) return watch.disconnect();
+    if (Math.abs(right.clientWidth - wide) > 1) { wide = right.clientWidth; fit(); }
+  });
+  watch.observe(right);
+  yes.focus({ preventScroll: true });
+  const src = await core("sheet", { id, page: n }).catch(() => null);
+  if (here !== screen) return;
+  if (src) img.src = src; else shot.replaceChildren(el("p", { className: "none", textContent: T.noOriginal }));
+}
+
+/* The pages are approved: a file for translation, or simply the Word document. */
+const hideData = id => async () => { await core("compared", { id }); await progress(0, review, home); };
+function choice(id) {
+  show(1, el("div", { className: "page" },
+    el("h1", { textContent: T.choiceTitle }),
+    el("div", { className: "two" },
+      el("section", { className: "card" }, el("h2", { textContent: T.choiceHideTitle }), el("p", { textContent: T.choiceHideText }), button(T.choiceHide, "big", hideData(id))),
+      el("section", { className: "card" }, el("h2", { textContent: T.choiceWordTitle }), el("p", {}, T.choiceWordText, el("br"), el("b", { textContent: T.realData })), button(T.choiceWord, "plain", () => word(id, true)))),
+    button(T.choiceBack, "link", async () => { const { page } = await core("compare", { id }); await core("compare_page", { id, page }); await compare(id); })));
+  dropped = null;
+}
+/* Saves the document as Word. `early`: its data has not been searched yet, and that can follow. */
+async function word(id, early) {
+  const mine = screen, { path } = await busy(T.saving, () => core("word", { id }));
+  if (mine !== screen) return;
+  show(1, el("div", { className: "page" },
+    el("h1", { textContent: T.wordTitle }), el("p", { textContent: T.wordText }), el("div", { className: "path", textContent: path }),
+    el("div", { className: "box" }, el("p", { textContent: early ? T.realData : T.realDataLater, style: "margin:0;font-size:18px" })),
+    el("div", { className: "row" }, button(T.open, "big", () => send("open_file", { path })), button(T.showFile, "plain", () => send("reveal", { path })), early ? button(T.hideShort, "plain", hideData(id)) : null, button(T.again, "link", home))));
+  dropped = null;
+}
+
+/* The text of one page, line by line: a press opens a line for correcting. */
+function fixPage(n) {
+  const s = comparing, { id, c } = s, nums = new Set(s.sheets(n)), mine = screen + 1;
+  const lines = c.lines.filter(l => l.text.trim() && !l.fixed && [...s.drawn.where.get(key(l)) || []].some(k => nums.has(k)));
+  let open = null;
+  const store = async () => {
+    if (!open) return;
+    const { l, area, box } = open;
+    if (area.value !== l.text) {
+      await core("edit", { id, paragraph: l.i, text: area.value });
+      l.text = area.value;
+    }
+    open = null;
+    if (mine === screen) { const b = line(l); box.replaceWith(b); b.focus({ preventScroll: true }); }
+  };
+  const edit = async (l, b) => {
+    await store();
+    const area = el("textarea", { value: l.text, "aria-label": T.fix, spellcheck: false, autocomplete: "off" });
+    const high = () => { area.style.height = "auto"; area.style.height = `${area.scrollHeight + 4}px`; };
+    const drop = () => { open = null; const b = line(l); box.replaceWith(b); b.focus({ preventScroll: true }); };
+    const box = el("div", { className: "edit" }, area, el("div", { className: "row" }, button(T.fixSave, "big", store), button(T.fixCancel, "plain", drop)));
+    area.addEventListener("input", high);
+    area.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); run(store); }
+      if (e.key === "Escape") { e.stopPropagation(); drop(); }
+    });
+    open = { l, area, box };
+    b.replaceWith(box);
+    high();
+    area.focus();
+  };
+  const line = l => { const b = el("button", { type: "button", className: "line", textContent: l.text }); b.addEventListener("click", () => run(() => edit(l, b))); return b; };
+  const img = el("img", { alt: T.yours });
+  // The sheets are drawn anew from what the core has stored.
+  const back = async () => { await store(); await compare(id); };
+  show(1, el("div", { className: "compare fixing" },
+    el("div", { className: "bar-top" }, el("div", {}, el("h1", { textContent: T.fixPage(n) }), el("p", { className: "soft", textContent: lines.length ? T.fixPageHelp : T.fixPageEmpty }))),
+    el("section", { className: "side-one" }, el("h2", { textContent: T.yours }), el("div", { className: "view", tabIndex: 0, role: "region", "aria-label": T.yours }, el("div", { className: "shot" }, img))),
+    el("section", { className: "side-two" }, el("h2", { textContent: T.inWord }), el("div", { className: "view lines" }, ...lines.map(line))),
+    el("div", { className: "row stick" }, button(T.fixPageBack, "big", back))));
+  dropped = null;
+  run(async () => { const src = await core("sheet", { id, page: n }).catch(() => null); if (src) img.src = src; });
+}
+
 // ---------------------------------------------------------------- review
 
 let leaks = new Set();
 let current = null;          // the review on the screen
 let queue = Promise.resolve(); // decisions go to the core one after another
-let steps = [];              // how many core edits each decision made, for Undo
 async function review(id) {
-  leaks = new Set(); steps = []; place = -1; handled = null;
+  leaks = new Set(); place = -1; handled = editing = null;
   const mine = screen, r = await core("review", { id });
-  if (mine === screen) drawReview(r, true);
+  if (mine !== screen) return;
+  if (r.compare) return r.agreed ? choice(id) : compare(id);
+  drawReview(r, true);
+  await returnTo(id);
 }
-/* A decision: one or more commands, one Undo. Nothing is drawn if the person has left the screen. */
-function decide(...commands) {
+/* A decision is one command and one Undo. Nothing is drawn if the person has left the screen. */
+function decide(command, args) {
   closeBubble();
   const mine = screen, id = current.id;
   const job = queue.then(async () => {
-    const before = JSON.stringify(current.paragraphs);
-    let made = 0, r = null, last = before;
-    try {
-      for (const [command, args] of commands) {
-        r = await core(command, { id, ...args });
-        const next = JSON.stringify(r.paragraphs);
-        if (next !== last) made++;
-        last = next;
-      }
-    } finally {
-      if (made && commands[0][0] !== "undo") steps.push(made);
-      if (r && mine === screen) {
-        // A place where something was decided is no longer an open warning.
-        const old = new Map(current.paragraphs.map(p => [p.i, JSON.stringify(p.pieces)]));
-        for (const p of r.paragraphs) if (leaks.has(p.i) && old.get(p.i) !== JSON.stringify(p.pieces)) leaks.delete(p.i);
-        drawReview(r);
-      }
-    }
+    // Words being corrected at this moment count too.
+    await storeText();
+    const r = await core(command, { id, ...args });
+    if (mine !== screen) return;
+    // A place where something was decided is no longer an open warning.
+    const old = new Map(current.paragraphs.map(p => [p.i, JSON.stringify(p.pieces)]));
+    for (const p of r.paragraphs) if (leaks.has(p.i) && old.get(p.i) !== JSON.stringify(p.pieces)) leaks.delete(p.i);
+    drawReview(r);
   });
   queue = job.catch(() => {});
   return job;
 }
-function undo() {
-  const n = steps.pop() || 1;
-  return decide(...Array.from({ length: n }, () => ["undo"]));
+const undo = () => decide("undo");
+
+/* The paragraph at the top of the window is remembered by its number, so that the person comes back to it. */
+function rememberPlace() {
+  const doc = document.querySelector(".doc");
+  if (!doc || !current) return;
+  const top = doc.getBoundingClientRect().top, line = [...document.querySelector(".sheet").children].find(p => p.getBoundingClientRect().bottom > top + 1);
+  try {
+    if (!line || line === line.parentElement.firstElementChild) localStorage.removeItem("place");
+    else localStorage.setItem("place", JSON.stringify([current.id, +line.dataset.i]));
+  } catch { /* the document opens at its beginning */ }
 }
+async function returnTo(id) {
+  let place = null;
+  try { place = JSON.parse(localStorage.getItem("place")); } catch { /* from the beginning */ }
+  const line = place && place[0] === id && document.querySelector(`.sheet [data-i="${+place[1]}"]`);
+  if (line) await reveal(line, "start");
+}
+
+// Pictures come only when they are about to be seen.
+const pictures = new Map();
+const arriving = new IntersectionObserver(all => {
+  for (const { target, isIntersecting } of all) {
+    if (!isIntersecting) continue;
+    arriving.unobserve(target);
+    const { paragraph, index } = target.dataset, id = current.id, key = `${id} ${paragraph} ${index}`;
+    if (!pictures.has(key)) pictures.set(key, core("picture", { id, paragraph: +paragraph, index: +index }));
+    pictures.get(key).then(src => { target.src = src; }, () => { pictures.delete(key); target.replaceWith(noPicture()); });
+  }
+}, { rootMargin: "600px" });
+/* Words of the window inside the document are drawn by the style: the text of a line must stay the text of the document. */
+const noPicture = () => el("span", { className: "none", "data-text": T.noPicture });
 
 function drawLine(p) {
   const line = el("p", { className: [p.table && "table", p.unchecked && "unchecked", leaks.has(p.i) && "leak"].filter(Boolean).join(" ") });
   line.dataset.i = p.i;
+  line.tabIndex = -1;
+  if (p.look) line.append(el("button", { type: "button", className: "look", "data-text": T.look(p.look), "aria-label": T.look(p.look), on: { click: () => run(() => openLook(p.look)) } }));
   for (const x of p.pieces) {
     if (!x.kind) { line.append(x.text); continue; }
-    const m = el("mark", { className: x.kind, textContent: x.text, tabIndex: 0, title: T.kinds[x.kind] });
+    const m = el("mark", { className: x.open ? `${x.kind} open` : x.kind, textContent: x.text, tabIndex: x.open ? -1 : 0, title: x.open ? `${T.kinds[x.kind]}. ${T.shown}` : T.kinds[x.kind] });
     m.setAttribute("role", "button");
     m.dataset.from = x.from;
     const at = { paragraph: p.i, from: x.from };
@@ -277,6 +582,13 @@ function drawLine(p) {
     m.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
     line.append(m);
   }
+  (p.pictures || []).forEach((known, index) => {
+    if (!known) return line.append(noPicture());
+    const img = el("img", { alt: T.picture });
+    Object.assign(img.dataset, { paragraph: p.i, index });
+    line.append(img);
+    arriving.observe(img);
+  });
   return line;
 }
 
@@ -311,21 +623,27 @@ function drawReview(r, fresh) {
 
   const groups = new Map();
   for (const p of r.paragraphs) for (const x of p.pieces) {
-    if (!x.kind || x.kind === "Doubt") continue;
-    if (!groups.has(x.kind)) groups.set(x.kind, new Map());
-    const g = groups.get(x.kind), key = x.text.toLowerCase();
+    if (!x.kind || x.kind === "Doubt" || x.open) continue;
+    const kind = GROUP[x.kind] || x.kind;
+    if (!groups.has(kind)) groups.set(kind, new Map());
+    const g = groups.get(kind), key = x.text.toLowerCase();
     if (!g.has(key)) g.set(key, { text: x.text, at: { paragraph: p.i, from: x.from } });
   }
   const side = el("div", { className: "scroll" });
-  if (r.doubts) side.append(el("div", { className: "box" }, el("h2", { textContent: T.doubts(r.doubts) }), el("p", { textContent: T.doubtsHelp }), doubtWords(sheet), el("div", { className: "row" }, button(T.hideAll, "plain", () => decide(["hide_all"])), button(T.keepAll, "plain", () => decide(["keep_all"])), button(T.next, "link", nextDoubt))));
-  if (r.unchecked) side.append(el("div", { className: "box" }, el("h2", { textContent: T.uncheckedTitle }), el("p", { textContent: T.uncheckedHelp }), el("div", { className: "row" }, button(T.uncheckedShow, "plain", nextUnchecked), button(T.checked, "plain", () => decide(["checked"])))));
+  if (r.doubts) side.append(el("div", { className: "box" }, el("h2", { textContent: T.doubts(r.doubts) }), el("p", { textContent: T.doubtsHelp }), doubtWords(sheet), el("div", { className: "row" }, button(T.hideAll, "plain", () => decide("hide_all")), button(T.keepAll, "plain", () => decide("keep_all")), button(T.next, "link", nextDoubt))));
+  if (r.unchecked) side.append(el("div", { className: "box" }, el("h2", { textContent: T.uncheckedTitle }), el("p", { textContent: T.uncheckedHelp }), el("div", { className: "row" }, button(T.uncheckedShow, "plain", nextUnchecked), button(T.checked, "plain", () => decide("checked")))));
   if (r.seen.length) side.append(el("div", { className: "box" }, el("h2", { textContent: T.seenTitle }), el("p", { textContent: T.seenHelp })));
+  if (r.kinds.length) side.append(el("div", { className: "kinds" }, el("h2", { textContent: T.kindsTitle }), el("p", { className: "soft", textContent: T.kindsHelp }), ...r.kinds.map(k => {
+    const input = el("input", { type: "checkbox", role: "switch", checked: k.on, "data-key": `kind ${k.name}` });
+    input.addEventListener("change", () => run(() => decide("kind", { name: k.name, on: input.checked })));
+    return el("label", {}, input, el("span", { textContent: T.groups[k.name] }), el("b", { textContent: k.count }));
+  })));
   if (groups.size || !r.doubts) side.append(el("h2", { textContent: groups.size ? T.list : T.nothing }));
-  for (const kind of Object.keys(T.kinds)) {
+  for (const kind of Object.keys(T.groups)) {
     if (!groups.has(kind)) continue;
     const g = groups.get(kind);
-    side.append(el("h3", { textContent: `${T.kinds[kind]}: ${g.size}` }), el("ul", {}, ...[...g.values()].map(x => {
-      const b = button(T.showIt, "link", () => decide(["show", x.at]));
+    side.append(el("h3", { textContent: `${T.groups[kind]}: ${g.size}` }), el("ul", {}, ...[...g.values()].map(x => {
+      const b = button(T.showIt, "link", () => decide("show", x.at));
       b.setAttribute("aria-label", `${T.showIt}: ${x.text}`);
       return el("li", {}, el("span", { textContent: x.text }), b);
     })));
@@ -336,18 +654,152 @@ function drawReview(r, fresh) {
   // Save comes before the document in the Tab order: hundreds of marked words would stand in the way.
   const aside = el("aside", { className: "side" }, end, side);
   [...aside.querySelectorAll("button")].forEach(b => { b.dataset.key = b.getAttribute("aria-label") || b.textContent; });
+  aside.inert = !!document.querySelector(".pane");
   if (drawn) document.querySelector(".side").replaceWith(aside);
-  else show(1, el("div", { className: "review" }, aside, el("div", { className: "doc" }, el("h1", { textContent: T.reviewTitle }), el("p", { textContent: T.reviewHelp }), sheet)));
+  else show(1, el("div", { className: "review" }, aside, page(sheet)));
   [side.scrollTop] = keep;
   const words = side.querySelector(".words");
   if (words) words.scrollTop = keep[1];
   dropped = null;
+  movePen(null);
 
   // The keyboard stays where the person was: on the same button or at the place just decided.
   if (!drawn || !$("notice").hidden) return;
-  if (spot) (markAt(spot) || $("screen")).focus({ preventScroll: true });
-  else if (sideFocus) ([...aside.querySelectorAll("button")].find(b => b.dataset.key === sideFocus && !b.disabled) || end.querySelector(".big")).focus({ preventScroll: true });
+  if (spot) (markAt(spot) || document.querySelector(`.sheet [data-i="${spot.paragraph}"]`) || $("screen")).focus({ preventScroll: true });
+  else if (sideFocus) ([...aside.querySelectorAll("button, input")].find(b => b.dataset.key === sideFocus && !b.disabled) || end.querySelector(".big")).focus({ preventScroll: true });
 }
+const GROUP = { City: "Address", Email: "Phone", Url: "Phone" };
+
+/* The document with its heading, and the pencil that follows the paragraph under the mouse or the keyboard. */
+function page(sheet) {
+  sheet.tabIndex = 0;
+  sheet.setAttribute("role", "document");
+  sheet.setAttribute("aria-label", T.sheetLabel);
+  const pen = el("button", { type: "button", id: "pen", hidden: true, title: T.fix, "aria-label": T.fix, tabIndex: -1, textContent: "✎" });
+  pen.addEventListener("click", () => run(() => editText(+pen.dataset.i)));
+  const paper = el("div", { className: "paper" }, sheet, pen);
+  paper.addEventListener("mousemove", e => { const line = e.target.closest(".sheet > p"); if (line) movePen(line); });
+  sheet.addEventListener("focusin", e => { const line = e.target.closest(".sheet > p"); if (line) movePen(line); });
+  sheet.addEventListener("keydown", sheetKeys);
+  const doc = el("div", { className: "doc" }, el("h1", { textContent: T.reviewTitle }), el("p", { textContent: T.reviewHelp }), paper);
+  let later = 0;
+  doc.addEventListener("scroll", () => { clearTimeout(later); later = setTimeout(rememberPlace, 400); });
+  return doc;
+}
+function movePen(line) {
+  const pen = $("pen");
+  if (!pen) return;
+  if (!line) return void (pen.hidden = true);
+  const p = current.paragraphs.find(p => p.i === +line.dataset.i);
+  pen.hidden = !p || p.fixed || !p.pieces.length;
+  pen.dataset.i = line.dataset.i;
+  pen.style.top = `${line.offsetTop}px`;
+}
+/* The whole review works from the keyboard: arrows choose a paragraph, Enter corrects it, Shift with arrows selects. */
+function sheetKeys(e) {
+  if (e.target.closest(".edit, button")) return;
+  const line = e.target.closest(".sheet > p"), sheet = document.querySelector(".sheet"), s = getSelection();
+  if (e.shiftKey && e.key.startsWith("Arrow") && line) {
+    if (s.rangeCount && !s.isCollapsed) return; // the browser goes on by itself
+    e.preventDefault();
+    const start = e.target.tagName === "MARK" ? e.target : line, back = e.key === "ArrowLeft" || e.key === "ArrowUp";
+    s.selectAllChildren(start);
+    if (back) s.collapseToEnd(); else s.collapseToStart();
+    s.modify("extend", back ? "backward" : "forward", e.key === "ArrowLeft" || e.key === "ArrowRight" ? "word" : "line");
+    return;
+  }
+  if (e.shiftKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    s.removeAllRanges();
+    const next = !line ? sheet.firstElementChild : e.key === "ArrowDown" ? line.nextElementSibling : line.previousElementSibling;
+    if (next) { (next.querySelector("textarea") || next).focus({ preventScroll: true }); next.scrollIntoView({ block: "nearest" }); }
+  } else if (e.key === "Enter" && line && e.target === line) {
+    e.preventDefault();
+    run(() => editText(+line.dataset.i));
+  }
+}
+
+// ---------------------------------------------------------------- correcting the text
+
+let editing = null; // the paragraph being corrected: its number, the field and the text before
+async function editText(i) {
+  closeBubble();
+  await queue;
+  await storeText();
+  const line = document.querySelector(`.sheet > p[data-i="${i}"]`), p = current.paragraphs.find(p => p.i === i);
+  if (!line || !p || p.fixed) return;
+  const was = p.pieces.map(x => x.text).join("");
+  const area = el("textarea", { value: was, "aria-label": T.fix, spellcheck: false, autocomplete: "off" });
+  const fit = () => { area.style.height = "auto"; area.style.height = `${area.scrollHeight + 4}px`; };
+  const box = el("div", { className: "edit" }, area, el("p", { className: "soft", textContent: T.fixHelp }), el("div", { className: "row" }, button(T.fixSave, "big", () => finishText(i)), button(T.fixCancel, "plain", () => closeText(i))));
+  box.dataset.i = i;
+  box.shows = line.shows;
+  area.addEventListener("input", fit);
+  area.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); run(() => finishText(i)); }
+    if (e.key === "Escape") { e.stopPropagation(); closeText(i); }
+  });
+  editing = { i, area, was };
+  line.replaceWith(box);
+  $("pen").hidden = true;
+  fit();
+  area.focus();
+  box.scrollIntoView({ block: "nearest" });
+}
+/* Puts the paragraph back as it was. */
+function closeText(i) {
+  const box = document.querySelector(".sheet > .edit");
+  editing = null;
+  if (!box) return;
+  const line = drawLine(current.paragraphs.find(p => p.i === i));
+  line.shows = box.shows;
+  box.replaceWith(line);
+  line.focus({ preventScroll: true });
+}
+/* Sends the corrected text to the core. If it is refused, the field stays open with everything typed. */
+async function storeText() {
+  if (!editing) return;
+  const { i, area, was } = editing, mine = screen;
+  if (area.value === was) return closeText(i);
+  const r = await core("edit", { id: current.id, paragraph: i, text: area.value });
+  if (mine !== screen) return;
+  closeText(i);
+  drawReview(r);
+}
+async function finishText(i) {
+  const job = queue.then(storeText);
+  queue = job.catch(() => {});
+  await job;
+  document.querySelector(`.sheet > p[data-i="${i}"]`)?.focus({ preventScroll: true });
+}
+
+// ---------------------------------------------------------------- the scan next to the text
+
+async function openLook(n) {
+  const src = await core("look", { id: current.id, page: n }), grid = document.querySelector(".review");
+  if (!grid) return;
+  const at = current.looks.indexOf(n), img = el("img", { src, alt: T.lookTitle(n) });
+  const larger = button(T.lookLarger, "plain", () => { larger.textContent = pane.classList.toggle("large") ? T.lookSmaller : T.lookLarger; });
+  const go = (text, k) => { const b = button(text, "plain", () => openLook(current.looks[k])); b.disabled = !(k in current.looks); return b; };
+  const close = button(T.lookClose, "big", closeLook);
+  const pane = el("section", { className: "pane", "aria-label": T.lookTitle(n) }, el("h2", { textContent: T.lookTitle(n) }), el("div", { className: "row" }, close, larger, go(T.lookBack, at - 1), go(T.lookNext, at + 1)), el("div", { className: "scroll" }, img));
+  const old = grid.querySelector(".pane"), shown = document.querySelector(`.sheet .look[aria-label="${T.look(n)}"]`);
+  if (old) old.replaceWith(pane); else grid.append(pane);
+  grid.classList.add("looking");
+  document.querySelector(".side").inert = true;
+  if (shown) await reveal(shown, "start");
+  close.focus({ preventScroll: true });
+}
+function closeLook() {
+  const pane = document.querySelector(".pane");
+  if (!pane) return;
+  pane.remove();
+  document.querySelector(".review").classList.remove("looking");
+  document.querySelector(".side").inert = false;
+  document.querySelector(".sheet").focus({ preventScroll: true });
+}
+
 /* The mark at this place, or the next one after it. */
 function markAt({ paragraph, from }) {
   const line = document.querySelector(`.sheet p[data-i="${paragraph}"]`);
@@ -357,9 +809,10 @@ function markAt({ paragraph, from }) {
 async function save() {
   const mine = screen;
   await queue;
+  await storeText();
   if (mine !== screen) return;
   const { id, unchecked, doubts } = current;
-  if (unchecked) return notice(T.uncheckedAsk, [T.uncheckedShow, "big", nextUnchecked], [T.checked, "plain", async () => { await decide(["checked"]); await save(); }]);
+  if (unchecked) return notice(T.uncheckedAsk, [T.uncheckedShow, "big", nextUnchecked], [T.checked, "plain", async () => { await decide("checked"); await save(); }]);
   if (doubts) return askDoubts(T.doubtsAsk(doubts));
   const s = await busy(T.saving, () => core("save", { id }));
   if (mine !== screen) return;
@@ -377,7 +830,7 @@ async function save() {
 
 /* Decide about all marked places at once and go on saving. */
 function askDoubts(text) {
-  const all = command => async () => { leaks = new Set(); await decide([command]); await save(); };
+  const all = command => async () => { leaks = new Set(); await decide(command); await save(); };
   notice(text, [T.show, "plain", nextDoubt], [T.hideAll, "big", all("hide_all")], [T.keepAll, "plain", all("keep_all")]);
   const list = doubtWords(document.querySelector(".sheet"), closeNotice);
   $("notice").querySelector("p").after(list);
@@ -416,6 +869,7 @@ async function nextDoubt() {
   await point(all.find(after) || all[0]);
 }
 
+const canFix = i => !current.paragraphs.find(p => p.i === i).fixed;
 function bubble(rect, ...children) {
   const b = $("bubble");
   b.replaceChildren(...children);
@@ -428,15 +882,17 @@ function closeBubble() { $("bubble").hidden = true; }
 function markBubble(m, x, at) {
   handled = at;
   const buttons = x.kind === "Doubt"
-    ? [button(T.hideIt, "big", () => decide(["hide", { ...at, to: at.from + x.text.length }])), button(T.keepIt, "plain", () => decide(["keep", at]))]
-    : [button(T.showIt, "big", () => decide(["show", at]))];
+    ? [button(T.hideIt, "big", () => decide("hide", { ...at, to: at.from + x.text.length })), button(T.keepIt, "plain", () => decide("keep", at))]
+    : x.open ? [button(T.hideIt, "big", () => decide("hide", { ...at, to: at.from + x.text.length }))]
+    : [button(T.showIt, "big", () => decide("show", at))];
+  if (canFix(at.paragraph)) buttons.push(button(T.fix, "plain", () => editText(at.paragraph)));
   bubble(m.getBoundingClientRect(), el("div", { className: "row" }, ...buttons), el("p", { textContent: T.everywhere }));
   $("bubble").querySelector("button").focus();
 }
 /* The selected part of every paragraph the selection touches. */
 function selected(range) {
   const parts = [];
-  for (const p of document.querySelectorAll(".sheet p")) {
+  for (const p of document.querySelectorAll(".sheet > p")) {
     if (!range.intersectsNode(p)) continue;
     const whole = document.createRange();
     whole.selectNodeContents(p);
@@ -449,26 +905,42 @@ function selected(range) {
   }
   return parts;
 }
+/* Everything inside the selection at once, over paragraphs and table cells: one decision, one Undo. */
 function selectionBubble() {
   const s = getSelection();
-  if (!s.rangeCount || s.isCollapsed) return;
+  if (!s.rangeCount || s.isCollapsed || !document.querySelector(".sheet") || editing && editing.area === document.activeElement) return;
   const range = s.getRangeAt(0), parts = selected(range);
   if (!parts.length) return;
-  bubble(range.getBoundingClientRect(), el("div", { className: "row" }, button(T.hideIt, "big", async () => { s.removeAllRanges(); handled = parts[0]; await decide(...parts.map(p => ["hide", p])); })), el("p", { textContent: T.everywhere }));
+  const all = command => () => {
+    s.removeAllRanges();
+    handled = parts[0];
+    return decide(command, parts.length > 1 || command === "show" ? { parts } : parts[0]);
+  };
+  const open = button(T.showIt, "big", all("show"));
+  open.disabled = ![...document.querySelectorAll(".sheet mark:not(.open)")].some(m => range.intersectsNode(m));
+  const row = el("div", { className: "row" }, button(T.hideIt, "big", all("hide")), open);
+  if (parts.length === 1 && canFix(parts[0].paragraph)) row.append(button(T.fix, "plain", () => editText(parts[0].paragraph)));
+  bubble(range.getBoundingClientRect(), row, el("p", { textContent: T.everywhere }));
 }
 let selecting = false;
 document.addEventListener("mousedown", e => {
   if (!$("bubble").contains(e.target)) closeBubble();
-  selecting = !!e.target.closest(".doc");
+  selecting = !!e.target.closest(".doc") && !e.target.closest(".edit, button");
 });
 // The button may be let go outside the page.
 document.addEventListener("mouseup", () => { if (selecting) setTimeout(selectionBubble, 0); selecting = false; });
 document.addEventListener("keyup", e => { if ((e.shiftKey || e.key === "Shift") && document.querySelector(".sheet") && $("notice").hidden) selectionBubble(); });
 document.addEventListener("wheel", closeBubble, { passive: true });
+// Next to the words just selected, not after all the marked words of the document.
+document.addEventListener("keydown", e => {
+  if (e.key !== "Tab" || $("bubble").hidden || $("bubble").contains(document.activeElement)) return;
+  e.preventDefault();
+  $("bubble").querySelector("button:enabled").focus();
+});
 document.addEventListener("keydown", e => {
   if (e.key !== "Escape") return;
   if (!$("notice").hidden) return closeNotice();
-  if ($("bubble").hidden) return;
+  if ($("bubble").hidden) return closeLook();
   closeBubble();
   if (handled) (markAt(handled) || $("screen")).focus({ preventScroll: true });
 });
@@ -549,9 +1021,10 @@ function drawSpellings(s) {
   show(3, el("div", { className: "page" },
     el("h1", { textContent: T.spellTitle }), el("p", { textContent: rows.length ? T.spellHelp : T.noRows }),
     rows.length ? el("table", {}, el("thead", {}, el("tr", {}, el("th", { textContent: T.original }), el("th", { textContent: T.inTranslation }))), el("tbody", {}, ...rows.map(r => r[1]))) : null,
-    el("div", { className: "row stick" }, button(T.finish, "big", async () => { await finishing(); const mine = screen, r = await busy(T.finishing, () => core("finish", { id: s.id }), () => core("finish_percent")); if (mine === screen) done(r); }), button(T.back, "plain", home))));
+    el("div", { className: "row stick" }, button(T.finish, "big", async () => { await finishing(); const mine = screen, r = await busy(T.finishing, () => core("finish", { id: s.id }), () => core("finish_percent")); if (mine === screen) done(r); }), button(T.toFile, "link", async () => { const { cases } = await core("home"), c = cases.find(c => c.id === s.id); await (c && c.masked ? saved(c) : home()); }), button(T.back, "plain", home))));
   dropped = null;
 }
+const short = text => text.length > 200 ? `${text.slice(0, 200)}…` : text;
 function done(r) {
   const list = (title, help, items) => el("div", { className: "box" }, el("h2", { textContent: title }), el("p", { textContent: help }), el("ul", {}, ...items));
   const place = m => el("li", {}, el("b", { textContent: m.text }), ` (${T.mockWas} «${m.mock}»). ${T.near}: «…${m.near}…»`);
@@ -562,6 +1035,8 @@ function done(r) {
     r.real.length ? list(T.realTitle(r.real.length), T.realHelp, r.real.map(place)) : null,
     r.missing.length ? list(T.missingTitle(r.missing.length), T.missingHelp, r.missing.map(place)) : null,
     r.guessed.length ? list(T.guessedTitle(r.guessed.length), T.guessedHelp, r.guessed.map(place)) : null,
+    r.untranslated.length ? list(T.untranslatedTitle(r.untranslated.length), T.untranslatedHelp, r.untranslated.map(w => el("li", { textContent: short(w) }))) : null,
+    r.added.length ? list(T.addedTitle(r.added.length), T.addedHelp, r.added.map(w => el("li", { textContent: short(w) }))) : null,
     r.leftovers.length ? list(T.leftTitle, T.leftHelp, r.leftovers.map(w => el("li", { textContent: w }))) : null,
     el("div", { className: "row stick" }, button(T.openWord, "big", () => send("open_file", { path: r.path })), button(T.showFile, "plain", () => send("reveal", { path: r.path })), button(T.again, "link", home))));
   dropped = null;
@@ -577,10 +1052,11 @@ async function start() {
   await (s.state === "working" ? progress(step, step ? spellings : review, home) : home());
 }
 $("home").addEventListener("click", () => run(async () => {
+  await storeText();
   const s = await core("status");
   if (s.state === "working" && !document.querySelector(".bar")) return start();
   // Leaving would hide the work, and the next document would be refused.
-  if (s.state === "working" && !stopping) return notice(T.stopAsk, [T.goOn, "big", () => {}], [T.stopYes, "plain", () => { const b = document.querySelector(".page > button.plain"); if (b && document.querySelector(".bar")) b.click(); }]);
+  if (s.state === "working" && !stopping) return notice(T.stopAsk, [T.keepOn, "big", () => {}], [T.stopYes, "plain", () => { const b = $("halt"); if (b) b.click(); }]);
   if (s.state !== "working") await home();
 }));
 if (tauri) tauri.event.listen("tauri://drag-drop", e => {

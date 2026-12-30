@@ -1,19 +1,36 @@
 #![deny(unsafe_code)]
+mod align;
+mod blocks;
 pub mod desk;
 pub mod detect;
 pub mod docx;
+pub mod edit;
+mod fit;
+mod fonts;
+mod guard;
 pub mod hide;
 pub mod lang;
 pub mod layout;
 pub mod llm;
+pub mod look;
 pub mod mock;
 pub mod numbering;
 pub mod ocr;
 mod orphan;
 pub mod pdf;
+mod places;
 pub mod restore;
 pub mod rules;
 pub mod sanitize;
+pub mod scan;
+mod scan_ink;
+mod scan_page;
+mod scan_regions;
+pub mod settings;
+pub mod speed;
 pub mod texts;
 pub mod vault;
+mod widths;
+#[cfg(test)]
+mod word_rules;
 pub mod xml;
