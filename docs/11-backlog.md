@@ -15,6 +15,7 @@
 13. Processing modes a person understands at once: "faster" or "more exact, but longer" (more steps, more readers, a second look at doubtful places). Low priority. Separate from the speed modes, which are about heat.
 14. Very hard layouts: certificates with borders and backgrounds, comb fields, tables with diagonal cells, stamps over text, text on its side. Step by step: every page is cut into regions, every region gets the tool that suits it.
 15. Hiding and restoring, left after 0.4.1:
+    - Names from Russian to Belarusian follow tradition (`belarus.txt`) or the rules that need no stress. An «о» or «е» that may be without stress stays as it is: «Рудаковай», where Belarusian may want «Рудакавай». A list of surnames would help; until then the person looks at the table. Russian to Ukrainian is still respelled letter by letter: «Николай» becomes «Ніколай», not «Микола», and the table could offer both.
     - A town whose own name ends in -ова (Орлова) loses its -а in the suggested spelling, because it looks like a genitive. A dictionary of towns, or the same town elsewhere in the document, should decide.
     - In a paper in two languages a word without telling letters is romanised by the rules of the whole document: «Гродно» in the Russian half of a Belarusian paper becomes "Hrodno", the series «ГР» becomes "HR". The language of the paragraph should be kept in the record.
     - An adjective of a region stands where the translator wrote a town: "Yasenevo Region" comes back as "Brestskaia Region", not "Brest Region".

@@ -655,6 +655,19 @@ fn ends_like_phone(text: &str, end: usize) -> bool {
     !TAIL.is_match(&text[end..])
 }
 
+/// The postcode and the town that follow an address after a comma.
+pub fn town_after(text: &str, end: usize) -> Option<Range<usize>> {
+    static TOWN: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^(?P<gap>,[ \u{a0}]*|[ \u{a0}]*\n)\d{5,6}[ \u{a0},]+\p{Lu}[\p{L}'’ʼ-]{2,}"));
+    let c = TOWN.captures(&text[end..])?;
+    Some(end + c["gap"].len()..end + c[0].len())
+}
+
+/// Whether a unit, a currency or more digits follow a number.
+pub fn has_unit(after: &str) -> bool {
+    !ends_like_phone(after, 0)
+}
+
 /// The phone of the person who prepared a letter: after a label or right after a name with initials, on the same line
 /// or on the next one.
 pub fn town_phones(text: &str) -> Vec<Range<usize>> {

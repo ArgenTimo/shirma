@@ -1549,10 +1549,25 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
     // The person has changed their mind about words left visible earlier.
     let forms = hide::forms(value);
     r.allowed.retain(|a| !forms.contains(a));
-    let capital = |w: &Range<usize>| value[w.clone()].starts_with(char::is_uppercase);
+    // «Пл», "De": a mock of a person keeps words of addresses and firms, and here one of them may be a name.
+    let capital = |w: &Range<usize>| {
+        let word = &value[w.clone()];
+        let plain = !crate::mock::keeps(word) || crate::mock::is_title(word) || word.chars().count() == 1;
+        word.starts_with(char::is_uppercase) && plain
+    };
+    // «МР 2614730», «15а». «мхов 5» and «МХОВ 5» are not codes: a mock of a number may keep the words beside the digits.
+    let code = words(value).into_iter().all(|w| {
+        let word = &value[w.clone()];
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let glued = digit(value[..w.start].chars().next_back()) || digit(value[w.end..].chars().next());
+        let size = word.chars().count();
+        size == 1 && glued || size <= 3 && !word.contains(char::is_lowercase)
+    });
     let kind = match (value.chars().any(|c| c.is_ascii_digit()), words(value)) {
         (true, w) if w.is_empty() => Kind::Number,
-        (true, _) => Kind::DocNumber,
+        // «мхов 5»: a mock of a number keeps the words beside the digits, and one of them may be a misread name.
+        (true, _) if code => Kind::DocNumber,
+        (true, _) => Kind::Other,
         (false, w) if w.len() >= 2 && w.iter().all(capital) => Kind::Person,
         _ => Kind::Other,
     };
@@ -1577,7 +1592,15 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
             let mut kind = kind;
             for f in list.iter().filter(|f| overlaps(&f.range, &range)) {
                 // Mocks of numbers and dates keep letters, so their kind is not inherited: the selection may hold a name.
-                if kind == Kind::Other && matches!(f.kind, Kind::Person | Kind::Org | Kind::City | Kind::Address) {
+                // Mocks of names keep words in small letters: a word outside of the name would stay visible.
+                let covered = words(&p.text[range.clone()]).into_iter().all(|w| {
+                    let own = range.start + w.start..range.start + w.end;
+                    overlaps(&own, &f.range) || crate::mock::stays(&p.text[own])
+                });
+                if kind == Kind::Other
+                    && covered
+                    && matches!(f.kind, Kind::Person | Kind::Org | Kind::City | Kind::Address)
+                {
                     kind = f.kind;
                 }
                 whole = whole.start.min(f.range.start)..whole.end.max(f.range.end);
@@ -2475,6 +2498,143 @@ pub fn wake(binary: PathBuf, model: PathBuf, device: Option<String>) -> Wake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comb;
+
+    /// Found by the test below with many seeds: a letter beside a number was drawn anew and could be the same one.
+    #[test]
+    fn a_letter_beside_a_number_changes_with_every_seed() {
+        let lines = ["№: E 7245", "№: BM H 9562", "№: 9607. B", "№: H 6473 3200 492. 8618"];
+        let package = Package::plain(&lines);
+        let ps = package.paragraphs().unwrap();
+        let mut r = Review { findings: vec![vec![]; ps.len()], ..Review::default() };
+        for (i, line) in lines.iter().enumerate() {
+            mark(&ps, &mut r, i, 3, line.encode_utf16().count());
+        }
+        for seed in 0..100 {
+            let out = Package::read(&hide::hide(&package, &ps, &r.findings, seed).unwrap().file).unwrap();
+            let out: Vec<String> = out.paragraphs().unwrap().into_iter().map(|p| p.text).collect();
+            let letter =
+                |t: &str| -> Vec<String> { t.split([' ', '.']).filter(|w| w.len() == 1).map(str::to_string).collect() };
+            let kept = lines.iter().zip(&out).any(|(a, b)| letter(a) == letter(b));
+            assert!(!kept, "seed {seed}: {out:?}");
+        }
+    }
+
+    /// «Д. Мельников» after «Мельников Дмитрий»: the initial of the real name stays nowhere, however many names there are.
+    #[test]
+    fn initials_of_a_hidden_person_change() {
+        let people = ["Мельников Дмитрий Глебович", "Savchenko Peter", "Гринчук Михаил Петрович", "Rossi Lia"];
+        let short = ["Д. Г. Мельников", "Savchenko P.", "М. П. Гринчук", "L. Rossi", "С. Гринчук", "А. Мельников"];
+        let package = Package::plain(&[&people[..], &short[..]].concat());
+        let ps = package.paragraphs().unwrap();
+        let mut r = Review { findings: vec![vec![]; ps.len()], ..Review::default() };
+        for (i, p) in ps.iter().enumerate() {
+            r.findings[i].push(Finding::new(0..p.text.len(), Kind::Person));
+        }
+        for seed in 0..50 {
+            let h = hide::hide(&package, &ps, &r.findings, seed).unwrap();
+            assert!(h.leaks.is_empty() && h.unsure.is_empty(), "seed {seed}");
+            let out = Package::read(&h.file).unwrap().paragraphs().unwrap();
+            let letters = |t: &str| -> Vec<String> {
+                t.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() == 1).map(str::to_string).collect()
+            };
+            for (old, new) in ps.iter().zip(&out).skip(people.len()) {
+                let same = letters(&old.text).into_iter().zip(letters(&new.text)).any(|(a, b)| a == b);
+                assert!(!same, "seed {seed}: «{}» in «{}»", old.text, new.text);
+            }
+        }
+    }
+
+    /// When a person hides a place, no word and no number of it stays there, and the file still comes back exactly.
+    /// Only prepositions and words of forms may stay. SEEDS and DOCUMENTS make the search longer.
+    #[test]
+    fn nothing_of_a_value_hidden_by_hand_stays_in_its_place() {
+        let languages = [
+            ("абвгдежзиклмнопрстуфхыья", "Больной поступил в отделение и получил лечение"),
+            ("абвгдеєжзиіїклмнопрстуфья", "Хворий надійшов до відділення та отримав лікування"),
+            ("абвгдежзіклмнопрстуўфыья", "Хворы паступіў у аддзяленне і атрымаў лячэнне"),
+            ("abcdefghiklmnoprstuvw", "The patient was admitted to the ward and received treatment"),
+            ("abcdefghilmnopqrstuvz", "Il paziente è stato ricoverato e ha ricevuto le cure"),
+        ];
+        let more = |name: &str, usual: u64| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(usual);
+        let (seeds, documents) = (more("SEEDS", 2), more("DOCUMENTS", 6));
+        let tokens = |t: &str| -> Vec<String> {
+            t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
+        };
+        let (mut bad, mut looked, mut refused) = (vec![], 0, 0);
+        for (letters, sentence) in languages {
+            let letters: Vec<char> = letters.chars().collect();
+            for document in 0..documents {
+                // The same values every time: a failure can be repeated.
+                let mut state = document + 1;
+                let mut dice = |n: usize| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (state >> 33) as usize % n
+                };
+                let values: Vec<String> = (0..8)
+                    .map(|_| {
+                        let mut value = String::new();
+                        for at in 0..1 + dice(5) {
+                            if at > 0 {
+                                value.push_str([" ", " ", " ", ", ", "-", ". "][dice(6)]);
+                            }
+                            let word: String = (0..1 + dice(8)).map(|_| letters[dice(letters.len())]).collect();
+                            let (first, rest) = word.split_at(word.chars().next().map_or(0, char::len_utf8));
+                            value.push_str(&match dice(6) {
+                                0 | 1 => word,
+                                2 | 3 => first.to_uppercase() + rest,
+                                4 => word.to_uppercase(),
+                                _ => (1 + dice(9_999)).to_string(),
+                            });
+                        }
+                        value
+                    })
+                    .collect();
+                let lines: Vec<String> =
+                    std::iter::once(sentence.to_string()).chain(values.iter().map(|v| format!("№: {v}"))).collect();
+                let package = Package::plain(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+                let ps = package.paragraphs().unwrap();
+                let mut r = Review { findings: vec![vec![]; ps.len()], ..Review::default() };
+                for (i, p) in ps.iter().enumerate().skip(1) {
+                    mark(&ps, &mut r, i, 3, p.text.encode_utf16().count());
+                }
+                hide_all(&ps, &mut r);
+                for seed in 0..seeds {
+                    let h = hide::hide(&package, &ps, &r.findings, seed).unwrap();
+                    // The program does not hand this file out.
+                    if !h.leaks.is_empty() {
+                        refused += 1;
+                        continue;
+                    }
+                    if !h.unsure.is_empty() || h.unchecked {
+                        bad.push(format!("document {document}, seed {seed}: {:?} do not come back", h.unsure));
+                    }
+                    let out = Package::read(&h.file).unwrap().paragraphs().unwrap();
+                    for (i, value) in values.iter().enumerate() {
+                        // «г У» is one word written with blanks: one letter of it may be met by chance.
+                        let solid = |t: &str| if comb::is_loose(value) { comb::solid(t) } else { t.to_string() };
+                        let (old, new) = (tokens(&solid(value)), tokens(&solid(&out[i + 1].text)));
+                        let lower: Vec<String> = new.iter().map(|w| w.to_lowercase()).collect();
+                        for (at, word) in old.iter().enumerate().filter(|(_, w)| !crate::mock::stays(w)) {
+                            looked += 1;
+                            let word = word.to_lowercase();
+                            // One or two characters are met by chance: they are compared only at their own place.
+                            let short = word.chars().count() < 3;
+                            if if short { old.len() == new.len() && lower[at] == word } else { lower.contains(&word) } {
+                                let kinds: Vec<Kind> = r.findings[i + 1].iter().map(|f| f.kind).collect();
+                                bad.push(format!(
+                                    "document {document}, seed {seed}: «{word}» of «{value}» in {new:?} {kinds:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of {looked}:\n{}", bad.len(), bad.join("\n"));
+        assert!(looked > 500 && refused * 10 < looked, "{looked} words, {refused} files refused");
+        println!("{looked} words, {refused} files refused");
+    }
 
     struct Fake;
     impl Finder for Fake {

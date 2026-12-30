@@ -21,6 +21,8 @@ Documents saved before version 0.4.1 are read without joining the boxes (`Case.c
 
 - A paper in two languages names the same people twice. A name met in the second language gets the same mock spelled in that language (`Семянюк` and `Семенюк`), and a long number written with another prefix keeps its invented digits and letters. The language is judged paragraph by paragraph, only by letters the other languages do not have.
 
+Spellings of one number get mocks that are one number too (`hide/twins.rs`): both halves of a bilingual contract show the same invented contract number, tax number, passport, account, sum and postcode, each in its own alphabet and with its own separators.
+
 ## The record
 
 Every hidden place has a record: the original, the mock, the paragraph and the exact position in it. Before a file is saved the program checks that each place has a record and that the document holds exactly these mocks in these positions; otherwise no file is made. If no plausible mock can be made, a numbered key like `X0001` takes its place. Data whose mock is not found in the translation is listed for the person together with its place in the original.
@@ -58,13 +60,14 @@ Text pasted from a chat loses its Markdown marks and the greeting line; bold and
 
 ## How to write real data in another language
 
-The target language is judged from the text that came back, but without the mocks (in a Russian paper they may all be spelled in Belarusian) and without the paragraphs that nobody translated. A paragraph whose visible words are still those of the original keeps its names as they were; a line with fewer than four words is judged together with its neighbours. If too little is left to judge by, the language is that of the original.
+The target language is judged from the text that came back, but without the mocks (in a Russian paper they may all be spelled in Belarusian) and without the paragraphs that nobody translated. A paragraph whose visible words are still those of the original keeps its names as they were; a line with fewer than four words is judged together with its neighbours. A line that holds nothing but mocks is judged in the same way, since «В. Д. Кравчук» is written alike in three languages; what the person has written in the table of spellings is always used in such a line. If too little is left to judge by, the language is that of the original.
 
 Returning the source string is not enough: `Мельниковой О.П.` cannot be left in Cyrillic in an Italian text. The program suggests, the person checks everything in a table.
 
 | Type | What we do |
 |---|---|
 | Names | Nominative case and transliteration. The spelling in the passport may differ, so the field is always shown |
+| Russian names in Belarusian | First names, patronymics and towns by tradition («Николай» → «Мікалай»), other words by the rules that need no stress («Притыцкого» → «Прытыцкага»). «о» and «е» that may be without stress stay as they are. The field is always marked for a look |
 | A name in a Slavic translation | The form matching the mock's case in that place |
 | Dates in digits | The real value in the format chosen by the translator; not in the table |
 | Amounts and numbers in digits | The real value with the separators chosen by the translator; not in the table |

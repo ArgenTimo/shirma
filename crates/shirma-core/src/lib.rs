@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 mod align;
+mod belarus;
 mod blocks;
 mod comb;
 pub mod desk;

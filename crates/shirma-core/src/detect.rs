@@ -210,6 +210,13 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
             .filter_map(|f| province_after(&p.text, f.range.end).map(|range| Finding::new(range, Kind::City)))
             .collect();
         found.extend(provinces);
+        // "VIA ROMA 14, 10121 TORINO": the postcode and the town after an address.
+        let towns: Vec<Finding> = found
+            .iter()
+            .filter(|f| f.kind == Kind::Address)
+            .filter_map(|f| rules::town_after(&p.text, f.range.end).map(|range| Finding::new(range, Kind::Address)))
+            .collect();
+        found.extend(towns);
         let initials: Vec<Finding> = found
             .iter()
             .filter(|f| f.kind == Kind::Person)
@@ -259,7 +266,9 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
     for i in rules::column_numbers(&cells) {
         d.findings[i].clear();
     }
+    maybe.extend(number_parts(ps, &mut d.findings));
     maybe.extend(hide_repeats(ps, &mut d.findings, &lower));
+    maybe.extend(lone_capitals(ps, &d.findings, &lower));
     d.doubts = doubts(ps, &d.findings, &lower);
     for (i, r) in maybe {
         d.ask(i, r);
@@ -302,8 +311,9 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
 /// stand in the text in small letters too: «мороз» may be the weather, and a person decides.
 fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) -> Vec<(usize, Range<usize>)> {
     let mut small = Vec::new();
-    // A new place may be a longer form and give new words.
-    for _ in 0..3 {
+    // A new place may be a longer form and give new words; a repeated sum closes its column.
+    for _ in 0..4 {
+        same_columns(ps, findings);
         let on = chosen(findings, Kind::hidden_by_default);
         let again = crate::hide::exposed(ps, &on, &BTreeSet::new());
         let sure = |(i, r): &(usize, Range<usize>)| {
@@ -320,8 +330,15 @@ fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) 
             .flat_map(|(p, l)| l.iter().map(|f| (&p.text[f.range.clone()], f.kind)))
             .flat_map(|(t, kind)| words(t).into_iter().map(move |w| (start(&t[w]), kind)))
             .collect();
+        // A number is known by its digits, however it is written.
+        let digits = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
+        let numbers: BTreeMap<String, Kind> = (ps.iter().zip(&on))
+            .flat_map(|(p, l)| l.iter().map(|f| (digits(&p.text[f.range.clone()]), f.kind)))
+            .filter(|(n, _)| n.len() >= 4)
+            .collect();
         for (i, range) in again {
-            let kind = kinds.get(&start(&ps[i].text[range.clone()])).copied().unwrap_or(Kind::Other);
+            let own = &ps[i].text[range.clone()];
+            let kind = numbers.get(&digits(own)).or_else(|| kinds.get(&start(own))).copied().unwrap_or(Kind::Other);
             let mut new = Finding::new(range, kind);
             findings[i].retain(|f| {
                 let stays = f.kind.hidden_by_default() || !overlaps(&f.range, &new.range);
@@ -335,6 +352,196 @@ fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) 
         }
     }
     small
+}
+
+/// One column gets one treatment: where a sum is hidden, the other sums under the same head are hidden too.
+fn same_columns(ps: &[Paragraph], findings: &mut [Vec<Finding>]) {
+    static SUM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^\s*[+−–-]?[ \u{a0}]?(?P<v>\d{1,3}(?:[ \u{a0}\u{202f}.,'’]\d{3})+(?:[.,]\d{1,2})?|\d+[.,]\d{2}|\d{3,})\s*$",
+        )
+        .expect("valid rule")
+    });
+    // The part, the table and the column → its cells with the place of the number.
+    type Column<'a> = (&'a str, usize, usize);
+    let mut columns: BTreeMap<Column, Vec<(usize, Range<usize>)>> = BTreeMap::new();
+    for (i, p) in ps.iter().enumerate() {
+        let Some(c) = p.cell else { continue };
+        if let Some(v) = SUM.captures(&p.text).and_then(|c| c.name("v")) {
+            columns.entry((&p.part, c.table, c.column)).or_default().push((i, v.range()));
+        }
+    }
+    for cells in columns.into_values() {
+        // Thousands in groups or cents: a sum is told from a year and from a count.
+        let sum = |i: usize, r: &Range<usize>| ps[i].text[r.clone()].contains(|c: char| !c.is_ascii_digit());
+        let closed = |i: usize, r: &Range<usize>, findings: &[Vec<Finding>]| {
+            findings[i].iter().any(|f| f.kind.hidden_by_default() && overlaps(&f.range, r))
+        };
+        let money = cells.iter().any(|(i, r)| {
+            let of_sum = |f: &Finding| matches!(f.kind, Kind::Amount | Kind::Other) && overlaps(&f.range, r);
+            sum(*i, r) && findings[*i].iter().any(of_sum)
+        });
+        for (i, r) in cells.iter().filter(|_| money) {
+            if closed(*i, r, findings) || !sum(*i, r) {
+                continue;
+            }
+            let mut new = Finding::new(r.clone(), Kind::Amount);
+            findings[*i].iter().filter(|f| overlaps(&f.range, r)).for_each(|f| new.takes(f));
+            findings[*i].retain(|f| !overlaps(&f.range, r));
+            findings[*i].push(new);
+            findings[*i].sort_by_key(|f| f.range.start);
+        }
+    }
+}
+
+/// «0417» of a hidden «ББ № 0417-бис» that stands alone: behind a label of a number it is hidden, elsewhere it is a
+/// question. Four digits, or three with a zero in front; longer parts are found with the whole.
+fn number_parts(ps: &[Paragraph], findings: &mut [Vec<Finding>]) -> Vec<(usize, Range<usize>)> {
+    static GROUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+").expect("valid rule"));
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:№|#|\bn[o°º]?\.|\bno|\bnr\.?|\bnum(?:ber|ero)?\.?|\bномер\p{L}{0,3}|\bнумар\p{L}{0,3})[ \u{a0}:]*$")
+            .expect("valid rule")
+    });
+    let short = |t: &str| {
+        // A year or a round number may stand there by chance.
+        let year = t.parse::<u32>().is_ok_and(|y| (1900..2100).contains(&y));
+        t.len() == 4 && !year && !t.ends_with("00") || t.len() == 3 && t.starts_with('0')
+    };
+    let mut parts: BTreeSet<&str> = BTreeSet::new();
+    for (p, list) in ps.iter().zip(findings.iter()) {
+        for f in list.iter().filter(|f| matches!(f.kind, Kind::DocNumber | Kind::Account)) {
+            let own = &p.text[f.range.clone()];
+            // «0417 5130 2281 6640»: the groups of a card are not numbers of their own.
+            let groups: Vec<&str> = GROUP.find_iter(own).map(|m| m.as_str()).collect();
+            let shape = own.contains(|c: char| c.is_alphabetic() || matches!(c, '-' | '/' | '–' | '.'));
+            if shape && groups.len() <= 3 {
+                parts.extend(groups.into_iter().filter(|g| short(g)));
+            }
+        }
+    }
+    let mut asked = Vec::new();
+    if parts.is_empty() {
+        return asked;
+    }
+    for (i, p) in ps.iter().enumerate() {
+        let text = p.text.as_str();
+        let taken = rules::law_numbers(text);
+        for r in GROUP.find_iter(text).filter(|m| parts.contains(m.as_str())).map(|m| m.range()) {
+            let (before, after) = (&text[..r.start], &text[r.end..]);
+            let joined = |c: char| c.is_alphanumeric() || matches!(c, '.' | ',' | '-' | '/' | ':' | '–' | '_');
+            let mut rest = after.chars();
+            let ends = match rest.next() {
+                Some('.' | ',' | ':' | '-' | '–') => !rest.next().is_some_and(char::is_alphanumeric),
+                next => !next.is_some_and(joined),
+            };
+            // «1 0417» and «0417 руб.» are other numbers.
+            let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+            let apart = !digit(before.trim_end().chars().next_back()) && !digit(after.trim_start().chars().next());
+            let free = !taken.iter().any(|t| overlaps(t, &r))
+                && !findings[i].iter().any(|f| f.kind != Kind::Number && overlaps(&f.range, &r));
+            if before.ends_with(joined) || !ends || !apart || !free || rules::has_unit(after) {
+                continue;
+            }
+            if LABEL.is_match(before) {
+                findings[i].retain(|f| !overlaps(&f.range, &r));
+                findings[i].push(Finding::new(r, Kind::DocNumber));
+                findings[i].sort_by_key(|f| f.range.start);
+            } else {
+                asked.push((i, r));
+            }
+        }
+    }
+    asked
+}
+
+/// A town or a street in capitals alone in its cell, with nothing around that says so, and the postcode of the same
+/// row. Not the heads: a row where nothing is hidden and no digit stands is one. No dictionary of ordinary English
+/// words is at hand, so in an English document the head of the column or an address in the row must speak for it.
+fn lone_capitals(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(usize, Range<usize>)> {
+    let mut rows: BTreeMap<(&str, usize, usize), Vec<usize>> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, p) in ps.iter().enumerate() {
+        if let Some(c) = p.cell {
+            rows.entry((&p.part, c.table, c.row)).or_default().push(i);
+            *seen.entry(p.text.trim()).or_default() += 1;
+        }
+    }
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:адрес|адрас|город|горад|місто|нас[.е]|населен|улиц|вуліц|вулиц|мест[оа]\b|месца|місце|address|city|town|street|place|locality|county|comune|citt[àa]|indirizzo|luogo|residenza|località|via\b|sede|порт\b|port\b|доставк|deliver|destination)",
+        )
+        .expect("valid rule")
+    });
+    // The head of a column stands above its cells.
+    let mut heads: BTreeMap<(&str, usize, usize), usize> = BTreeMap::new();
+    for p in ps.iter().filter(|p| words(&p.text).len() <= 4 && !p.text.contains(|c: char| c.is_ascii_digit())) {
+        if let Some(c) = p.cell.filter(|_| HEAD.is_match(&p.text)) {
+            heads.entry((&p.part, c.table, c.column)).or_insert(c.row);
+        }
+    }
+    let headed = |i: usize| {
+        let row = |c: crate::docx::Cell| heads.get(&(ps[i].part.as_str(), c.table, c.column)).copied();
+        ps[i].cell.is_some_and(|c| row(c).is_some_and(|head| head < c.row))
+    };
+    let english = Lang::detect(&ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")) == Lang::En;
+    let shut = |i: usize| findings[i].iter().any(|f| f.kind.hidden_by_default());
+    let mut out = Vec::new();
+    for ((_, _, row), list) in rows {
+        let full = list.iter().filter(|i| !ps[**i].text.trim().is_empty()).count();
+        let filled = |i: &usize| shut(*i) || ps[*i].text.contains(|c: char| c.is_ascii_digit());
+        if row < 2 || full < 2 || !list.iter().any(filled) {
+            continue;
+        }
+        let mut place = list
+            .iter()
+            .any(|i| findings[*i].iter().any(|f| matches!(f.kind, Kind::City | Kind::Address) && f.range.len() > 1));
+        for i in &list {
+            let text = &ps[*i].text;
+            let all = words(text);
+            // «ЗАЧТЕНО» in every row is a mark, not a place.
+            let named = (1..=3).contains(&all.len())
+                && is_shouting(text)
+                && !shut(*i)
+                && !text.contains(|c: char| c.is_ascii_digit() || c == ':')
+                && seen[text.trim()] < 3
+                && (!english || place);
+            let odd = |w: &Range<usize>| {
+                let word = &text[w.clone()];
+                word.chars().count() >= 4
+                    && is_name_like(word, lower)
+                    && !is_dictionary(word)
+                    && !rules::laws(text).iter().any(|l| overlaps(l, w))
+                    && !rules::public(text).iter().any(|x| overlaps(&x.range, w))
+            };
+            // Under «Улица» the whole cell is a place, whatever its words mean.
+            if headed(*i) && is_shouting(text) && !all.is_empty() && !shut(*i) && seen[text.trim()] < 3 {
+                let start = text.len() - text.trim_start().len();
+                out.push((*i, start..text.trim_end().len()));
+                place = true;
+            } else if let Some(w) = all.iter().find(|w| named && odd(w)) {
+                out.push((*i, w.clone()));
+                place = true;
+            }
+        }
+        for i in list.iter().filter(|_| place) {
+            let text = &ps[*i].text;
+            let code = text.trim();
+            if (5..=6).contains(&code.len()) && code.chars().all(|c| c.is_ascii_digit()) && !shut(*i) {
+                let start = text.len() - text.trim_start().len();
+                out.push((*i, start..start + code.len()));
+            }
+        }
+    }
+    // «МЕСТО РОЖДЕНИЯ: ПОЛЯНИЦА»: a line of a form in capitals.
+    for (i, p) in ps.iter().enumerate().filter(|(i, p)| is_shouting(&p.text) && !shut(*i)) {
+        let Some((label, value)) = p.text.split_once(':') else { continue };
+        let short = words(label).len() <= 4 && (1..=4).contains(&words(value).len()) && !value.contains(':');
+        if short && HEAD.is_match(label) {
+            let start = p.text.len() - value.trim_start().len();
+            out.push((i, start..p.text.trim_end().len()));
+        }
+    }
+    out
 }
 
 impl Detection {
@@ -2301,6 +2508,123 @@ mod tests {
             table(&["№ | Паспорт | Телефон | Часы", "1 | 4071826 | 72 05 31 | 1200", "2 | KA 40718 | 3051648 | 1300"]);
         assert_eq!(shown, "№|Паспорт|Телефон|Часы|1|#|#|1200|2|#|#|1300");
         assert_eq!(plain(&["CAP 10141"]).0.concat(), "CAP #");
+    }
+
+    /// Rows of a table with `|` between the cells.
+    fn cells(rows: &[&str]) -> Vec<Paragraph> {
+        let mut ps = Vec::new();
+        for (n, row) in rows.iter().enumerate() {
+            for (k, cell) in row.split('|').enumerate() {
+                let at = crate::docx::Cell { table: 1, row: n + 1, column: k + 1 };
+                ps.push(Paragraph { in_table: true, cell: Some(at), ..para(cell.trim()) });
+            }
+        }
+        ps
+    }
+
+    /// The shown text and the words asked about.
+    fn looked(ps: &[Paragraph]) -> (String, Vec<String>) {
+        let d = detect(ps, &mut Fake(vec![]), |_, _| {});
+        let asked = d.doubts.iter().map(|(i, r)| ps[*i].text[r.clone()].to_string()).collect();
+        (masked(ps, &d).join("|"), asked)
+    }
+
+    #[test]
+    fn a_number_hidden_once_is_hidden_in_the_other_alphabet() {
+        for (first, second) in [
+            ("Contract No. TU 5130-417-SHU", "по договору ТУ 5130-417-ШУ от"),
+            ("Contract No. TU 5130-417-SHU", "за договором ТУ 5130417 ШУ від"),
+            ("Договор № ВК-2816/Щ", "as agreed in VK-2816/SHCH above"),
+            ("Договор № ЮЯ-28164", "see YUYA 28164 above"),
+            ("паспорт МР3904715", "holder of MP 3904715 here"),
+            ("серия № 0527318-ГР", "series 0527318 HR here"),
+        ] {
+            for lines in [[first, second], [second, first]] {
+                let shown = plain(&lines).0.join(" / ");
+                assert!(!shown.contains(|c: char| c.is_ascii_digit()), "{lines:?}: {shown}");
+            }
+        }
+        // Other numbers and other letters are not the same number.
+        let shown = plain(&["Contract No. TU 5130-417-SHU", "по стандарту ТУ 5130-418-ШУ, лист 417"]).0;
+        assert!(shown[1].contains("417"), "{shown:?}");
+    }
+
+    #[test]
+    fn a_part_of_a_hidden_number_is_hidden_behind_a_label_and_asked_about_elsewhere() {
+        let first = "Свидетельство ББ № 0417-бис";
+        let (shown, asked) = looked(&[para(first), para("запись номер 0417 в книге")]);
+        assert!(!shown.contains("0417"), "{shown}");
+        assert!(asked.is_empty(), "{asked:?}");
+        let (_, asked) = looked(&[para(first), para("по записи 0417 выдано")]);
+        assert_eq!(asked, ["0417"]);
+        for text in ["тираж 0417 экз.", "стр. 417", "в 2019 году", "1 0417", "0417-88"] {
+            let (_, asked) = looked(&[para(first), para("Договор № 2019-А"), para(text)]);
+            assert!(asked.is_empty(), "{text}: {asked:?}");
+        }
+    }
+
+    #[test]
+    fn one_column_of_sums_gets_one_treatment() {
+        let (shown, asked) = looked(&cells(&[
+            "Месяц | Начислено | Дней | Код",
+            "Май | 26 361 | 21 | 1 204",
+            "Июнь | 26 102 | 20 | 1 318",
+        ]));
+        let sums = |s: &str| s.contains("26 361") as u8 + s.contains("26 102") as u8;
+        assert!(sums(&shown) != 1, "{shown}");
+        assert!(asked.is_empty(), "{asked:?}");
+        let mut ps =
+            cells(&["Месяц | Итог | Дней", "Май | 26 361 | 21", "Июнь | 26 102 | 20", "Июль | 25 940 | 1 200"]);
+        ps.push(para("Выплачено 26 361 рубль"));
+        let (shown, _) = looked(&ps);
+        assert!(["26 361", "26 102", "25 940"].iter().all(|s| !shown.contains(s)), "{shown}");
+        assert!(shown.contains("1 200") && shown.contains("|21|"), "{shown}");
+    }
+
+    #[test]
+    fn a_place_in_capitals_alone_in_a_cell_is_at_least_a_question() {
+        let (shown, asked) = looked(&cells(&["INDIRIZZO | COMUNE | CAP", "MONGINEVRO 118 | BRANDIZZO | 10032"]));
+        let (_, english) = looked(&cells(&[
+            "Name of the holder | Town",
+            "The first and the second | WEXCOMBE",
+            "All of the others | 12",
+        ]));
+        assert!(english.is_empty(), "{english:?}: no digit and nothing hidden in the row");
+        let (_, english) =
+            looked(&cells(&["No. of the holder | Town of the holder", "12 | WEXCOMBE", "13 | the same"]));
+        assert_eq!(english, ["WEXCOMBE"]);
+        for (rows, places) in [
+            (&["COMUNE | VIA | N.", "TORINO | VIA ROMA | 14", "CHIERI | VICOLO DEI MULINI | 3"][..], 4),
+            (&["TOWN | STREET | CRATES", "WEXCOMBE | STATION ROAD | 14", "DUNLEY | 12 HARBOUR LANE | 9"], 4),
+            (&["ГОРОД | УЛИЦА | ДОМ", "ПОЛЯНИЦА | ЛЕСНАЯ | 4"], 2),
+        ] {
+            let ps = cells(rows);
+            let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
+            let shut = |i: usize| d.findings[i].iter().any(|f| f.kind.hidden_by_default());
+            let seen = (3..ps.len()).filter(|i| i % 3 < 2 && (shut(*i) || d.doubts.iter().any(|x| x.0 == *i))).count();
+            assert_eq!(seen, places, "{rows:?}: {:?} {:?}", d.findings, d.doubts);
+            assert!(d.doubts.iter().all(|x| x.0 > 2), "{:?}", d.doubts);
+        }
+        for text in ["LUOGO DI NASCITA: PORTO TOLLE", "МЕСТО РОЖДЕНИЯ: ПОЛЯНИЦА", "ПОРТ: БАТУМИ"]
+        {
+            let (shown, asked) = looked(&[para(text)]);
+            assert!(!asked.is_empty() || shown != text, "{shown}");
+        }
+        let (form, _) = looked(&[para("RESIDENZA: VIA ROMA 14, 10121 TORINO")]);
+        assert!(!form.contains("10121") && !form.contains("TORINO"), "{form}");
+        for word in ["BRANDIZZO", "10032"] {
+            assert!(!shown.contains(word) || asked.iter().any(|a| a == word), "{word}: {shown} {asked:?}");
+        }
+        for rows in [
+            &["НАИМЕНОВАНИЕ | КОЛИЧЕСТВО | ОЦЕНКА", "Физика | 10 | ЗАЧТЕНО", "Химия | 12 | ЗАЧТЕНО"][..],
+            &["ДИСЦИПЛІНА | ЄКТС | ОЦІНКА", "ІСТОРІЯ | 3 | ЗАЛІК", "ФІЗИКА | 4 | ВІДМІННО"],
+            &["DESCRIZIONE | IMPORTO", "TOTALE | 12", "ALIQUOTA | 22"],
+            &["The items of the order and their quantity | OF", "PAPER | 12500", "GLASS | 13400"],
+            &["ITEM | QUANTITY", "PAPER | 12500", "GLASS | 13400"],
+        ] {
+            let (_, asked) = looked(&cells(rows));
+            assert!(asked.is_empty(), "{rows:?}: {asked:?}");
+        }
     }
 
     #[test]

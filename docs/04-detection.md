@@ -65,6 +65,8 @@ The document text is passed as data. Instructions inside it have no force: the m
 - `nouns.txt` (Italian, 97 000 forms, 1.1 MB, from the lexemes of Wikidata, CC0, made by `tests/tools/nouns.py`) has no word that Wikidata knows as a surname, a first name or a settlement. If the model gives a name of such words alone, without quotation marks, a legal form, initials, a first name or a number, a person is asked: neither hidden nor passed over in silence. For Ukrainian and Belarusian there is no such free list (Wikidata has 390 and 49 nouns), so only `heads.txt` helps.
 - An ordinary word that is also a surname (`Мороз`) is hidden only next to the rest of the name or where it is a name for sure.
 
+Numbers are compared in three ways: by their letters and digits without separators, by letters that look the same, and by letters that sound the same («ТУ 5130-417-ШУ» is "TU 5130-417-SHU"). A four-digit part of a hidden number is hidden behind a `№` or «номер» and asked about elsewhere; years and round numbers are not. Where one sum of a column is hidden, all sums of the column are.
+
 ## Doubts and unchecked pages
 
 A doubt is a word the person must decide about. It is asked only if a name is likely: a capitalised word that is not an ordinary one and has the form of a surname or a first name, or stands next to another such word, after a label or inside a sentence. Also words from distorted answers of the model, and a lonely number of five or six digits in a sentence.
@@ -74,6 +76,8 @@ A page is unchecked if the model gave no usable answer, or if a scan was read wi
 An empty or very poor answer on a page with visible names is not trusted: the page is asked again, framed as data. If three or more name-like words are still unnamed, the person has to read the page; one or two are shown as doubts.
 
 Before saving there is one more search: hidden words and numbers that are still visible elsewhere stop the saving and are shown as exact words, see [Interface](02-ux.md). An ordinary word of a hidden title (`Северный` of `«Северный причал»`) does not count.
+
+A place in capitals alone in a cell of a table («БРАНДИЦЦО», with its postcode beside it) is a question. The heads of tables are not, nor is a word that stands in three cells or more. In an English document the head of the column or an address in the row must speak for it, since there is no dictionary of English nouns.
 
 ## Measuring
 

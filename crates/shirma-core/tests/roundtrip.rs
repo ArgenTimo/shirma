@@ -2,6 +2,7 @@
 
 use shirma_core::detect::{self, FindError, Finder};
 use shirma_core::docx::Package;
+use shirma_core::lang::Lang;
 use shirma_core::restore::{NoPhrases, Source, language_of, restore, spellings};
 use shirma_core::rules::Kind;
 use shirma_core::{hide, rules};
@@ -45,6 +46,7 @@ fn sources() -> Vec<PathBuf> {
 fn a_file_hidden_and_restored_has_its_own_text() {
     let list = sources();
     assert!(!list.is_empty());
+    let seeds = std::env::var("SHIRMA_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(2);
     let mut wrong = Vec::new();
     for folder in &list {
         let name = folder.file_name().unwrap().to_string_lossy().into_owned();
@@ -56,7 +58,7 @@ fn a_file_hidden_and_restored_has_its_own_text() {
             let findings = detect::chosen(&d.findings, Kind::hidden_by_default);
             // The person has looked at the questions and left those places visible.
             let left = d.doubts.iter().map(|(i, r)| paragraphs[*i].text[r.clone()].to_string()).collect();
-            for seed in 0..2 {
+            for seed in 0..seeds {
                 let h = hide::hide_allowing(&package, &paragraphs, &findings, seed, &left).unwrap();
                 if !h.leaks.is_empty() {
                     wrong.push(format!("{name}, {way}, seed {seed}: no file, paragraphs {:?}", h.leaks));
@@ -203,4 +205,55 @@ fn time_for_a_hundred_pages() {
         h.unsure,
         h.leaks
     );
+}
+
+/// The initials of a stand-in are written in the letters of the translation, and the real ones come back there.
+#[test]
+fn changed_initials_are_found_in_a_translation() {
+    let cases = [
+        ("Договор подписал [], директор", "The contract was signed by [], director", Lang::Ru, Lang::En),
+        ("Договір підписав [], директор", "Il contratto è stato firmato da [], direttore", Lang::Uk, Lang::It),
+        ("The contract was signed by [], director", "Договор подписал [], директор", Lang::En, Lang::Ru),
+    ];
+    let people = [
+        ["Д. М. Мельников", "Г. Петренко", "Савченко П. С."],
+        ["Д. М. Мельник", "Г. Петренко", "Савченко П. С."],
+        ["D. M. Thistlewood", "P. Ashworth", "Marsh S. R."],
+    ];
+    let (mut kept, mut reported, mut lost, mut runs) = (vec![], vec![], vec![], 0);
+    for ((from, to, lang, target), people) in cases.into_iter().zip(people) {
+        for name in people {
+            let line = from.replace("[]", name);
+            let package = Package::plain(&[&line, from.split("[]").next().unwrap()]);
+            let paragraphs = package.paragraphs().unwrap();
+            let at = line.find(name).unwrap();
+            let findings = vec![vec![rules::Finding::new(at..at + name.len(), Kind::Person)], vec![]];
+            for seed in 0..20 {
+                let h = hide::hide(&package, &paragraphs, &findings, seed).unwrap();
+                let r = &h.replacements[0];
+                let same = name.split(' ').zip(r.mock.split(' ')).any(|(a, b)| a.ends_with('.') && a == b);
+                if same {
+                    kept.push(format!("{name} {seed}: {}", r.mock));
+                }
+                // The translator writes the stand-in as the program itself would write such a name.
+                let stand_in = hide::Replacement { original: r.mock.clone(), ..r.clone() };
+                let sent = to.replace("[]", &spellings(&[stand_in], lang, target, &mut NoPhrases)[0].text);
+                let known = spellings(&h.replacements, lang, target, &mut NoPhrases);
+                let source = Source { package: &package, paragraphs: &paragraphs, replacements: &h.replacements, lang };
+                let back = restore(&source, &Package::plain(&[&sent, to.split("[]").next().unwrap()]), target, &known);
+                let back = back.unwrap();
+                let text = Package::read(&back.file).unwrap().paragraphs().unwrap()[0].text.clone();
+                runs += 1;
+                if text != to.replace("[]", &known[0].text) {
+                    let list = if back.missing.is_empty() { &mut lost } else { &mut reported };
+                    list.push(format!("{name} {seed}: {sent} -> {text}"));
+                }
+            }
+        }
+    }
+    println!("{runs} runs, kept {}, reported {reported:?}, lost {lost:?}", kept.len());
+    assert!(kept.is_empty(), "{kept:?}");
+    assert!(lost.is_empty(), "nobody was told: {lost:?}");
+    // A surname spelled in another alphabet is not always recognised; then the person is told.
+    assert!(reported.len() * 50 <= runs, "{reported:?}");
 }

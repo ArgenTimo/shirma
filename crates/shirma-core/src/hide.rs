@@ -13,6 +13,10 @@ use crate::xml::{self, Scanner, TokenKind, splice};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use twins::Twins;
+
+#[path = "hide/twins.rs"]
+mod twins;
 
 /// One replacement. This is enough to put everything back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +283,18 @@ fn hide_once(
     }
     let secrets = Secrets::new(&hidden(ps, findings), allowed);
 
+    // Whole numbers first: a part of one, met earlier in the text, takes its digits from the mock of the whole.
+    let mut twins = Twins::default();
+    let mut codes: Vec<(Kind, String)> = all.iter().filter(|(k, v)| twins::has_numbers(*k, v)).cloned().collect();
+    let size = |v: &str| (v.chars().filter(char::is_ascii_digit).count(), v.chars().count());
+    codes.sort_by_key(|(_, v)| std::cmp::Reverse(size(v)));
+    for (kind, value) in codes {
+        if !keyed.contains(&value) {
+            let own = mocker.mock(kind, &value);
+            twins.fit(kind, &value, own);
+        }
+    }
+
     let mut replacements: Vec<Replacement> = Vec::new();
     let mut edits = Vec::new();
     let mut own_keys: BTreeMap<(Kind, String), String> = BTreeMap::new();
@@ -289,7 +305,10 @@ fn hide_once(
             let original = surface(paragraph, f);
             let value = word(paragraph, f);
             let own_key = own_keys.get(&(f.kind, value.clone())).cloned();
-            let mut mock = own_key.clone().unwrap_or_else(|| mocker.mock(f.kind, &value));
+            let mut mock = own_key.clone().unwrap_or_else(|| {
+                let own = mocker.mock(f.kind, &value);
+                twins.fit(f.kind, &value, own)
+            });
             if ps[paragraph].comb || comb::is_loose(&original) {
                 // A box for every letter. The same letters must not stand for somebody else.
                 let good = |m: &String| {
@@ -368,6 +387,8 @@ struct Secrets {
     sounds: [BTreeMap<String, String>; 2],
     /// Numbers, phones, dates and amounts without spaces and punctuation.
     values: BTreeSet<Vec<char>>,
+    /// Numbers with letters as they sound: «ТУ 5130-417-ШУ» and "TU 5130-417-SHU" are one number.
+    codes: BTreeSet<Vec<char>>,
     /// Left visible by the person.
     allowed: BTreeSet<String>,
 }
@@ -442,6 +463,9 @@ impl Secrets {
                 let own: String = r.original.chars().filter(|&c| plain_digit(c).is_none()).collect();
                 s.values.insert(solid(&own).chars().collect());
             }
+            if is_code(&r.original) {
+                s.codes.insert(sounded(&r.original).into_iter().map(|(c, ..)| c).collect());
+            }
             for (_, t) in tokens(&r.original) {
                 let digits = t.chars().filter(char::is_ascii_digit).count();
                 if digits >= 5 || digits > 0 && t.chars().filter(|c| c.is_alphabetic()).count() >= 4 {
@@ -508,16 +532,27 @@ impl Secrets {
     }
 
     fn places(&self, text: &str) -> Vec<Range<usize>> {
-        let chars = squash(text);
+        let mut out = Self::find(&self.values, &squash(text), text);
+        if !self.codes.is_empty() {
+            let open = |r: &Range<usize>| {
+                let own: String = squash(&text[r.clone()]).into_iter().map(|(c, ..)| c).collect();
+                self.allowed.contains(&own)
+            };
+            out.extend(Self::find(&self.codes, &sounded(text), text).into_iter().filter(|r| !open(r)));
+        }
+        out
+    }
+
+    fn find(values: &BTreeSet<Vec<char>>, chars: &[Sign], text: &str) -> Vec<Range<usize>> {
         let mut out = Vec::new();
-        for v in &self.values {
+        for v in values {
             for w in chars.windows(v.len()) {
-                let last = w[v.len() - 1];
+                let last = &w[v.len() - 1];
                 if w[0].1 && last.2 && w.iter().zip(v).all(|((c, ..), k)| c == k) {
-                    let end = last.3 + text[last.3..].chars().next().map_or(0, char::len_utf8);
+                    let place = w[0].3.start..last.3.end;
                     // Pieces around a hidden place are not one value.
-                    if !text[w[0].3..end].contains("    ") {
-                        out.push(w[0].3..end);
+                    if !text[place.clone()].contains("    ") {
+                        out.push(place);
                     }
                 }
             }
@@ -647,8 +682,11 @@ const LOOK_ALIKE: [(char, char); 26] = [
     ('ѕ', 's'),
 ];
 
-/// Letters and digits without separators: the character, whether it starts a word, whether it ends one, its byte.
-fn squash(text: &str) -> Vec<(char, bool, bool, usize)> {
+/// A letter or a digit, whether it starts a word, whether it ends one, and its bytes.
+type Sign = (char, bool, bool, Range<usize>);
+
+/// Letters and digits without separators.
+fn squash(text: &str) -> Vec<Sign> {
     let chars = folded(text);
     let solid = |i: Option<usize>| i.and_then(|i| chars.get(i)).is_some_and(|(c, _)| c.is_alphanumeric());
     let mut out = Vec::new();
@@ -658,8 +696,83 @@ fn squash(text: &str) -> Vec<(char, bool, bool, usize)> {
         // Capitals look alike in more letters than small ones: «НВ» and "HB".
         for upper in c.to_uppercase() {
             let c = LOOK_ALIKE.iter().find(|(from, _)| *from == upper).map_or(upper, |(_, to)| *to);
-            out.extend(c.to_lowercase().map(|c| (c, starts, ends, at.start)));
+            out.extend(c.to_lowercase().map(|c| (c, starts, ends, at.clone())));
         }
+    }
+    out
+}
+
+/// A number with letters that is long enough to be one of its kind.
+fn is_code(text: &str) -> bool {
+    text.chars().filter(char::is_ascii_digit).count() >= 4
+        && text.chars().any(char::is_alphabetic)
+        && !text.contains(['@', '\n'])
+        && text.split(|c: char| !c.is_alphabetic()).all(|w| w.chars().count() <= 5)
+}
+
+/// Letters as they sound in Latin, one spelling for all the ways to write a sound: «ШУ», "SHU" and "SCHU".
+fn sound(letters: &str) -> String {
+    let mut out = String::new();
+    for c in letters.to_lowercase().chars() {
+        let known = match c {
+            'а' => "a",
+            'б' => "b",
+            'в' | 'w' => "v",
+            'г' | 'ґ' | 'х' | 'g' => "h",
+            'д' => "d",
+            'е' | 'э' | 'є' => "e",
+            'ж' => "z",
+            'з' => "z",
+            'и' | 'і' | 'ї' | 'й' | 'ы' | 'y' | 'j' => "i",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' | 'ш' | 'щ' => "s",
+            'т' => "t",
+            'у' | 'ў' => "u",
+            'ф' => "f",
+            'ц' | 'ч' => "c",
+            'ю' => "iu",
+            'я' => "ia",
+            'ъ' | 'ь' => "",
+            c => {
+                out.push(c);
+                continue;
+            }
+        };
+        out.push_str(known);
+    }
+    for (from, to) in [("shch", "s"), ("sch", "s"), ("sh", "s"), ("ch", "c"), ("kh", "h"), ("zh", "z"), ("ts", "c")] {
+        out = out.replace(from, to);
+    }
+    out
+}
+
+/// The same as `squash`, but every run of letters is written as it sounds.
+fn sounded(text: &str) -> Vec<Sign> {
+    let chars = folded(text);
+    let solid = |i: usize| chars.get(i).is_some_and(|(c, _)| c.is_alphanumeric());
+    let letter = |i: usize| chars.get(i).is_some_and(|(c, _)| c.is_alphabetic());
+    let mut out: Vec<Sign> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut end = i + 1;
+        while letter(i) && letter(end) {
+            end += 1;
+        }
+        let run: String = chars[i..end].iter().map(|(c, _)| *c).filter(|c| c.is_alphanumeric()).collect();
+        let place = chars[i].1.start..chars[end - 1].1.end;
+        let first = out.len();
+        out.extend(sound(&run).chars().map(|c| (c, false, false, place.clone())));
+        if out.len() > first {
+            out[first].1 = i == 0 || !solid(i - 1);
+            out[first..].last_mut().expect("not empty").2 = !solid(end);
+        }
+        i = end;
     }
     out
 }
@@ -762,6 +875,68 @@ mod tests {
             mock: String::new(),
         };
         Secrets::new(&list.iter().map(r).collect::<Vec<_>>(), &BTreeSet::new())
+    }
+
+    /// A bilingual contract: the same number twice, and the mocks fit each other.
+    #[test]
+    fn mocks_of_one_number_fit_in_both_halves() {
+        let pairs = [
+            ("ТУ 5130-417-ШУ", "TU 5130-417-SHU", Kind::DocNumber),
+            ("190834527", "190834527", Kind::DocNumber),
+            ("МР 3904715", "MP3904715", Kind::DocNumber),
+            ("BY12 ALFA 3014 3719 2800", "BY12ALFA301437192800", Kind::Account),
+            ("26 361,00", "26,361.00", Kind::Amount),
+            ("ТУ 5130-417-ШУ", "5130-417-SHU", Kind::DocNumber),
+            ("220030, г. Минск, ул. Заречная, д. 87", "87 Zarechnaya Street, Minsk 220030", Kind::Address),
+        ];
+        let digits = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
+        let looks = |t: &str| squash(t).into_iter().map(|(c, ..)| c).collect::<String>();
+        for (ru, en, kind) in pairs {
+            for lines in [[ru, en], [en, ru]] {
+                let pkg = Package::plain(&lines.map(|l| format!("Номер {l} тут")).each_ref().map(String::as_str));
+                let ps = pkg.paragraphs().unwrap();
+                let at = "Номер ".len();
+                let findings: Vec<_> = lines.iter().map(|l| vec![Finding::new(at..at + l.len(), kind)]).collect();
+                for seed in 0..6 {
+                    let h = hide(&pkg, &ps, &findings, seed).unwrap();
+                    assert!(h.leaks.is_empty() && h.unsure.is_empty(), "{lines:?}: {h:?}");
+                    let (a, b) = (&h.replacements[0].mock, &h.replacements[1].mock);
+                    if kind == Kind::Address {
+                        let code =
+                            |t: &str| t.split(|c: char| !c.is_ascii_digit()).find(|g| g.len() == 6).map(str::to_string);
+                        assert!(code(a).is_some() && code(a) == code(b), "{a} / {b}");
+                        let sorted = |t: &str| {
+                            let mut all: Vec<char> = digits(t).chars().collect();
+                            all.sort_unstable();
+                            all
+                        };
+                        assert_eq!(sorted(a), sorted(b), "{a} / {b}");
+                    } else {
+                        assert_eq!(digits(a), digits(b), "{a} / {b}");
+                        let (a, b) = (looks(a), looks(b));
+                        assert!(
+                            a.ends_with(&b)
+                                || b.ends_with(&a)
+                                || sound(&a) == sound(&b)
+                                || a.replace("ty", "tu") == b.replace("ty", "tu")
+                                || a.replace("ty", "").replace("tu", "") == b.replace("ty", "").replace("tu", ""),
+                            "{a} / {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_number_takes_its_digits_from_the_whole() {
+        let pkg = Package::plain(&["Номер 0417 тут", "Номер ББ № 0417-бис тут"]);
+        let ps = pkg.paragraphs().unwrap();
+        let at = "Номер ".len();
+        let findings = ["0417", "ББ № 0417-бис"].map(|l| vec![Finding::new(at..at + l.len(), Kind::DocNumber)]);
+        let h = hide(&pkg, &ps, &findings, 2).unwrap();
+        assert!(h.replacements[1].mock.contains(&h.replacements[0].mock), "{:?}", h.replacements);
+        assert!(h.unsure.is_empty() && h.leaks.is_empty());
     }
 
     #[test]

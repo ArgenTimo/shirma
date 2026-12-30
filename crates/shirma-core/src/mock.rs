@@ -490,6 +490,25 @@ pub(crate) fn keeps(word: &str) -> bool {
     ALL.contains(word.to_lowercase().as_str())
 }
 
+/// «Пан», "Ms.": a word before a name that says nothing about the person.
+pub(crate) fn is_title(word: &str) -> bool {
+    const TITLES: &str = " гр гражданин гражданина гражданину гражданином гражданке гражданка гражданки гражданку \
+        гражданкой громадянин громадянина громадянину громадянка громадянки громадянці грамадзянін грамадзяніна \
+        грамадзянка грамадзянкі citizen cittadino cittadina пан пана пані господин господина госпожа mr mrs ms miss dr \
+        sir sig sigra signor signora signore dott avv ing prof ";
+    TITLES.contains(&format!(" {} ", word.to_lowercase()))
+}
+
+/// Words that may stay when a person hides a place: titles, prepositions and words of forms. «Город» with a capital
+/// letter may be a surname.
+pub(crate) fn stays(word: &str) -> bool {
+    const SMALL: &str = " в во на у о об от до из з із зі к ко с со по за при под пад під и й і та да а in on at to by for con per su г м д п ";
+    let named =
+        word.starts_with(char::is_uppercase) && (word.contains(char::is_lowercase) || word.chars().count() == 1);
+    is_title(word)
+        || !named && (word.chars().count() > 1 && keeps(word) || SMALL.contains(&format!(" {} ", word.to_lowercase())))
+}
+
 struct Words {
     /// (the whole word in five languages: be ru uk en it)
     rows: &'static [[&'static str; 5]],
@@ -907,7 +926,7 @@ impl Mocker {
                 {
                     self.login(original)
                 }
-                Kind::Other => self.proper(original, Sort::Person),
+                Kind::Other => self.every_word(original),
                 Kind::Address => {
                     let words = self.proper(original, Sort::Street);
                     self.digits(&words, false)
@@ -993,9 +1012,12 @@ impl Mocker {
                         && !near(w)
                         && !self.used.iter().any(|u| begin(u) == begin(w)))
         };
+        // «Дмитрий» → «Даниил» would leave the initial of the real name in «Д. Мельников».
+        let first = |w: &str| w.to_lowercase().chars().next();
         let word = order
             .iter()
-            .find(|w| ok(w, true))
+            .find(|w| ok(w, true) && first(w) != first(avoid))
+            .or_else(|| order.iter().find(|w| ok(w, true)))
             .or_else(|| order.iter().find(|w| ok(w, false)))
             .map(|w| (*w).clone())
             // The dictionary is over: two people must never share a mock, so the word is made of two roots.
@@ -1102,6 +1124,8 @@ impl Mocker {
         let pick = (0..letters.len())
             .map(|i| letters[(start + i) % letters.len()])
             .find(|l| *l != c && !used.contains(l))
+            // All letters are taken: another person may have the same one, but never the letter itself.
+            .or_else(|| letters.iter().copied().cycle().skip(start).take(letters.len()).find(|l| *l != c))
             .unwrap_or(letters[start]);
         self.initials.insert(c, pick);
         pick
@@ -1122,7 +1146,9 @@ impl Mocker {
         let mut index = 0;
         for piece in pieces(original) {
             let count = piece.chars().count();
-            if !piece.chars().next().is_some_and(char::is_alphabetic) || keeps(piece) {
+            // «Д. Иванов»: a capital letter alone is an initial and not the «д.» of an address.
+            let initial = count == 1 && piece.starts_with(char::is_uppercase);
+            if !piece.chars().next().is_some_and(char::is_alphabetic) || keeps(piece) && !initial {
                 out.push_str(piece);
                 continue;
             }
@@ -1142,7 +1168,9 @@ impl Mocker {
             // One person's initials must match their new name.
             if given || first_latin {
                 let (a, b) = (piece.chars().next(), mock.chars().next());
-                if let (Some(a), Some(b)) = (a, b) {
+                if let (Some(a), Some(b)) = (a, b)
+                    && a != b
+                {
                     self.initials.entry(a).or_insert(b);
                 }
             }
@@ -1158,6 +1186,43 @@ impl Mocker {
         let word = FIRST[self.rng.below(FIRST.len())];
         let at = if original.starts_with('@') { "@" } else { "" };
         format!("{at}{word}{}", 1000 + self.rng.below(9000))
+    }
+
+    /// A person has asked to hide exactly these words. A misread name has no capital letter to tell it by, so every word
+    /// and number changes; only prepositions and words of forms stay. The original comes back when a part of it would
+    /// stay, and then the place gets a numbered key.
+    fn every_word(&mut self, original: &str) -> String {
+        let parts = pieces(original);
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let mut out = Vec::new();
+        for (i, piece) in parts.iter().enumerate() {
+            let code =
+                i > 0 && digit(parts[i - 1].chars().last()) || digit(parts.get(i + 1).and_then(|p| p.chars().next()));
+            out.push(if !piece.starts_with(char::is_alphabetic) {
+                self.digits(piece, false)
+            } else if stays(piece) {
+                (*piece).to_string()
+            } else if code || piece.chars().count() == 1 {
+                piece.chars().map(|c| self.other_letter(c)).collect()
+            } else {
+                self.word(piece, false, Class::LatinWord, Sort::Person)
+            });
+        }
+        let number = |t: &str| t.split(|c: char| !c.is_ascii_digit()).map(str::to_string).collect::<Vec<_>>();
+        let kept = parts.iter().zip(&out).any(|(old, new)| {
+            if old.starts_with(char::is_alphabetic) {
+                !stays(old) && old.to_lowercase() == new.to_lowercase()
+            } else {
+                number(old).iter().zip(&number(new)).any(|(a, b)| !a.is_empty() && a == b)
+            }
+        });
+        if kept { original.to_string() } else { out.concat() }
+    }
+
+    fn other_letter(&mut self, c: char) -> char {
+        let upper = c.to_uppercase().next().unwrap_or(c);
+        let new = self.initial(upper);
+        if c.is_lowercase() { new.to_lowercase().next().unwrap_or(new) } else { new }
     }
 
     /// Cities, streets, other names: words with a capital letter change.
@@ -1432,6 +1497,11 @@ impl Mocker {
         let original = &self.letters_by_digits(original);
         let mut out = String::new();
         let mut prev_digit = false;
+        // «IT60 X054…», and not «H 6473 3200 4928618».
+        let start = original.as_bytes().get(..4).unwrap_or_default();
+        let iban = original.len() > 14
+            && start.iter().take(2).all(u8::is_ascii_uppercase)
+            && start.iter().skip(2).all(u8::is_ascii_digit);
         for (i, c) in original.char_indices() {
             if let Some(d) = c.to_digit(10) {
                 // The leading digit does not become zero; a leading zero stays.
@@ -1447,9 +1517,10 @@ impl Mocker {
             } else {
                 prev_digit = prev_digit && !c.is_alphabetic();
                 // The two country letters at the start of an IBAN stay: they set the number's format.
-                let country = original.len() > 14 && i < 2;
+                let country = iban && i < 2;
                 if letters && c.is_ascii_uppercase() && !country {
-                    out.push(char::from(b"ABCEHKMPTX"[self.rng.below(10)]));
+                    let list: Vec<char> = "ABCEHKMPTX".chars().filter(|l| *l != c).collect();
+                    out.push(list[self.rng.below(list.len())]);
                 } else if letters && is_cyrillic(c) && c.is_uppercase() && !original.contains(char::is_lowercase) {
                     // Letters that sound and look the same in Latin, so the series is recognised in any translation.
                     let list: Vec<char> = "АЕКМОТ".chars().filter(|l| *l != c).collect();

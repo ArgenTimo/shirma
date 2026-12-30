@@ -167,6 +167,8 @@ nothing_leaks! {
         ["Продавец ООО «Берёзка»", "Берёзкой получены деньги"], [], ["Берёзкой"];
     an_organisation_without_the_dots_over_a_letter:
         ["Продавец ООО «Берёзка»", "Березка получила деньги"], [], ["Березка"];
+    initials_that_look_like_words_of_an_address:
+        ["Договор подписал Д. Кісточка вчера"], [(Kind::Person, "Д. Кісточка")], ["Д."];
     a_site_with_the_domain_of_a_hidden_address:
         ["Почта: info@zubrovka-test.by, сайт: zubrovka-test.by"], [], ["zubrovka"];
 }
@@ -180,6 +182,23 @@ fn words_selected_by_hand_are_hidden_to_the_last_one() {
     t.call("hide", &json!({"id": id, "paragraph": 0, "from": all, "to": to}));
     let out = t.save(&id).map(|p| text(&p)).unwrap_or_default();
     assert!(!out.contains("ольга") && !out.contains("павловна"), "{out}");
+}
+
+/// The selection holds a hidden name and a misread word beside it: the word must not stay because the name has a stand-in.
+#[test]
+fn a_selection_around_a_hidden_name_is_hidden_whole() {
+    for (line, from, words) in [
+        ("Встреча: Заозрск мхов 5, утром", 9, "Заозрск мхов 5"),
+        ("Встреча: Заозрск мхов, утром", 9, "Заозрск мхов"),
+        ("Встреча: товгорят Заозрск, утром", 9, "товгорят Заозрск"),
+    ] {
+        let t = Table::new(&[(Kind::City, "Заозрск")]);
+        let id = t.open(&Package::plain(&[line]));
+        t.call("hide", &json!({"id": id, "paragraph": 0, "from": from, "to": from + words.chars().count()}));
+        let out = t.save(&id).map(|p| text(&p)).expect("saved");
+        let left: Vec<&str> = ["Заозрск", "мхов", "товгорят"].into_iter().filter(|w| out.contains(w)).collect();
+        assert!(left.is_empty(), "{left:?} in: {out}");
+    }
 }
 
 /// Names in Latin letters inside markup that Word shows on hover or keeps for itself.
