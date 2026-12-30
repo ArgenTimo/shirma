@@ -2,6 +2,11 @@
 //!
 //! The window decides nothing itself, so tests cover the whole journey.
 
+mod returning;
+
+pub use returning::Hand;
+
+use crate::blocks::Origin;
 use crate::comb::View;
 use crate::detect::{self, FindError, Finder, is_capitalised, locate, stem, words};
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
@@ -9,23 +14,27 @@ use crate::edit::{self, Hunk};
 use crate::guard;
 use crate::hide;
 use crate::hide::Replacement;
-use crate::lang::Lang;
+use crate::lang::{Lang, Take};
 use crate::layout;
 use crate::llm::{Options, Server};
 use crate::look;
+use crate::named;
 use crate::ocr::{self, Eyes};
 use crate::orphan;
 use crate::pdf::{self, PdfError, Quality};
 use crate::restore::{self, Mode, Phrases, Source};
 use crate::rework::{self, Places};
 use crate::rules::{self, Finding, Kind, overlaps};
+use crate::sanitize;
 use crate::scan::{self, ImageError};
 use crate::settings::Settings;
+use crate::shape::{self, Act, Gone, Item, ShapeError};
 use crate::speed::{self, Speed};
 use crate::texts;
 use crate::vault::{
-    Case, Compare, DOCUMENT, First, LOOK, Made, OWN, PIECE, Patch, Review, Rework, SOURCE, TRANSLATION, Unread, Vault,
-    VaultError, create_private_dir, private,
+    Back, Case, Change, Compare, DOCUMENT, First, Form, Known, LOOK, Languages, Left, LeftOut, Made, OWN, PIECE, Patch,
+    Review, Rework, SECOND, SOURCE, TRANSLATION, Trail, Unread, Vault, VaultError, Version, create_private_dir,
+    private,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -128,6 +137,8 @@ struct Shared {
     card: Card,
     /// How the working copy looked at the last question. A file still being written looks different every time.
     reworked: Mutex<Option<Reworked>>,
+    /// The last search in a translation.
+    returned: Mutex<Option<Arc<returning::Searched>>>,
 }
 
 struct Reworked {
@@ -169,6 +180,14 @@ const RECOVERED: usize = 10;
 struct Step {
     review: Review,
     text: Option<Correction>,
+    shape: Option<Shape>,
+}
+
+/// A change of more than words: how many patches it has made, and where the pages began before it.
+#[derive(Clone)]
+struct Shape {
+    patches: usize,
+    looks: Vec<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -257,18 +276,30 @@ enum Status {
         pages: usize,
     },
     Ready(String),
+    /// The opened file is the translation of this document.
+    Returned(String),
+    /// A Word file while translations are awaited: only the person knows what it is. The document it may belong to.
+    Unsure(PathBuf, Option<String>),
     Failed(String),
 }
 
 enum Job {
-    Read(PathBuf),
+    /// Whether it is surely a new document.
+    Read(PathBuf, bool),
     /// Go on with a document whose reading was interrupted.
     Resume(String),
+    Seek(String),
     /// Turn a page and read it again.
     Turn {
         id: String,
         page: usize,
         by: u8,
+    },
+    /// Make the document in its other form from the pages that have been read.
+    Form {
+        id: String,
+        form: Form,
+        take: Take,
     },
     /// Without data: the translation stored for this case.
     Match {
@@ -329,7 +360,17 @@ impl Desk {
 
     /// The only entry point for the window. Whatever happens inside, the window gets an answer.
     pub fn call(&self, command: &str, args: &Value) -> Answer {
-        guarded(|| self.answer(command, args))
+        let mut answer = guarded(|| self.answer(command, args))?;
+        // The window has these pages already.
+        if args["known"].is_string()
+            && args["known"] == answer["state"]
+            && let Some(view) = answer.as_object_mut()
+        {
+            for k in ["parts", "lines", "gone"] {
+                view.remove(k);
+            }
+        }
+        Ok(answer)
     }
 
     fn answer(&self, command: &str, args: &Value) -> Answer {
@@ -353,7 +394,7 @@ impl Desk {
         }
         match command {
             "home" => self.home(),
-            "open" => self.open(&PathBuf::from(text("path"))),
+            "open" => self.open(&PathBuf::from(text("path")), args["new"].as_bool().unwrap_or(false)),
             "resume" => self.resume(&text("id")),
             "settings" => Ok(json!({"speed": speed::now().code()})),
             "set_speed" => {
@@ -403,6 +444,20 @@ impl Desk {
             "sheet" => self.sheet(&text("id"), number("page")),
             "crop" => self.crop(&text("id"), &text("part"), &text("link")),
             "turn" => self.turn(&text("id"), number("page"), number("by")),
+            "compare_change" => self.compare_change(&text("id"), args),
+            "compare_undo" => self.compare_step(&text("id"), false),
+            "compare_redo" => self.compare_step(&text("id"), true),
+            "compare_form" => {
+                let form = serde_json::from_value(args["form"].clone()).map_err(|_| texts::UNKNOWN_COMMAND)?;
+                self.compare_form(&text("id"), form)
+            }
+            "compare_language" => {
+                let take = match text("take").as_str() {
+                    "both" => Take::Both,
+                    code => Take::Only(Lang::from_code(code).ok_or(texts::UNKNOWN_COMMAND)?),
+                };
+                self.compare_language(&text("id"), take)
+            }
             "compare_agreed" => self.agreed(&text("id")),
             "word" => self.word(&text("id")),
             "compared" => self.compared(&text("id")),
@@ -414,6 +469,7 @@ impl Desk {
             "edit" => self.correct(&text("id"), number("paragraph"), &text("text")),
             "picture" => self.picture(&text("id"), number("paragraph"), number("index")),
             "look" => self.look(&text("id"), number("page")),
+            "other" => self.change(&text("id"), |ps, r| other(ps, r, number("paragraph"), number("from"))),
             "keep" => self.change(&text("id"), |ps, r| keep(ps, r, number("paragraph"), number("from"))),
             "hide_all" => self.change(&text("id"), hide_all),
             "keep_all" => self.change(&text("id"), |ps, r| {
@@ -430,6 +486,10 @@ impl Desk {
             }),
             "checked" => self.change(&text("id"), |_, r| r.unchecked.clear()),
             "undo" => self.undo(&text("id")),
+            "returning_page" => self.returning_page(&text("id")),
+            "returned_edit" => self.returned_edit(&text("id"), number("paragraph"), &text("text")),
+            "returned_change" => self.returned_change(&text("id"), args),
+            "returned_undo" => self.returned_undo(&text("id")),
             // `anyway`: the person has seen the places that would not come back by themselves.
             "save" => self.save(&text("id"), args["anyway"].as_bool().unwrap_or(false)),
             "request" => Ok(json!(texts::request(&text("to")))),
@@ -448,6 +508,20 @@ impl Desk {
             }
             "spellings" => self.spellings(&text("id")),
             "spell" => self.spell(&text("id"), number("index"), &text("text")),
+            "returning" => self.returning(&text("id")),
+            "returning_text" => self.returning_text(&text("id")),
+            "returning_change" => self.returning_change(&text("id"), &text("row"), &text("result")),
+            // `with`: other forms of the same name, agreed to in the same step.
+            "returning_accept" => {
+                let with = args["with"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                let row = text("row");
+                self.returning_accept(&text("id"), &std::iter::once(row.as_str()).chain(with).collect::<Vec<_>>())
+            }
+            "returning_put" => {
+                self.returning_put(&text("id"), &text("row"), number("paragraph"), number("from"), number("to"))
+            }
+            "returning_take" => self.returning_take(&text("id"), &text("row"), number("paragraph"), number("from")),
+            "returning_undo" => self.returning_undo(&text("id")),
             "finish" => {
                 // Without `seen` a file with an open question is not written: the person looks first.
                 let done = self.finish(&text("id"), args["seen"].as_bool().unwrap_or(false))?;
@@ -466,6 +540,16 @@ impl Desk {
 
     fn package(&self, id: &str, case: &Case, patches: &[Patch]) -> Result<Package, String> {
         corrected(&self.vault, id, case, patches)
+    }
+
+    /// The document as a file, with everything the person has changed. What they have deleted is not in it.
+    fn changed(&self, id: &str, case: &Case) -> Result<Vec<u8>, String> {
+        self.leaving(id, case, &case.patches)?.write().map_err(|_| texts::NOT_SAVED.to_string())
+    }
+
+    /// The document for a file that leaves the program: without the marks and the pictures of what was removed.
+    fn leaving(&self, id: &str, case: &Case, patches: &[Patch]) -> Result<Package, String> {
+        without_marks(self.package(id, case, patches)?, &case.gone, || self.package(id, case, &[]))
     }
 
     /// The original, only if the marks and replacements of the case still point at the same places in it.
@@ -534,14 +618,21 @@ impl Desk {
         Ok(Value::Null)
     }
 
-    fn open(&self, path: &Path) -> Answer {
+    /// `new`: the person has said that it is a new document, not a translation.
+    fn open(&self, path: &Path, new: bool) -> Answer {
         let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match extension.as_str() {
-            "docx" | "docm" | "dotx" | "pdf" => self.start("reading", Job::Read(path.to_path_buf())),
-            e if OPENED[4..].contains(&e) => self.start("reading", Job::Read(path.to_path_buf())),
+            "docx" | "docm" | "dotx" => self.start("reading", Job::Read(path.to_path_buf(), new)),
+            e if e == "pdf" || OPENED[4..].contains(&e) => self.start("reading", Job::Read(path.to_path_buf(), true)),
             "doc" | "rtf" | "odt" => Err(texts::NOT_WORD.into()),
             _ => Err(texts::NOT_OPENED.into()),
         }
+    }
+
+    /// The model reads what was changed after the search.
+    fn seek(&self, id: &str) -> Answer {
+        self.start("reading", Job::Seek(id.to_string()))?;
+        Ok(json!({"step": "reading"}))
     }
 
     /// Goes on from where a document stopped. The answer tells which work has begun.
@@ -572,6 +663,8 @@ impl Desk {
                 json!({"state": "working", "step": step, "page": page, "pages": pages, "battery": battery})
             }
             Status::Ready(id) => json!({"state": "ready", "id": id}),
+            Status::Returned(id) => json!({"state": "returned", "id": id}),
+            Status::Unsure(path, id) => json!({"state": "unsure", "path": path, "id": id}),
             Status::Failed(message) => json!({"state": "failed", "message": message}),
         }
     }
@@ -588,7 +681,7 @@ impl Desk {
             return Ok(json!({"id": id, "compare": true, "agreed": agreed(&case), "own": case.own.is_some()}));
         }
         let (package, ps) = self.document(id, &case)?;
-        Ok(self.view(id, &case, &package, &ps))
+        self.view(id, &case, &package, &ps)
     }
 
     // ------------------------------------------------------------ comparing with the original
@@ -598,27 +691,22 @@ impl Desk {
         let case = self.case(id)?;
         let c = case.unread.as_ref().and_then(|u| u.compare.as_ref()).ok_or(texts::GONE)?;
         let (package, ps) = self.document(id, &case)?;
-        let mut parts = serde_json::Map::new();
-        for name in package.entries.iter().map(|e| e.name.as_str()).filter(|n| {
-            // What Word saves relies on its styles and lists; what the program makes says everything in its place.
-            is_page_part(n) || case.own.is_some() && ["word/styles.xml", "word/numbering.xml"].contains(n)
-        }) {
-            parts.insert(name.to_string(), json!(package.part_str(name).map_err(|_| texts::GONE.to_string())?));
-        }
-        let mut lines = Vec::new();
-        for (i, p) in ps.iter().enumerate() {
-            let Ok(part) = package.part_str(&p.part) else { continue };
-            let Some(at) = p.start() else { continue };
-            // The number of the paragraph in its part: the window counts them in the same order.
-            let n = part[..at].matches("<w:p>").count() + part[..at].matches("<w:p ").count();
-            lines.push(json!({"i": i, "part": p.part, "n": n.saturating_sub(1), "text": p.text, "fixed": !p.codes().is_empty()}));
-        }
-        let undo = lock(&self.shared.history).iter().any(|(h, _)| h == id);
-        Ok(json!({
-            "id": id, "title": case.title, "page": c.page, "pages": c.starts.len(), "good": c.good, "poor": c.poor,
-            "own": case.own.is_some(), "seen": c.seen, "starts": c.starts, "parts": parts, "lines": lines, "undo": undo,
+        let mut view = drawn(&case, &package, &ps)?;
+        let more = json!({
+            "page": c.page, "pages": c.starts.len(), "good": c.good, "poor": c.poor,
+            "own": case.own.is_some(), "seen": c.seen, "starts": c.starts, "stamps": c.stamps,
+            "written": stamp_lines(&case, &package).into_iter().map(|(k, _, state)| (k.to_string(), json!(state))).collect::<serde_json::Map<_, _>>(),
+            "languages": c.languages.as_ref().map(|l| json!({
+                "found": l.found.iter().map(|x| x.code()).collect::<Vec<_>>(), "taken": l.taken.map(Lang::code),
+            })),
+            "undo": !case.trail.done.is_empty(), "redo": !case.trail.undone.is_empty(),
+            "form": case.unread.as_ref().map(|u| u.form), "reshaped": reshaped(&case.trail),
+            "other": case.others.iter().any(|o| !o.trail.done.is_empty() || o.own.is_some()),
             "unclear": case.review.unchecked.iter().map(|u| [u.start, u.end]).collect::<Vec<_>>(),
-        }))
+        });
+        merge(&mut view, more);
+        view["id"] = json!(id);
+        Ok(view)
     }
 
     /// Remembers where the person is and what they have said about a page.
@@ -638,6 +726,155 @@ impl Desk {
         }
         self.update(id, &case)?;
         Ok(Value::Null)
+    }
+
+    /// Does something with the chosen things of the document, or brings removed ones back: see [`crate::shape`].
+    /// Before the search it is a step of the trail; after it the marks go with their paragraphs.
+    fn compare_change(&self, id: &str, args: &Value) -> Answer {
+        let _guard = lock(&self.shared.edit);
+        if lock(&self.shared.progress).live.is_some() {
+            return Err(texts::BUSY.into());
+        }
+        let mut case = self.case(id)?;
+        let compare = case.unread.as_ref().and_then(|u| u.compare.as_ref()).map(|c| c.page);
+        if compare.is_none() && case.unread.is_some() {
+            return Err(texts::GONE.into());
+        }
+        let (mut package, old) = self.document(id, &case)?;
+        // The numbers are those of the document that the window has drawn.
+        if args["state"].as_str() != Some(state(&package).as_str()) {
+            return Err(texts::SHAPE_STALE.into());
+        }
+        let act = asked(args, &case, &package, case.gone.iter().map(|g| g.id).max().unwrap_or(0) + 1)?;
+        let items = act.items(args)?;
+        let back = act.back(&case.gone);
+        let mut before = known(&case);
+        if compare.is_none() {
+            // The pages are known by their pictures only.
+            before.starts = before.looks.iter().map(|(_, at)| *at).collect();
+        }
+        let Reshaped { patches, from, ps: new, starts, gone, items } =
+            reshape(&mut package, &old, &act, (&items, &back), &before.starts)?;
+        let looks = before.looks.iter().enumerate().map(|(k, (page, at))| {
+            let start = if compare.is_some() { page.checked_sub(1).and_then(|n| starts.get(n)) } else { starts.get(k) };
+            (*page, start.map_or(*at, |s| *s).min(new.len().saturating_sub(1)))
+        });
+        let after = Known { unchecked: moved(&before.unchecked, &from, &new), looks: looks.collect(), starts };
+        guard::disk(&self.data, 0).map_err(|_| texts::NO_DISK.to_string())?;
+        case.gone.extend(gone);
+        let mut view = if let Some(page) = compare {
+            case.patches.extend(patches.iter().cloned());
+            case.trail.done.push(Change { page, patches, words: false, before, after: after.clone() });
+            case.trail.undone.clear();
+            learn(&mut case, after, page, &new);
+            self.update(id, &case)?;
+            self.compare(id)?
+        } else {
+            let step = Step {
+                review: case.review.clone(),
+                text: None,
+                shape: Some(Shape { patches: patches.len(), looks: std::mem::replace(&mut case.looks, after.looks) }),
+            };
+            self.unsave(id, &mut case);
+            // Files sent before keep the text they were made from.
+            freeze(&mut case);
+            case.patches.extend(patches);
+            case.reading = reading(&new);
+            follow_shape(&mut case.review, &from, &new);
+            self.update(id, &case)?;
+            lock(&self.shared.history).push((id.to_string(), step));
+            self.view(id, &case, &package, &new)?
+        };
+        view["items"] = json!(items);
+        Ok(view)
+    }
+
+    /// Takes the last step on the pages back, or does it again.
+    fn compare_step(&self, id: &str, again: bool) -> Answer {
+        let _guard = lock(&self.shared.edit);
+        if lock(&self.shared.progress).live.is_some() {
+            return Err(texts::BUSY.into());
+        }
+        let mut case = self.case(id)?;
+        let Some(change) = (if again { case.trail.undone.pop() } else { case.trail.done.pop() }) else {
+            return self.compare(id);
+        };
+        let known = if again {
+            case.patches.extend(change.patches.iter().cloned());
+            change.after.clone()
+        } else {
+            let rest = case.patches.len().checked_sub(change.patches.len()).ok_or(texts::GONE)?;
+            case.patches.truncate(rest);
+            change.before.clone()
+        };
+        let ps = self.package(id, &case, &case.patches)?.paragraphs().map_err(|_| texts::GONE.to_string())?;
+        let page = change.page;
+        if again { &mut case.trail.done } else { &mut case.trail.undone }.push(change);
+        learn(&mut case, known, page, &ps);
+        self.update(id, &case)?;
+        self.compare(id)
+    }
+
+    /// Shows the document in its other form. Each form keeps what the person has changed in it.
+    fn compare_form(&self, id: &str, form: Form) -> Answer {
+        let guard = lock(&self.shared.edit);
+        if lock(&self.shared.progress).live.is_some() {
+            return Err(texts::BUSY.into());
+        }
+        let case = self.case(id)?;
+        let now = case.unread.as_ref().filter(|u| u.compare.is_some()).ok_or(texts::GONE)?.form;
+        {
+            let mut settings = lock(&self.shared.settings);
+            settings.form = Some(form);
+            // Not saved: the next document begins in the form of the last time, which is no reason for a message.
+            let _ = settings.save(&self.data);
+        }
+        if now == form {
+            return Ok(json!({"step": "compare"}));
+        }
+        let at = case.others.iter().rposition(|o| o.form == form);
+        self.turn_to(guard, id, case, at, form, Take::Auto)
+    }
+
+    /// Takes the other language of a paper that says the same in two, or both.
+    fn compare_language(&self, id: &str, take: Take) -> Answer {
+        let guard = lock(&self.shared.edit);
+        if lock(&self.shared.progress).live.is_some() {
+            return Err(texts::BUSY.into());
+        }
+        let case = self.case(id)?;
+        let unread = case.unread.as_ref().ok_or(texts::GONE)?;
+        let languages = unread.compare.as_ref().ok_or(texts::GONE)?.languages.as_ref().ok_or(texts::GONE)?;
+        if matches!(take, Take::Only(l) if !languages.found.contains(&l)) {
+            return Err(texts::UNKNOWN_COMMAND.into());
+        }
+        if unread.take == take {
+            return Ok(json!({"step": "compare"}));
+        }
+        let form = unread.form;
+        let at = case.others.iter().rposition(|o| o.form == form && o.take == take);
+        self.turn_to(guard, id, case, at, form, take)
+    }
+
+    /// Shows a version of the document that is there already, with everything the person did in it, or makes it.
+    fn turn_to(
+        &self,
+        guard: MutexGuard<'_, ()>,
+        id: &str,
+        mut case: Case,
+        at: Option<usize>,
+        form: Form,
+        take: Take,
+    ) -> Answer {
+        if let Some(at) = at {
+            let other = case.others.remove(at);
+            case.swap(other);
+            self.update(id, &case)?;
+            return Ok(json!({"step": "compare"}));
+        }
+        drop(guard);
+        self.start("pages", Job::Form { id: id.to_string(), form, take })?;
+        Ok(json!({"step": "reading"}))
     }
 
     /// The page of the original.
@@ -685,7 +922,7 @@ impl Desk {
     fn word(&self, id: &str) -> Answer {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
-        let data = self.package(id, &case, &case.patches)?.write().map_err(|_| texts::NOT_SAVED.to_string())?;
+        let data = self.changed(id, &case)?;
         let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
         let print = print(&data);
         // Pressed twice: the file is there already. One in an earlier folder could not be opened from the window.
@@ -712,11 +949,29 @@ impl Desk {
                 return Err(texts::BUSY.into());
             }
             let mut case = self.case(id)?;
+            // From here on the document is the one that was approved. What was removed lies beside it: only what has its
+            // mark in this text can still come back, or what lies in such a thing.
+            let compared = case.unread.as_ref().is_some_and(|u| u.compare.is_some());
+            let package = if compared { Some(self.package(id, &case, &case.patches)?) } else { None };
+            if let Some(package) = &package {
+                case.gone = waiting(package, &case.gone).1;
+            }
+            if let Some(package) = package.filter(|_| !case.patches.is_empty()) {
+                let data = if case.gone.is_empty() {
+                    self.changed(id, &case)?
+                } else {
+                    package.write().map_err(|_| texts::NOT_SAVED.to_string())?
+                };
+                guard::disk(&self.data, data.len()).map_err(|_| texts::NO_DISK.to_string())?;
+                let part = format!("{OWN}{}", print(&data));
+                self.vault.put(id, &part, &data).map_err(|e| unsaved(&e))?;
+                case.own = Some(part);
+                case.patches.clear();
+            }
             // Without a finished document there is nothing to agree to, and the source is still needed.
             let unread = case.unread.as_mut().filter(|u| u.converted).ok_or(texts::GONE)?;
             unread.compare = None;
-            // From here on the document is the one that was approved.
-            case.first = None;
+            (case.first, case.others, case.trail) = (None, vec![], Trail::default());
             self.update(id, &case)?;
             // An undo from before the search would take its findings away.
             lock(&self.shared.history).retain(|(h, _)| h != id);
@@ -742,7 +997,7 @@ impl Desk {
         {
             return self.reworking(id, &case, w);
         }
-        let data = self.package(id, &case, &case.patches)?.write().map_err(|_| texts::NOT_SAVED.to_string())?;
+        let data = self.changed(id, &case)?;
         // Nothing here is known to the case, so nobody would miss it.
         let _ = std::fs::remove_dir_all(&folder);
         let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
@@ -844,6 +1099,7 @@ impl Desk {
                     looks: case.looks.clone(),
                     compare: c.clone(),
                     combs: case.combs,
+                    trail: std::mem::take(&mut case.trail),
                 }));
             }
             // Every page may look different now.
@@ -854,6 +1110,8 @@ impl Desk {
             // What was saved for translation was made of the old text.
             self.unsave(id, &mut case);
             (case.earlier, case.frozen, case.base) = (vec![], vec![], None);
+            // Word got a copy without the marks of removed things.
+            case.gone.clear();
             // Without `print`: the file it came from is not this document any more. `costly` keeps it when stopped early.
             case.unread = Some(Unread { converted: true, costly: true, ..Unread::default() });
         }
@@ -866,6 +1124,7 @@ impl Desk {
         };
         (case.looks, case.own, case.rework) = (looks, Some(part), None);
         case.patches.clear();
+        case.trail = Trail::default();
         case.combs = true;
         case.reading = reading(&now);
         self.update(id, &case)?;
@@ -904,17 +1163,33 @@ impl Desk {
         *compare = Compare { agreed: false, page: compare.page, ..first.compare };
         (case.patches, case.review, case.reading) = (first.patches, first.review, first.reading);
         (case.looks, case.combs, case.own) = (first.looks, first.combs, None);
+        case.trail = first.trail;
         self.update(id, &case)?;
         lock(&self.shared.history).retain(|(h, _)| h != id);
         clear_out(&self.vault, id, &case);
         Ok(Value::Null)
     }
 
-    fn view(&self, id: &str, case: &Case, package: &Package, ps: &[Paragraph]) -> Value {
+    fn view(&self, id: &str, case: &Case, package: &Package, ps: &[Paragraph]) -> Answer {
         let r = &case.review;
         let mut doubts: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
         for (i, d) in &r.doubts {
             doubts.entry(*i).or_default().push(d.clone());
+        }
+        // What stands in the file for the translator. After a change it is still true of the values it knows.
+        let last = Some(&case.replacements).filter(|l| !l.is_empty());
+        let last = last.or(case.earlier.last()).or(case.frozen.last().map(|(l, _)| l));
+        let (mut mocks, mut places) = (BTreeMap::<&str, &str>::new(), BTreeMap::<(usize, usize), &str>::new());
+        for x in last.into_iter().flatten() {
+            let key = x.mock.strip_prefix('X').is_some_and(|n| n.len() >= 4 && n.bytes().all(|b| b.is_ascii_digit()));
+            // Until the file is saved again nobody knows what will stand there.
+            if case.masked.is_none() && r.keyed.contains(&hide::identity(x.kind, &x.original)) != key {
+                continue;
+            }
+            if case.masked.is_some() {
+                places.insert((x.paragraph, x.range.start), &x.mock);
+            }
+            mocks.entry(&x.original).or_insert(&x.mock);
         }
         let mut paragraphs = Vec::new();
         for (i, p) in ps.iter().enumerate() {
@@ -928,7 +1203,14 @@ impl Desk {
                     let text = &p.text[range.clone()];
                     match mark {
                         None => json!({ "text": text }),
-                        Some((kind, false)) => json!({"text": text, "from": utf16(&p.text, range.start), "kind": kind}),
+                        Some((kind, false)) => {
+                            let mut piece = json!({"text": text, "from": utf16(&p.text, range.start), "kind": kind});
+                            let stand_in = places.get(&(i, range.start)).or_else(|| mocks.get(text));
+                            if let Some(mock) = stand_in {
+                                piece["mock"] = json!(mock);
+                            }
+                            piece
+                        }
                         Some((kind, true)) => {
                             json!({"text": text, "from": utf16(&p.text, range.start), "kind": kind, "open": true})
                         }
@@ -942,6 +1224,9 @@ impl Desk {
             if !p.codes().is_empty() {
                 line["fixed"] = json!(true);
             }
+            if r.fresh.contains(&i) {
+                line["fresh"] = json!(true);
+            }
             if !pictures.is_empty() {
                 line["pictures"] = json!(pictures);
             }
@@ -951,11 +1236,20 @@ impl Desk {
             paragraphs.push(line);
         }
         let undo = lock(&self.shared.history).iter().any(|(h, _)| h == id);
-        json!({
-            "id": id, "title": case.title, "paragraphs": paragraphs, "undo": undo,
-            "doubts": r.doubts.len(), "unchecked": !r.unchecked.is_empty(), "seen": case.seen, "kinds": kinds(ps, r),
-            "looks": case.looks.iter().map(|(page, _)| page).collect::<Vec<_>>(),
-        })
+        let mut view = drawn(case, package, ps)?;
+        merge(
+            &mut view,
+            json!({
+                "id": id, "paragraphs": paragraphs, "undo": undo, "fresh": r.fresh.len(),
+                "sent": case.masked,
+            // A file for the translator was saved and does not hold the last changes.
+            "old": case.masked.is_none() && !(case.earlier.is_empty() && case.frozen.is_empty()),
+                "doubts": r.doubts.len(), "unchecked": !r.unchecked.is_empty(), "seen": case.seen, "kinds": kinds(ps, r),
+                "looks": case.looks.iter().map(|(page, _)| page).collect::<Vec<_>>(),
+                "starts": case.looks.iter().map(|(_, at)| at).collect::<Vec<_>>(),
+            }),
+        );
+        Ok(view)
     }
 
     fn change(&self, id: &str, edit: impl FnOnce(&[Paragraph], &mut Review)) -> Answer {
@@ -972,9 +1266,9 @@ impl Desk {
         if case.review != before {
             self.unsave(id, &mut case);
             self.update(id, &case)?;
-            lock(&self.shared.history).push((id.to_string(), Step { review: before, text: None }));
+            lock(&self.shared.history).push((id.to_string(), Step { review: before, text: None, shape: None }));
         }
-        Ok(self.view(id, &case, &package, &ps))
+        self.view(id, &case, &package, &ps)
     }
 
     /// Hides or opens a whole kind of data, here and in the documents to come.
@@ -1005,6 +1299,9 @@ impl Desk {
     }
 
     fn undo(&self, id: &str) -> Answer {
+        if self.case(id)?.unread.is_some_and(|u| u.compare.is_some()) {
+            return self.compare_step(id, false);
+        }
         let _guard = lock(&self.shared.edit);
         let last = lock(&self.shared.history).iter().rfind(|(h, _)| h == id).map(|(_, step)| step.clone());
         if let Some(step) = last {
@@ -1027,6 +1324,14 @@ impl Desk {
                 }
                 case.reading = reading(&ps);
             }
+            if let Some(shape) = step.shape {
+                freeze(&mut case);
+                let rest = case.patches.len().checked_sub(shape.patches).ok_or(texts::GONE)?;
+                case.patches.truncate(rest);
+                thaw(&mut case);
+                case.looks = shape.looks;
+                case.reading = reading(&self.package(id, &case, &case.patches)?.paragraphs().map_err(not_word)?);
+            }
             case.review = step.review;
             self.update(id, &case)?;
             // Only now: a step that was not saved can be tried again.
@@ -1047,6 +1352,7 @@ impl Desk {
         case.masked = None;
         case.replace(vec![]);
         case.returned = false;
+        (case.hand, case.back) = (Hand::default(), Back::default());
         // The file itself is still where the person took it from.
         let _ = self.vault.drop_parts(id, |n| n == TRANSLATION);
     }
@@ -1057,45 +1363,36 @@ impl Desk {
         let mut case = self.case(id)?;
         let (mut package, ps) = self.document(id, &case)?;
         let p = ps.get(paragraph).ok_or(texts::GONE)?;
-        if !p.codes().is_empty() || p.text.is_empty() {
-            return Err(texts::NOT_EDITED.into());
-        }
-        let hunks = edit::difference(&p.text, text).ok_or(texts::LINES_CHANGED)?;
-        if hunks.is_empty() {
-            return Ok(self.view(id, &case, &package, &ps));
-        }
+        let Some(Rewritten { hunks, wanted, ps: now, patch: change }) = rewrite(&mut package, &ps, paragraph, text)?
+        else {
+            return if case.unread.is_some() { self.compare(id) } else { self.view(id, &case, &package, &ps) };
+        };
         let before = case.review.clone();
         self.unsave(id, &mut case);
-        let old = package.part_str(&p.part).map_err(|_| texts::NOT_EDITED.to_string())?.to_string();
-        let change = ParagraphEdit { paragraph, replacements: edit::writable(&p.text, &hunks) };
-        package.replace_exactly(&ps, &[change]).map_err(|_| texts::NOT_EDITED.to_string())?;
-        let now = package.paragraphs().map_err(|_| texts::NOT_EDITED.to_string())?;
-        // Exactly this paragraph got exactly this text, and nothing else has moved.
-        let wanted = crate::xml::splice(&p.text, hunks.clone());
-        if now.len() != ps.len()
-            || now
-                .iter()
-                .zip(&ps)
-                .enumerate()
-                .any(|(i, (n, o))| n.text != *if i == paragraph { &wanted } else { &o.text })
-        {
-            return Err(texts::NOT_EDITED.into());
-        }
         let mut sent = Vec::new();
         case.carry(|list| {
             let after = carry(list, paragraph, &hunks, &wanted);
             sent.push((list.clone(), after.clone()));
             after
         });
-        let new = package.part_str(&p.part).map_err(|_| texts::NOT_EDITED.to_string())?;
-        case.patches.push(patch(&p.part, &old, new));
+        case.patches.push(change.clone());
         case.reading = reading(&now);
         follow(&mut case.review, paragraph, &hunks, &p.text, &now);
+        if let Some(c) = case.unread.as_mut().and_then(|u| u.compare.as_mut()) {
+            let page = c.page;
+            c.good.remove(&page);
+            let known = known(&case);
+            let step = Change { page, patches: vec![change], words: true, before: known.clone(), after: known };
+            case.trail.done.push(step);
+            case.trail.undone.clear();
+            self.update(id, &case)?;
+            return self.compare(id);
+        }
         self.update(id, &case)?;
         let back = edit::inverse(&p.text, &hunks);
-        let step = Step { review: before, text: Some(Correction { paragraph, back, sent }) };
+        let step = Step { review: before, text: Some(Correction { paragraph, back, sent }), shape: None };
         lock(&self.shared.history).push((id.to_string(), step));
-        Ok(self.view(id, &case, &package, &now))
+        self.view(id, &case, &package, &now)
     }
 
     /// A picture inside the document, small.
@@ -1116,18 +1413,27 @@ impl Desk {
     fn save(&self, id: &str, anyway: bool) -> Answer {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
+        if case.unread.is_some() {
+            return Err(texts::NOT_READ.into());
+        }
         if !case.review.unchecked.is_empty() {
             return Err(texts::UNCHECKED_LEFT.into());
         }
         if !case.review.doubts.is_empty() {
             return Err(texts::DOUBTS_LEFT.into());
         }
-        let (package, ps) = self.document(id, &case)?;
+        if !case.review.fresh.is_empty() {
+            return self.seek(id);
+        }
+        self.document(id, &case)?;
+        // The same texts as in the document; only their places in the file differ, as the marks are gone.
+        let package = self.leaving(id, &case, &case.patches)?;
+        let ps = package.paragraphs().map_err(|_| texts::GONE.to_string())?;
         let seed = u64::from_str_radix(id, 16).unwrap_or(0);
         // What the person has left visible is not hidden, and it is not a secret to look for either.
         let findings = chosen(&ps, &case.review);
-        let mut h = hide::hide_allowing(&package, &ps, &findings, seed, &case.review.allowed)
-            .map_err(|_| texts::NOT_HIDDEN.to_string())?;
+        let left = (&case.review.allowed, &case.review.keyed);
+        let mut h = hide::hide_with(&package, &ps, &findings, seed, left).map_err(|_| texts::NOT_HIDDEN.to_string())?;
         // There is nothing to ask when a mock itself looks like real data: other mocks help.
         for n in 1..=OTHER_MOCKS {
             if h.leaks.iter().all(|i| *i == usize::MAX)
@@ -1135,7 +1441,7 @@ impl Desk {
             {
                 break;
             }
-            h = hide::hide_allowing(&package, &ps, &findings, seed.wrapping_add(n), &case.review.allowed)
+            h = hide::hide_with(&package, &ps, &findings, seed.wrapping_add(n), left)
                 .map_err(|_| texts::NOT_HIDDEN.to_string())?;
         }
         if !h.leaks.is_empty() {
@@ -1277,27 +1583,15 @@ impl Desk {
         let tell = |percent| self.shared.finished.store(percent, Ordering::Relaxed);
         tell(0);
         let mut case = self.case(id)?;
-        let data = self.vault.get(id, TRANSLATION).map_err(|_| texts::PICK_AGAIN.to_string())?;
-        let sent = Package::read(&data).map_err(not_word)?;
-        let (package, ps) = match &case.base {
-            None => self.document(id, &case)?,
-            // The file was sent before a correction that does not fit it: it comes back to the text it was made from.
-            Some(patches) => {
-                let package = self.package(id, &case, patches)?;
-                let ps = package.paragraphs().map_err(|_| texts::GONE.to_string())?;
-                if !in_place(&case.replacements, &ps) {
-                    return Err(texts::OTHER_VERSION.into());
-                }
-                (package, ps)
-            }
-        };
+        let pair = self.pair(id, &case)?;
+        let (package, ps, sent) = (&pair.package, &pair.ps, &pair.sent);
         let (to, list) = case.spellings.clone().ok_or(texts::GONE)?;
         if case.replacements.is_empty() {
             return Err(texts::REVIEW_CHANGED.into());
         }
-        let source = Source { package: &package, paragraphs: &ps, replacements: &case.replacements, lang: case.lang };
-        let r =
-            restore::restore_telling(&source, &sent, to, &list, &tell).map_err(|_| texts::NOT_RESTORED.to_string())?;
+        let source = Source { package, paragraphs: ps, replacements: &case.replacements, lang: case.lang };
+        let r = restore::restore_pinned(&source, sent, to, &list, &tell, &case.hand.places, case.back.reshaped())
+            .map_err(|_| texts::NOT_RESTORED.to_string())?;
         let places = |of: &[usize]| -> Vec<Value> {
             of.iter()
             .map(|i| {
@@ -1309,8 +1603,13 @@ impl Desk {
         };
         let mut answer = json!({"path": null, "missing": places(&r.missing), "guessed": places(&r.guessed), "real": places(&r.real), "leftovers": r.leftovers, "untranslated": r.untranslated, "added": r.added, "frame": r.mode == Mode::Frame, "count": case.replacements.len()});
         // Invented data may still stand in the text, and in a finished translation it looks like real data.
-        if !seen && !(r.missing.is_empty() && r.leftovers.is_empty()) {
-            return Ok(answer);
+        // Rows that nobody has looked at do not forbid saving, but the person hears of them once.
+        if !seen {
+            let table = self.table(id, &case, &pair)?;
+            if table["can_save"] != true || table["counts"]["check"] != 0 {
+                answer["returning"] = table;
+                return Ok(answer);
+            }
         }
         let path = {
             let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
@@ -1341,6 +1640,385 @@ fn corrected(vault: &Vault, id: &str, case: &Case, patches: &[Patch]) -> Result<
     let mut package = patched(&data, patches)?;
     package.apart = !case.combs;
     Ok(package)
+}
+
+/// The removed things that have their mark in this text, in the order of their places, and with them those that lie in
+/// one of them.
+fn waiting(package: &Package, gone: &[Gone]) -> (Vec<Gone>, Vec<Gone>) {
+    let find = |part: &str, text: &str| -> Vec<Gone> {
+        let list = shape::removed(text);
+        list.iter().filter_map(|id| gone.iter().find(|g| g.id == *id && g.part == part)).cloned().collect()
+    };
+    let parts = package.entries.iter().map(|e| e.name.as_str()).filter(|n| is_page_part(n));
+    let here: Vec<Gone> =
+        parts.flat_map(|n| package.part_str(n).map(|text| find(n, text)).unwrap_or_default()).collect();
+    let mut all = here.clone();
+    let mut at = 0;
+    while let Some(g) = all.get(at) {
+        let inside = find(&g.part, &g.xml);
+        all.extend(inside.into_iter().filter(|g| !here.contains(g)));
+        at += 1;
+    }
+    (here, all)
+}
+
+/// Marks in the text where the lines for the stamps would go: after the row that a stamp lies on. Says which of the
+/// stamps have corners: a round one is about as wide as it is high.
+fn mark_stamps(package: &mut Package, pages: &[pdf::Page], origins: &[Origin], stamps: &[LeftOut]) -> BTreeSet<usize> {
+    let mut corners = BTreeSet::new();
+    let Ok(ps) = package.paragraphs() else { return corners };
+    let (Some(main), Ok(numbers)) = (ps.first().map(|p| p.part.clone()), places(package)) else { return corners };
+    let mut list = Vec::new();
+    for (k, s) in stamps.iter().enumerate().filter(|(_, s)| s.kind == Left::Stamp) {
+        let Some((n, page)) = s.page.checked_sub(1).and_then(|n| Some((n, pages.get(n)?))) else { continue };
+        let own = || (0..ps.len()).filter(|&i| origins.get(i).and_then(|o| o.pages).is_some_and(|p| p.1 == n));
+        let mut after = own().next_back();
+        if let Some([left, top, right, bottom]) = s.place {
+            let middle = (top + bottom) / 2.0 * page.height;
+            // The lowest row that begins above the middle of the stamp; of equal ones the last.
+            let above = own().filter_map(|i| Some((i, origins[i].at?))).filter(|(_, at)| f32::from(at[1]) <= middle);
+            after = above.max_by_key(|(i, at)| (at[1], *i)).map(|(i, _)| i).or_else(|| own().next()).or(after);
+            if (right - left) * page.width > 1.4 * (bottom - top) * page.height {
+                corners.insert(k);
+            }
+        }
+        list.extend(after.and_then(|i| numbers[i]).map(|place| (k, place)));
+    }
+    // Without the marks the stamps can still be written in by hand.
+    if let Ok(text) = package.part_str(&main).map_err(|_| ShapeError::Gone).and_then(|x| shape::mark_stamps(x, &list)) {
+        package.set(&main, text.into_bytes());
+    }
+    corners
+}
+
+/// A document as it leaves the program: without the marks of what the person has removed and without its pictures.
+/// `first` is the document as it was stored.
+fn without_marks(
+    mut package: Package,
+    gone: &[Gone],
+    first: impl FnOnce() -> Result<Package, String>,
+) -> Result<Package, String> {
+    let refused = |_| texts::NOT_SAVED.to_string();
+    let mut before = first()?;
+    let names: Vec<String> = package.entries.iter().map(|e| e.name.clone()).filter(|n| is_page_part(n)).collect();
+    if names.iter().all(|n| package.get(n) == before.get(n) && !package.part_str(n).is_ok_and(shape::is_marked)) {
+        return Ok(package);
+    }
+    // Removed before the search: the stored text does not use these pictures any more.
+    for g in gone {
+        let text = format!("{}{}", before.part_str(&g.part).map_err(refused)?, g.xml);
+        before.set(&g.part, text.into_bytes());
+    }
+    for name in names {
+        let text = package.part_str(&name).map_err(refused)?;
+        if shape::is_marked(text) {
+            let text = shape::cleaned(text);
+            package.set(&name, text.into_bytes());
+        }
+    }
+    sanitize::drop_deleted(&mut package, &before).map_err(refused)?;
+    Ok(package)
+}
+
+/// Another text of one paragraph.
+struct Rewritten {
+    hunks: Vec<Hunk>,
+    wanted: String,
+    ps: Vec<Paragraph>,
+    patch: Patch,
+}
+
+/// Writes the text into the paragraph. Nothing if it is the same text.
+fn rewrite(package: &mut Package, ps: &[Paragraph], paragraph: usize, text: &str) -> Result<Option<Rewritten>, String> {
+    let refused = |_| texts::NOT_EDITED.to_string();
+    let p = ps.get(paragraph).ok_or(texts::GONE)?;
+    if !p.codes().is_empty() || p.text.is_empty() {
+        return Err(texts::NOT_EDITED.into());
+    }
+    let hunks = edit::difference(&p.text, text).ok_or(texts::LINES_CHANGED)?;
+    if hunks.is_empty() {
+        return Ok(None);
+    }
+    let old = package.part_str(&p.part).map_err(refused)?.to_string();
+    let change = ParagraphEdit { paragraph, replacements: edit::writable(&p.text, &hunks) };
+    package.replace_exactly(ps, &[change]).map_err(refused)?;
+    let now = package.paragraphs().map_err(refused)?;
+    // Exactly this paragraph got exactly this text, and nothing else has moved.
+    let wanted = crate::xml::splice(&p.text, hunks.clone());
+    let same =
+        |(i, (n, o)): (usize, (&Paragraph, &Paragraph))| n.text == *if i == paragraph { &wanted } else { &o.text };
+    if now.len() != ps.len() || !now.iter().zip(ps).enumerate().all(same) {
+        return Err(texts::NOT_EDITED.into());
+    }
+    let patch = patch(&p.part, &old, package.part_str(&p.part).map_err(refused)?);
+    Ok(Some(Rewritten { hunks, wanted, ps: now, patch }))
+}
+
+/// Tells one state of the pages from another: the numbers of the things in it are good for this one only.
+fn state(package: &Package) -> String {
+    let parts = package.entries.iter().filter(|e| is_page_part(&e.name));
+    print(&parts.flat_map(|e| e.data.iter().copied().chain([0xff])).collect::<Vec<u8>>())
+}
+
+/// The number of every paragraph in its part. Text outside paragraphs has none.
+fn places(package: &Package) -> Result<Vec<Option<usize>>, String> {
+    let gone = |_| texts::GONE.to_string();
+    let mut known: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (p, place) in package.placed_paragraphs().map_err(gone)? {
+        if !known.contains_key(&p.part) {
+            known.insert(p.part.clone(), shape::lines(package.part_str(&p.part).map_err(gone)?));
+        }
+        let here = (!place.whole.is_empty()).then_some(place.whole.start);
+        out.push(here.and_then(|at| known.get(&p.part)?.binary_search(&at).ok()));
+    }
+    Ok(out)
+}
+
+/// Everything the window needs to draw the document page by page. Pictures are asked for one by one.
+fn drawn(case: &Case, package: &Package, ps: &[Paragraph]) -> Answer {
+    sheets(package, ps, &case.gone, case.own.is_some() || !is_paper(&case.title), &case.title)
+}
+
+fn sheets(package: &Package, ps: &[Paragraph], gone: &[Gone], styled: bool, title: &str) -> Answer {
+    let mut parts = serde_json::Map::new();
+    for name in package.entries.iter().map(|e| e.name.as_str()).filter(|n| {
+        // What Word saves relies on its styles and lists; what the program makes says everything in its place.
+        is_page_part(n) || styled && ["word/styles.xml", "word/numbering.xml"].contains(n)
+    }) {
+        parts.insert(name.to_string(), json!(package.part_str(name).map_err(|_| texts::GONE.to_string())?));
+    }
+    let mut lines = Vec::new();
+    for (i, (p, place)) in ps.iter().zip(places(package)?).enumerate() {
+        // The number of the paragraph in its part: the window counts them in the same order.
+        lines.push(json!({"i": i, "part": p.part, "n": place, "text": p.text, "fixed": !p.codes().is_empty()}));
+    }
+    let gone = waiting(package, gone).0;
+    let gone: Vec<Value> = gone
+        .iter()
+        .map(|g| json!({"id": g.id, "part": g.part, "kind": g.kind, "away": g.away, "xml": g.xml}))
+        .collect();
+    Ok(json!({"title": title, "parts": parts, "lines": lines, "state": state(package), "gone": gone}))
+}
+
+/// Adds the fields of one answer to another.
+fn merge(view: &mut Value, more: Value) {
+    if let (Some(view), Value::Object(more)) = (view.as_object_mut(), more) {
+        view.extend(more);
+    }
+}
+
+fn known(case: &Case) -> Known {
+    let starts = case.unread.as_ref().and_then(|u| u.compare.as_ref()).map(|c| c.starts.clone());
+    Known { unchecked: case.review.unchecked.clone(), starts: starts.unwrap_or_default(), looks: case.looks.clone() }
+}
+
+/// The document has changed on this page, and this is known about its paragraphs now.
+fn learn(case: &mut Case, known: Known, page: usize, ps: &[Paragraph]) {
+    case.review =
+        Review { findings: vec![vec![]; ps.len()], unchecked: known.unchecked, ..std::mem::take(&mut case.review) };
+    case.looks = known.looks;
+    case.reading = reading(ps);
+    if let Some(c) = case.unread.as_mut().and_then(|u| u.compare.as_mut()) {
+        (c.starts, c.page, c.agreed) = (known.starts, page, false);
+        c.good.remove(&page);
+    }
+}
+
+/// What the window asks to do with the things of the document.
+enum Asked {
+    Do(Act),
+    Back(Vec<usize>),
+    /// Lines for stamps of the original that are not in the document, with their words, and the way back.
+    Stamps(Vec<(usize, String)>),
+    NoStamps(Vec<usize>),
+}
+
+/// What came of a change of the pages.
+struct Reshaped {
+    patches: Vec<Patch>,
+    /// The paragraph from which each one comes.
+    from: Vec<Option<usize>>,
+    ps: Vec<Paragraph>,
+    starts: Vec<usize>,
+    gone: Vec<Gone>,
+    items: Vec<Item>,
+}
+
+/// Removes, moves, adds or brings back things of a document. `starts` are the paragraphs where its pages begin.
+fn reshape(
+    package: &mut Package,
+    old: &[Paragraph],
+    act: &Asked,
+    (items, back): (&[Item], &[&Gone]),
+    starts: &[usize],
+) -> Result<Reshaped, String> {
+    let refused = |_| texts::SHAPE_REFUSED.to_string();
+    let (was, main) = (places(package)?, old.first().map(|p| p.part.clone()).unwrap_or_default());
+    let number = |i: &usize| was.get(*i).copied().flatten().unwrap_or(usize::MAX);
+    let parts: BTreeSet<String> =
+        items.iter().map(|i| i.part.clone()).chain(back.iter().map(|g| g.part.clone())).collect();
+    let parts = if parts.is_empty() { BTreeSet::from([main.clone()]) } else { parts };
+    let texts_of = |package: &Package| -> Result<Vec<String>, String> {
+        parts.iter().map(|p| Ok(package.part_str(p).map_err(refused)?.to_string())).collect()
+    };
+    let xml = texts_of(package)?;
+    let numbers: Vec<usize> = starts.iter().map(number).collect();
+    let done = match &act {
+        Asked::Do(act) => shape::change(package, &main, items, act, &numbers),
+        Asked::Back(_) => shape::restore(package, &main, back, &numbers),
+        Asked::Stamps(list) => shape::write_stamps(package, &main, list, &numbers),
+        Asked::NoStamps(list) => shape::clear_stamps(package, &main, list, &numbers),
+    }
+    .map_err(|e| match e {
+        ShapeError::Gone => texts::SHAPE_STALE,
+        ShapeError::Refused => texts::SHAPE_REFUSED,
+        ShapeError::Edge => texts::SHAPE_EDGE,
+        ShapeError::Joined => texts::SHAPE_JOINED,
+    })?;
+    let new = package.paragraphs().map_err(refused)?;
+    if new.iter().all(|p| p.text.trim().is_empty()) {
+        return Err(texts::SHAPE_EMPTY.into());
+    }
+    let now = places(package)?;
+    let index: BTreeMap<(&str, usize), usize> =
+        old.iter().zip(&was).enumerate().filter_map(|(i, (p, n))| Some(((p.part.as_str(), (*n)?), i))).collect();
+    let from: Vec<Option<usize>> = new
+        .iter()
+        .zip(&now)
+        .map(|(p, n)| {
+            let n = (*n)?;
+            let n = done.from.get(&p.part).map_or(Some(n), |list| list.get(n).copied().flatten())?;
+            index.get(&(p.part.as_str(), n)).copied()
+        })
+        .collect();
+    // No word may change in any paragraph; one that had to stay for its page may only be empty.
+    let same =
+        |(p, from): (&Paragraph, &Option<usize>)| from.is_none_or(|o| p.text == old[o].text || p.text.is_empty());
+    if !new.iter().zip(&from).all(same) {
+        return Err(texts::SHAPE_REFUSED.into());
+    }
+    let place = |n: usize| new.iter().zip(&now).position(|(p, k)| p.part == main && *k == Some(n)).unwrap_or(new.len());
+    let starts: Vec<usize> = done.starts.iter().map(|&n| place(n)).collect();
+    let patches: Vec<Patch> = parts
+        .iter()
+        .zip(xml.iter().zip(&texts_of(package)?))
+        .filter(|(_, (old, new))| old != new)
+        .map(|(part, (old, new))| patch(part, old, new))
+        .collect();
+    Ok(Reshaped { patches, from, ps: new, starts, gone: done.gone, items: done.items })
+}
+
+impl Asked {
+    fn items(&self, args: &Value) -> Result<Vec<Item>, String> {
+        match self {
+            Self::Do(_) => serde_json::from_value(args["items"].clone()).map_err(|_| texts::UNKNOWN_COMMAND.into()),
+            _ => Ok(vec![]),
+        }
+    }
+
+    fn back<'a>(&self, gone: &'a [Gone]) -> Vec<&'a Gone> {
+        match self {
+            Self::Back(ids) => gone.iter().filter(|g| ids.contains(&g.id)).collect(),
+            _ => vec![],
+        }
+    }
+}
+
+/// What the line for each stamp says, in the language of the document, and what is there now.
+fn stamp_lines(case: &Case, package: &Package) -> Vec<(usize, String, &'static str)> {
+    let Some(c) = case.unread.as_ref().and_then(|u| u.compare.as_ref()) else { return vec![] };
+    let ps = package.paragraphs().unwrap_or_default();
+    let Some(Ok(text)) = ps.first().map(|p| package.part_str(&p.part)) else { return vec![] };
+    let lang = Lang::detect(&ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"));
+    let (without, lines) = shape::stamps(text);
+    let say = |k: usize| named::stamp(c.corners.contains(&k), lang);
+    let without = without.into_iter().map(|k| (k, say(k), "out"));
+    let lines = lines.into_iter().map(|(k, words)| (k, say(k), if words == say(k) { "in" } else { "own" }));
+    without.chain(lines).collect()
+}
+
+/// `first`: the number for the next removed thing.
+fn asked(args: &Value, case: &Case, package: &Package, first: usize) -> Result<Asked, String> {
+    let one = args["stamp"].as_u64().and_then(|n| usize::try_from(n).ok());
+    let stamps = |states: &[&str]| {
+        let all = stamp_lines(case, package).into_iter();
+        all.filter(|(k, _, state)| states.contains(state) && one.is_none_or(|o| o == *k)).collect::<Vec<_>>()
+    };
+    let points = |k: &str| args[k].as_f64().filter(|v| v.is_finite()).unwrap_or_default() as f32;
+    Ok(Asked::Do(match args["act"].as_str().unwrap_or_default() {
+        "delete" => Act::Delete { first },
+        "back" => {
+            let ids = serde_json::from_value(args["ids"].clone()).map_err(|_| texts::UNKNOWN_COMMAND)?;
+            return Ok(Asked::Back(ids));
+        }
+        "stamps" => return Ok(Asked::Stamps(stamps(&["out"]).into_iter().map(|(k, words, _)| (k, words)).collect())),
+        // A line that the person has corrected goes only when they have said so.
+        "no_stamps" => {
+            let states: &[&str] = if args["all"] == true { &["in", "own"] } else { &["in"] };
+            return Ok(Asked::NoStamps(stamps(states).into_iter().map(|(k, ..)| k).collect()));
+        }
+        "up" => Act::Up,
+        "down" => Act::Down,
+        "move" => Act::Move { dx: points("dx"), dy: points("dy") },
+        "add" => Act::Add {
+            text: args["text"].as_str().unwrap_or_default().to_string(),
+            at: args["x"].is_number().then(|| [points("x"), points("y"), points("width")]),
+        },
+        _ => return Err(texts::UNKNOWN_COMMAND.into()),
+    }))
+}
+
+/// Ranges of paragraphs after a change. `from`: the paragraph from which each one comes.
+fn moved(ranges: &[Range<usize>], from: &[Option<usize>], new: &[Paragraph]) -> Vec<Range<usize>> {
+    let inside =
+        |i: usize| !new[i].text.trim().is_empty() && from[i].is_some_and(|o| ranges.iter().any(|u| u.contains(&o)));
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for i in (0..new.len()).filter(|&i| inside(i)) {
+        match out.last_mut() {
+            Some(last) if last.end == i => last.end += 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+/// The marks go with their paragraphs. A new paragraph, or one that has come back, is looked through at once by the
+/// rules and by what is hidden elsewhere, and by the model before the file is saved.
+fn follow_shape(r: &mut Review, from: &[Option<usize>], new: &[Paragraph]) {
+    let old = std::mem::take(&mut r.findings);
+    let whole = |i: usize| from[i].filter(|_| !new[i].text.is_empty());
+    r.findings = (0..new.len()).map(|i| whole(i).map_or(vec![], |o| old[o].clone())).collect();
+    let to: BTreeMap<usize, usize> = (0..new.len()).filter_map(|i| Some((whole(i)?, i))).collect();
+    for places in [&mut r.doubts, &mut r.warned] {
+        *places = std::mem::take(places).into_iter().filter_map(|(o, d)| Some((*to.get(&o)?, d))).collect();
+        places.sort_by_key(|(i, d)| (*i, d.start));
+    }
+    r.unchecked = moved(&r.unchecked, from, new);
+    r.fresh = r.fresh.iter().filter_map(|o| to.get(o).copied()).collect();
+    for i in (0..new.len()).filter(|&i| from[i].is_none() && !new[i].text.trim().is_empty()) {
+        seek(r, i, std::slice::from_ref(&(0..new[i].text.len())), new);
+        r.fresh.insert(i);
+    }
+}
+
+/// Files sent before the text changes in a way that their places cannot follow keep the text of their time.
+fn freeze(case: &mut Case) {
+    let patches = case.patches.clone();
+    case.frozen.extend(std::mem::take(&mut case.earlier).into_iter().map(|list| (list, patches.clone())));
+}
+
+/// Files made of exactly the text that is there now fit it again.
+fn thaw(case: &mut Case) {
+    let (now, other) = std::mem::take(&mut case.frozen).into_iter().partition(|(_, p)| *p == case.patches);
+    case.frozen = other;
+    let now: Vec<(Vec<Replacement>, Vec<Patch>)> = now;
+    case.earlier.extend(now.into_iter().map(|(list, _)| list));
+}
+
+/// Whether more than words has changed: this cannot be repeated when a page is read again.
+fn reshaped(trail: &Trail) -> bool {
+    trail.done.iter().any(|c| !c.words)
 }
 
 fn guarded(work: impl FnOnce() -> Answer) -> Answer {
@@ -1428,15 +2106,15 @@ fn clear_out(vault: &Vault, id: &str, case: &Case) {
     {
         let _ = std::fs::remove_dir_all(folder);
     }
-    let own = case.own.as_deref();
-    let _ = vault.drop_parts(id, |n| {
-        n.starts_with(OWN) && Some(n) != own || n == DOCUMENT && own.is_some() && case.first.is_none()
-    });
+    let needed = case.needed();
+    let _ =
+        vault.drop_parts(id, |n| (n.starts_with(OWN) || n == DOCUMENT || n.starts_with(SECOND)) && !needed.contains(n));
 }
 
 /// The case first: it must never promise a file that is gone.
 fn lighten(vault: &Vault, id: &str, case: &mut Case, whole: bool) {
     case.looks.clear();
+    case.gone.clear();
     case.light = whole;
     if vault.update(id, case).is_ok() {
         let _ = vault.drop_parts(id, |n| n.starts_with(LOOK) || whole);
@@ -1604,6 +2282,16 @@ fn kinds(ps: &[Paragraph], r: &Review) -> Vec<Value> {
 }
 
 /// A piece of a paragraph; the mark is the kind and whether it stays visible.
+/// A key in place of made-up words for this value, or made-up words again.
+fn other(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize) {
+    let Some(text) = ps.get(paragraph).map(|p| &p.text) else { return };
+    let Some(f) = r.findings[paragraph].iter().find(|f| utf16(text, f.range.start) == from) else { return };
+    let name = hide::identity(f.kind, &text[f.range.clone()]);
+    if !r.keyed.remove(&name) {
+        r.keyed.insert(name);
+    }
+}
+
 type Piece = (Range<usize>, Option<(&'static str, bool)>);
 
 /// Cuts a paragraph into plain and marked pieces. A question comes before a mark that hides nothing.
@@ -1690,6 +2378,10 @@ fn follow(r: &mut Review, paragraph: usize, hunks: &[Hunk], old: &str, ps: &[Par
         if !solid(&range) {
             continue;
         }
+        // The space beside a word that was taken away is not a part of the value.
+        let (start, value) = (range.start, &text[range]);
+        let lead = value.len() - value.trim_start().len();
+        let range = start + lead..start + lead + value.trim().len();
         if r.by_hand.contains(&old[f.range.clone()].to_lowercase()) {
             by_hand.push(text[range.clone()].to_lowercase());
         }
@@ -1702,7 +2394,23 @@ fn follow(r: &mut Review, paragraph: usize, hunks: &[Hunk], old: &str, ps: &[Par
         }
     }
     r.by_hand.extend(by_hand);
+    r.findings[paragraph] = list;
     let fresh: Vec<Range<usize>> = edit::inverse(old, hunks).into_iter().map(|(at, _)| at).collect();
+    seek(r, paragraph, &fresh, ps);
+    r.fresh.insert(paragraph);
+    for places in [&mut r.doubts, &mut r.warned] {
+        for (_, d) in places.iter_mut().filter(|(i, _)| *i == paragraph) {
+            *d = edit::moved(d, hunks);
+        }
+        places.retain(|(i, d)| *i != paragraph || solid(d));
+        places.dedup();
+    }
+}
+
+/// Looks through new words of a paragraph: by the rules, and for what is hidden elsewhere.
+fn seek(r: &mut Review, paragraph: usize, fresh: &[Range<usize>], ps: &[Paragraph]) {
+    let text = &ps[paragraph].text;
+    let mut list = std::mem::take(&mut r.findings[paragraph]);
     let mut add = |f: Finding| {
         let touched = fresh.iter().any(|x| overlaps(x, &f.range));
         if touched && !list.iter().any(|x| overlaps(&x.range, &f.range)) {
@@ -1721,13 +2429,6 @@ fn follow(r: &mut Review, paragraph: usize, hunks: &[Hunk], old: &str, ps: &[Par
     rules::find(text).into_iter().filter(|f| !laws.iter().any(|l| overlaps(l, &f.range))).for_each(add);
     list.sort_by_key(|f| f.range.start);
     r.findings[paragraph] = list;
-    for places in [&mut r.doubts, &mut r.warned] {
-        for (_, d) in places.iter_mut().filter(|(i, _)| *i == paragraph) {
-            *d = edit::moved(d, hunks);
-        }
-        places.retain(|(i, d)| *i != paragraph || solid(d));
-        places.dedup();
-    }
 }
 
 fn unhide(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize) {
@@ -1762,6 +2463,7 @@ fn open_values(ps: &[Paragraph], r: &mut Review, values: &BTreeSet<String>) {
         list.retain(|f| !values.contains(&p.text[f.range.clone()].to_lowercase()));
     }
     r.by_hand.retain(|v| !values.contains(v));
+    r.left.extend(values.iter().cloned());
 }
 
 fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usize) {
@@ -1902,6 +2604,9 @@ fn hide_again(ps: &[Paragraph], r: &mut Review, value: &str) {
             text.char_indices().filter_map(|(from, _)| Some(from..end(from)?)).filter(|p| alone(text, p)).collect();
         for p in places {
             let hidden = r.findings[i].iter().any(|f| f.range.start <= p.start && p.end <= f.range.end);
+            // Found by the search as well: it stays hidden even if this kind of data is switched off later.
+            let same = r.findings[i].iter().filter(|f| overlaps(&f.range, &p));
+            r.by_hand.extend(same.map(|f| text[f.range.clone()].to_lowercase()).collect::<Vec<_>>());
             if !hidden || r.findings[i].iter().any(|f| overlaps(&f.range, &p) && r.open.contains(&f.kind)) {
                 mark(ps, r, i, utf16(text, p.start), utf16(text, p.end));
             }
@@ -2049,7 +2754,13 @@ struct Steady<'a> {
     lost: bool,
     /// Pages in a row that the model could not read.
     misses: usize,
+    /// When the first name was asked about.
+    names: Option<std::time::Instant>,
 }
+
+/// The rules have written every name already, so a second opinion is worth only a short wait: without a graphics card
+/// one name takes seconds.
+const NAMES: Duration = Duration::from_secs(20);
 
 /// After so many unread pages in a row the rest of the document is left for a person instead of loading the model
 /// again for every page.
@@ -2057,7 +2768,7 @@ const MISSES: usize = 3;
 
 impl<'a> Steady<'a> {
     fn new(mind: &'a mut Option<Box<dyn Mind>>, wake: &'a Wake, shared: &'a Shared) -> Self {
-        Self { mind, wake, shared, plain: false, lost: false, misses: 0 }
+        Self { mind, wake, shared, plain: false, lost: false, misses: 0, names: None }
     }
 
     fn cancelled(&self) -> bool {
@@ -2112,13 +2823,24 @@ impl Finder for Steady<'_> {
 
 impl Phrases for Steady<'_> {
     fn translate(&mut self, text: &str, from: Lang, to: Lang) -> Option<String> {
+        self.ask(|mind| mind.translate(text, from, to))
+    }
+
+    fn name(&mut self, text: &str, from: Lang, to: Lang) -> Option<String> {
+        let start = *self.names.get_or_insert_with(std::time::Instant::now);
+        if start.elapsed() > NAMES { None } else { self.ask(|mind| mind.name(text, from, to)) }
+    }
+}
+
+impl Steady<'_> {
+    fn ask(&mut self, question: impl Fn(&mut dyn Mind) -> Option<String>) -> Option<String> {
         self.shared.hold();
         for restarts in 0..3 {
             if self.cancelled() || restarts > 0 && !self.restart(restarts == 2) {
                 return None;
             }
             let Some(mind) = self.mind.as_deref_mut() else { continue };
-            let found = mind.translate(text, from, to);
+            let found = question(mind);
             if found.is_some() || mind.alive() || self.cancelled() {
                 return found;
             }
@@ -2141,11 +2863,17 @@ struct Converted {
     starts: Vec<usize>,
     /// Pages that were read poorly, counted from 1.
     poor: BTreeSet<usize>,
+    stamps: Vec<LeftOut>,
+    corners: BTreeSet<usize>,
+    languages: Option<Languages>,
 }
 
 /// Applies the corrections of the person to the stored document.
 fn patched(data: &[u8], patches: &[Patch]) -> Result<Package, String> {
-    let mut package = Package::read(data).map_err(|_| texts::GONE.to_string())?;
+    apply(Package::read(data).map_err(|_| texts::GONE.to_string())?, patches)
+}
+
+fn apply(mut package: Package, patches: &[Patch]) -> Result<Package, String> {
     for p in patches {
         let part = package.part_str(&p.part).map_err(|_| texts::OTHER_VERSION.to_string())?;
         let end = p.at.saturating_add(p.old.len());
@@ -2189,7 +2917,10 @@ fn settle(case: &mut Case, unread: &mut Unread, made: Converted, ps: &[Paragraph
     case.reading = reading(ps);
     if let Some(c) = &mut unread.compare {
         c.seen = made.looks.iter().map(|(n, _)| *n).collect();
-        (c.starts, c.poor) = (made.starts, made.poor);
+        (c.starts, c.poor, c.stamps, c.languages) = (made.starts, made.poor, made.stamps, made.languages);
+        c.corners = made.corners;
+        // From now on the case names the language itself, so the same version is found again.
+        unread.take = c.languages.as_ref().map_or(Take::Auto, |l| l.taken.map_or(Take::Both, Take::Only));
     }
     (case.seen, case.looks) = (made.seen, made.looks);
 }
@@ -2216,13 +2947,15 @@ impl Worker {
             self.job = id;
             // A failure on one document must not stop the program.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-                Job::Read(path) => self.read(&path),
-                Job::Resume(id) => self.go_on(&id),
-                Job::Turn { id, page, by } => self.turn(&id, page, by),
-                Job::Match { data, case } => self.find_case(data, case),
+                Job::Read(path, new) => self.read(&path, new),
+                Job::Resume(id) => self.go_on(&id).map(Status::Ready),
+                Job::Seek(id) => self.seek(&id).map(Status::Ready),
+                Job::Turn { id, page, by } => self.turn(&id, page, by).map(Status::Ready),
+                Job::Form { id, form, take } => self.reshape(&id, form, take).map(Status::Ready),
+                Job::Match { data, case } => self.find_case(data, case).map(Status::Ready),
             }));
             let status = match result {
-                Ok(Ok(id)) => Status::Ready(id),
+                Ok(Ok(status)) => status,
                 Ok(Err(message)) => Status::Failed(message),
                 Err(_) => Status::Failed(texts::CRASHED.into()),
             };
@@ -2262,14 +2995,18 @@ impl Worker {
         Ok(())
     }
 
-    fn read(&mut self, path: &Path) -> Result<String, String> {
+    fn read(&mut self, path: &Path, new: bool) -> Result<Status, String> {
         let data = source(path)?;
+        if !new && let Some(status) = self.translation(path, &data)? {
+            return Ok(status);
+        }
         // Better now than after a long reading. The file and what is made of it lie side by side for a while.
         let size = data.len().saturating_mul(2);
         guard::disk(&self.shared.data, size).map_err(|_| texts::NO_DISK.to_string())?;
         self.vault.room(size).map_err(|e| unsaved(&e))?;
         let title = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let unread = Unread { print: print(&data), ..Unread::default() };
+        let form = lock(&self.shared.settings).form.unwrap_or_default();
+        let unread = Unread { print: print(&data), form, ..Unread::default() };
         // The same file again: go on instead of beginning anew.
         let mut known = self
             .vault
@@ -2278,13 +3015,35 @@ impl Worker {
             .into_iter()
             .filter(|(_, c)| c.title == title && c.unread.as_ref().is_some_and(|u| u.print == unread.print));
         if let Some((id, _)) = known.next() {
-            return self.go_on(&id);
+            return self.go_on(&id).map(Status::Ready);
         }
         let mut case = Case::new(title, Lang::Ru);
         case.unread = Some(unread);
         let id = self.vault.add(&case, &data).map_err(|_| texts::NOT_SAVED.to_string())?;
         drop(data);
-        self.go_on(&id)
+        self.go_on(&id).map(Status::Ready)
+    }
+
+    /// Whether the opened file is a translation that has come back. Nothing for a new document.
+    fn translation(&mut self, path: &Path, data: &[u8]) -> Result<Option<Status>, String> {
+        /// With fewer hidden values than this a new document may hold them all by chance.
+        const SURE: usize = 3;
+        let cases = self.vault.list().map_err(|_| texts::GONE.to_string())?;
+        let begun = |c: &Case| c.unread.as_ref().is_some_and(|u| u.print == print(data));
+        if cases.iter().any(|(_, c)| begun(c)) {
+            return Ok(None);
+        }
+        let sent = Package::read(data).map_err(not_word)?;
+        let Some((id, fitting)) = self.belongs(&sent, None)? else {
+            let awaited = cases.iter().any(|(_, c)| c.masked.is_some() && c.finished.is_none() && !c.returned);
+            return Ok(awaited.then(|| Status::Unsure(path.to_path_buf(), None)));
+        };
+        let values: BTreeSet<&str> = fitting.replacements.iter().map(|r| r.mock.as_str()).collect();
+        if values.len() < SURE {
+            return Ok(Some(Status::Unsure(path.to_path_buf(), Some(id))));
+        }
+        self.step("matching", 0, 0);
+        self.find_case(Some(data.to_vec()), Some(id)).map(|id| Some(Status::Returned(id)))
     }
 
     /// Reads a document from where it stopped.
@@ -2318,7 +3077,7 @@ impl Worker {
             let pdf = data.starts_with(b"%PDF") || case.title.to_lowercase().ends_with(".pdf");
             let paper = pdf || is_picture(&case.title);
             let made = if paper {
-                self.convert(&data, pdf, id, &case, &BTreeMap::new())?
+                self.convert(&data, pdf, id, &case, &BTreeMap::new(), (unread.form, unread.take))?
             } else {
                 Converted {
                     file: data,
@@ -2327,6 +3086,9 @@ impl Worker {
                     looks: vec![],
                     starts: vec![],
                     poor: BTreeSet::new(),
+                    stamps: vec![],
+                    corners: BTreeSet::new(),
+                    languages: None,
                 }
             };
             let ps = Package::read(&made.file).and_then(|p| p.paragraphs()).map_err(not_word)?;
@@ -2341,6 +3103,7 @@ impl Worker {
                 unread.compare = Some(Compare { page: 1, ..Compare::default() });
             }
             settle(&mut case, &mut unread, made, &ps);
+            case.part = None;
             case.unread = Some(unread.clone());
             self.vault.update(id, &case).map_err(|_| later(texts::NOT_SAVED))?;
             if !paper {
@@ -2404,6 +3167,97 @@ impl Worker {
         Ok(())
     }
 
+    /// Reads the paragraphs that were changed after the search, with their neighbours. What it finds is added to the
+    /// marks; what the person has left visible stays so.
+    fn seek(&mut self, id: &str) -> Result<String, String> {
+        const AROUND: usize = 2;
+        let case = self.vault.case(id).map_err(|_| texts::GONE.to_string())?;
+        let ps = corrected(&self.vault, id, &case, &case.patches)?.paragraphs().map_err(not_word)?;
+        let fresh = &case.review.fresh;
+        let near = |i: &usize| fresh.iter().any(|f| f.abs_diff(*i) <= AROUND);
+        let list: Vec<usize> = (0..ps.len()).filter(near).collect();
+        let part: Vec<Paragraph> = list.iter().map(|&i| ps[i].clone()).collect();
+        self.awake()?;
+        let shared = Arc::clone(&self.shared);
+        let job = self.job;
+        let mut finder = Steady::new(&mut self.mind, &self.wake, &shared);
+        let d = detect::detect(&part, &mut finder, |page, pages| {
+            shared.tell(job, Status::Working { step: "reading", page, pages });
+        });
+        if shared.cancelled() {
+            return Err(String::new());
+        }
+        let _guard = lock(&shared.edit);
+        let mut now = self.vault.case(id).map_err(|_| texts::GONE.to_string())?;
+        if now.review != case.review || now.patches != case.patches {
+            // Changed meanwhile: it is read again at the next saving.
+            return Ok(id.to_string());
+        }
+        let r = &mut now.review;
+        for (k, &i) in list.iter().enumerate().filter(|(_, i)| case.review.fresh.contains(i)) {
+            let text = &ps[i].text;
+            for f in &d.findings[k] {
+                let known = r.findings[i].iter().any(|x| overlaps(&x.range, &f.range));
+                if !known && !r.left.contains(&text[f.range.clone()].to_lowercase()) {
+                    r.findings[i].push(f.clone());
+                }
+            }
+            r.findings[i].sort_by_key(|f| f.range.start);
+            for (_, x) in d.doubts.iter().filter(|(n, _)| *n == k) {
+                let known = r.findings[i].iter().any(|f| overlaps(&f.range, x));
+                let asked = r.doubts.iter().any(|(n, y)| *n == i && overlaps(x, y));
+                if !known && !asked && !r.left.contains(&text[x.clone()].to_lowercase()) {
+                    r.doubts.push((i, x.clone()));
+                }
+            }
+            if d.unchecked_pages.iter().any(|u| u.contains(&k)) && !r.unchecked.iter().any(|u| u.contains(&i)) {
+                r.unchecked.push(i..i + 1);
+            }
+        }
+        r.doubts.sort_by_key(|(i, d)| (*i, d.start));
+        r.fresh.clear();
+        self.vault.update(id, &now).map_err(|_| texts::NOT_SAVED.to_string())?;
+        Ok(id.to_string())
+    }
+
+    /// Makes the document in its other form. The pages are not read again.
+    fn reshape(&mut self, id: &str, form: Form, take: Take) -> Result<String, String> {
+        let gone = || texts::GONE.to_string();
+        let mut case = self.vault.case(id).map_err(|_| gone())?;
+        let mut unread = case.unread.clone().ok_or_else(gone)?;
+        let c = unread.compare.clone().ok_or_else(gone)?;
+        let source = self.vault.get(id, SOURCE).map_err(|_| gone())?;
+        guard::disk(&self.shared.data, source.len()).map_err(|_| texts::NO_DISK.to_string())?;
+        let pdf = source.starts_with(b"%PDF");
+        let made = self.convert(&source, pdf, id, &case, &c.turns, (form, take)).map_err(|stop| match stop {
+            Stop::Useless(message) | Stop::Later(message) => message,
+        })?;
+        let _guard = lock(&self.shared.edit);
+        let ps = Package::read(&made.file).and_then(|p| p.paragraphs()).map_err(not_word)?;
+        let part = case.spare_part();
+        self.vault.put(id, part.as_deref().unwrap_or(DOCUMENT), &made.file).map_err(|e| unsaved(&e))?;
+        let mut fresh = case.clone();
+        unread.compare = Some(Compare { page: c.page, turns: c.turns, ..Compare::default() });
+        settle(&mut fresh, &mut unread, made, &ps);
+        case.swap(Version {
+            form,
+            take: unread.take,
+            part,
+            own: None,
+            first: None,
+            patches: vec![],
+            review: fresh.review,
+            reading: fresh.reading,
+            seen: fresh.seen,
+            looks: fresh.looks,
+            compare: unread.compare.unwrap_or_default(),
+            combs: true,
+            trail: Trail::default(),
+        });
+        self.vault.update(id, &case).map_err(|_| texts::NOT_SAVED.to_string())?;
+        Ok(id.to_string())
+    }
+
     /// Reads the document once more with one page turned. Until that is done the case stays as it was.
     fn turn(&mut self, id: &str, page: usize, by: u8) -> Result<String, String> {
         let gone = || texts::GONE.to_string();
@@ -2422,7 +3276,7 @@ impl Worker {
         let pdf = source.starts_with(b"%PDF");
         let look = format!("{LOOK}{page}");
         let before = self.vault.get(id, &look);
-        let made = self.convert(&source, pdf, id, &case, &turns).map_err(|stop| {
+        let made = self.convert(&source, pdf, id, &case, &turns, (unread.form, unread.take)).map_err(|stop| {
             // The picture is stored while the page is read: it must not stay turned over the old text.
             let _ = before.map(|data| self.vault.put(id, &look, &data));
             match stop {
@@ -2433,18 +3287,21 @@ impl Worker {
         let old = self.vault.document(id, &case).map_err(|_| gone())?;
         let fixed = patched(&old, &case.patches)?;
         let old = Package::read(&old).map_err(not_word)?;
-        let patches = repeat(&old, &fixed, &made.file).unwrap_or_default();
+        // Where paragraphs were moved, nobody can say which old text a new one was: the window has warned about this.
+        let patches = if reshaped(&case.trail) { None } else { repeat(&old, &fixed, &made.file) }.unwrap_or_default();
         let ps = patched(&made.file, &patches)?.paragraphs().map_err(not_word)?;
         // The document and what belongs to it must not part. After a stop between the two writes the case says that
         // its document is still to be made from the source: nothing about the old one is taken for the new one.
         let settled = unread.clone();
         case.unread = Some(Unread { converted: false, compare: None, page: unread.page.max(1), ..unread });
         case.patches.clear();
+        // The other form is made anew from the new page when it is asked for.
+        (case.trail, case.others) = (Trail::default(), vec![]);
         case.combs = true;
         case.reading.clear();
         case.review = Review::default();
         self.vault.update(id, &case).map_err(|_| texts::NOT_SAVED.to_string())?;
-        self.vault.put(id, DOCUMENT, &made.file).map_err(|_| texts::NOT_SAVED.to_string())?;
+        self.vault.put(id, case.base(), &made.file).map_err(|_| texts::NOT_SAVED.to_string())?;
         case.patches = patches;
         unread = settled;
         settle(&mut case, &mut unread, made, &ps);
@@ -2461,6 +3318,7 @@ impl Worker {
         id: &str,
         case: &Case,
         turns: &BTreeMap<usize, u8>,
+        (form, take): (Form, Take),
     ) -> Result<Converted, Stop> {
         // Never both in memory: the language model and the models that read pictures.
         self.mind = None;
@@ -2620,7 +3478,8 @@ impl Worker {
         if blurred.len() == pages.len() && pages.iter().all(|p| p.glyphs.len() < 20) {
             return Err(texts::BLURRED.into());
         }
-        let (package, origins) = layout::traced(&pages);
+        let (mut package, origins, stamps, languages) = layout::traced_as(&pages, form, take);
+        let corners = mark_stamps(&mut package, &pages, &origins, &stamps);
         let paragraphs = package.paragraphs().map_err(|_| Stop::Later(texts::NOT_SAVED.into()))?;
         let lengths: Vec<usize> =
             paragraphs.iter().map(|p| p.text.chars().filter(|c| !c.is_whitespace()).count()).collect();
@@ -2631,6 +3490,9 @@ impl Worker {
         let looks = drawn.iter().map(|&n| (n, top(begins(n - 1).min(lengths.len()))));
         let starts = (0..pages.len()).map(|n| top(begins(n).min(lengths.len()))).collect();
         Ok(Converted {
+            stamps,
+            corners,
+            languages,
             starts,
             poor: blurred.iter().chain(&poor).map(|n| n + 1).collect(),
             looks: looks.collect(),
@@ -2638,6 +3500,41 @@ impl Worker {
             seen: seen.iter().chain(&inside).map(|i| i + 1).collect::<BTreeSet<_>>().into_iter().collect(),
             unclear: layout::doubtful(&origins, &filled, &blurred),
         })
+    }
+
+    /// The document this translation belongs to, with the replacements of the very file that was translated.
+    fn belongs(&self, sent: &Package, chosen: Option<&str>) -> Result<Option<(String, Case)>, String> {
+        let mut best: Option<(f32, String, Case)> = None;
+        for (id, case) in self.vault.list().map_err(|_| texts::GONE.to_string())? {
+            if chosen.is_some_and(|c| c != id) {
+                continue;
+            }
+            // The newest file first: an earlier one must fit better to be taken.
+            let now = std::iter::once((&case.replacements, case.base.as_ref()));
+            let earlier = case.earlier.iter().rev().map(|list| (list, None));
+            let frozen = case.frozen.iter().rev().map(|(list, patches)| (list, Some(patches)));
+            // Files of one document share stand-ins. All of a short list found says less than nearly all of a long one:
+            // otherwise the data that only the long one knows would not come back.
+            let mut own: Option<(f32, f32, Case)> = None;
+            for (list, base) in now.chain(earlier).chain(frozen) {
+                if list.is_empty() {
+                    continue;
+                }
+                let source = Source { package: sent, paragraphs: &[], replacements: list, lang: case.lang };
+                let score = restore::likeness(&source, sent).unwrap_or(0.0);
+                let weight = score * score * list.len() as f32;
+                if own.as_ref().is_none_or(|(w, ..)| weight > *w) {
+                    let mut fitting = case.clone();
+                    fitting.replace(list.clone());
+                    fitting.base = base.cloned();
+                    own = Some((weight, score, fitting));
+                }
+            }
+            if let Some((_, score, fitting)) = own.filter(|(_, s, _)| best.as_ref().is_none_or(|(b, ..)| s > b)) {
+                best = Some((score, id, fitting));
+            }
+        }
+        Ok(best.filter(|(score, ..)| *score >= 0.3).map(|(_, id, case)| (id, case)))
     }
 
     /// Finds which document this translation belongs to and prepares the table of spellings.
@@ -2649,32 +3546,7 @@ impl Worker {
             (None, None) => return Err(texts::PICK_AGAIN.into()),
         };
         let sent = Package::read(&data).map_err(not_word)?;
-        let mut best: Option<(f32, String, Case)> = None;
-        for (id, case) in self.vault.list().map_err(|_| texts::GONE.to_string())? {
-            if chosen.as_ref().is_some_and(|c| *c != id) {
-                continue;
-            }
-            // The newest file first: an earlier one must fit better to be taken.
-            let now = std::iter::once((&case.replacements, case.base.as_ref()));
-            let earlier = case.earlier.iter().rev().map(|list| (list, None));
-            let frozen = case.frozen.iter().rev().map(|(list, patches)| (list, Some(patches)));
-            for (list, base) in now.chain(earlier).chain(frozen) {
-                if list.is_empty() {
-                    continue;
-                }
-                let source = Source { package: &sent, paragraphs: &[], replacements: list, lang: case.lang };
-                let score = restore::likeness(&source, &sent).unwrap_or(0.0);
-                if best.as_ref().is_none_or(|(b, ..)| score > *b) {
-                    let mut fitting = case.clone();
-                    fitting.replace(list.clone());
-                    fitting.base = base.cloned();
-                    best = Some((score, id.clone(), fitting));
-                }
-            }
-        }
-        let Some((_, id, case)) = best.filter(|(score, ..)| *score >= 0.3) else {
-            return Err(texts::STRANGER.into());
-        };
+        let (id, case) = self.belongs(&sent, chosen.as_deref())?.ok_or(texts::STRANGER)?;
         if case.light {
             return Err(texts::EMPTIED.into());
         }
@@ -2692,7 +3564,13 @@ impl Worker {
             let _guard = lock(&self.shared.edit);
             let mut fresh = self.vault.case(&id).map_err(|_| texts::GONE.to_string())?;
             guard::disk(&self.shared.data, data.len()).map_err(|_| texts::NO_DISK.to_string())?;
-            self.vault.put(&id, TRANSLATION, &data).map_err(|_| texts::NOT_SAVED.to_string())?;
+            if self.vault.get(&id, TRANSLATION).ok().is_none_or(|old| old != data) {
+                // What was said about places and what was changed belongs to the file that came before. It goes first:
+                // it must never meet the new file.
+                (fresh.hand, fresh.back) = (Hand::default(), Back::default());
+                self.vault.update(&id, &fresh).map_err(|_| texts::NOT_SAVED.to_string())?;
+                self.vault.put(&id, TRANSLATION, &data).map_err(|_| texts::NOT_SAVED.to_string())?;
+            }
             fresh.returned = true;
             self.vault.update(&id, &fresh).map_err(|_| texts::NOT_SAVED.to_string())?;
         }
@@ -2709,6 +3587,7 @@ impl Worker {
                 r.kind == Kind::Position
                     || !r.original.chars().any(|c| c.is_ascii_digit())
                         && matches!(r.kind, Kind::Date | Kind::Amount | Kind::Number)
+                    || restore::is_foreign_name(r, case.lang, to)
             });
             let list = if phrases && case.lang != to && self.awake().is_ok() {
                 self.step("matching", 0, 0);
@@ -2798,6 +3677,61 @@ mod tests {
             let kept = lines.iter().zip(&out).any(|(a, b)| letter(a) == letter(b));
             assert!(!kept, "seed {seed}: {out:?}");
         }
+    }
+
+    /// No new number is a real one from another place, whatever the kinds are.
+    #[test]
+    fn a_new_number_is_never_another_hidden_one() {
+        let values = [
+            (Kind::Other, "По словам соседа, ", "мхов 123 456 789 912 234"),
+            (Kind::Address, "Заявитель живёт по адресу ", "ул. Садовая, д. 345, кв. 678"),
+            (Kind::Address, "Работает по адресу ", "ул. Лесная, д. 543"),
+            (Kind::DocNumber, "Справка выдана за ", "517"),
+            (Kind::DocNumber, "Договор аренды ", "4014"),
+            (Kind::Number, "Ящик в архиве ", "862"),
+            (Kind::Amount, "Оплачено рублей: ", "9 125"),
+            (Kind::Phone, "Звонить вечером ", "29 614"),
+            (Kind::Org, "Работу выполнило ", "ООО «Ромашка 777»"),
+        ];
+        let package =
+            Package::plain(&values.map(|(_, before, v)| format!("{before}{v}")).each_ref().map(String::as_str));
+        let ps = package.paragraphs().unwrap();
+        let place = |(p, (kind, before, _)): (&Paragraph, (Kind, &str, &str))| {
+            vec![Finding::new(before.len()..p.text.len(), kind)]
+        };
+        let findings: Vec<Vec<Finding>> = ps.iter().zip(values).map(place).collect();
+        let real =
+            ["123", "456", "789", "912", "234", "345", "678", "543", "517", "4014", "862", "9125", "29614", "777"];
+        let mut keys = 0;
+        for seed in 0..500 {
+            let h = hide::hide(&package, &ps, &findings, seed).unwrap();
+            assert!(h.leaks.is_empty() && h.unsure.is_empty(), "seed {seed}");
+            for r in &h.replacements {
+                let whole: String = r.mock.chars().filter(char::is_ascii_digit).collect();
+                let mut runs = r.mock.split(|c: char| !c.is_ascii_digit());
+                assert!(!real.contains(&whole.as_str()), "seed {seed}: «{}» → «{}»", r.original, r.mock);
+                assert!(!runs.any(|n| real.contains(&n)), "seed {seed}: «{}» → «{}»", r.original, r.mock);
+                keys += usize::from(r.mock.starts_with('X'));
+            }
+        }
+        // A key instead of a plausible number is the last way out.
+        assert!(keys * 50 < 500 * values.len(), "{keys} keys");
+    }
+
+    /// A long table of sums leaves no short number free, and still no sum becomes a key.
+    #[test]
+    fn a_long_table_of_sums_keeps_plausible_numbers() {
+        let sums: Vec<String> =
+            (0..900).map(|n| format!("{} {:03},{:02}", 1 + n % 97, (n * 37) % 1000, n % 100)).collect();
+        let package = Package::plain(&sums.iter().map(String::as_str).collect::<Vec<_>>());
+        let ps = package.paragraphs().unwrap();
+        let findings: Vec<Vec<Finding>> =
+            ps.iter().map(|p| vec![Finding::new(0..p.text.len(), Kind::Amount)]).collect();
+        let h = hide::hide(&package, &ps, &findings, 1).unwrap();
+        let real: BTreeSet<&str> = sums.iter().map(String::as_str).collect();
+        let keys = h.replacements.iter().filter(|r| r.mock.starts_with('X')).count();
+        let shown = h.replacements.iter().filter(|r| real.contains(r.mock.as_str())).count();
+        assert_eq!((keys, shown), (0, 0));
     }
 
     /// «Д. Мельников» after «Мельников Дмитрий»: the initial of the real name stays nowhere, however many names there are.
@@ -2890,6 +3824,16 @@ mod tests {
                         bad.push(format!("document {document}, seed {seed}: {:?} do not come back", h.unsure));
                     }
                     let out = Package::read(&h.file).unwrap().paragraphs().unwrap();
+                    let long = |t: &str| -> Vec<String> {
+                        let runs = t.split(|c: char| !c.is_ascii_digit()).filter(|n| n.len() > 2);
+                        runs.map(str::to_string).collect()
+                    };
+                    let real: BTreeSet<String> = values.iter().flat_map(|v| long(v)).collect();
+                    for p in out.iter().skip(1) {
+                        if let Some(n) = long(&p.text).iter().find(|n| real.contains(*n)) {
+                            bad.push(format!("document {document}, seed {seed}: real number {n} in «{}»", p.text));
+                        }
+                    }
                     for (i, value) in values.iter().enumerate() {
                         // «г У» is one word written with blanks: one letter of it may be met by chance.
                         let solid = |t: &str| if comb::is_loose(value) { comb::solid(t) } else { t.to_string() };
@@ -2919,7 +3863,12 @@ mod tests {
     struct Fake;
     impl Finder for Fake {
         fn find(&mut self, page: &str) -> Result<Vec<(Kind, String)>, FindError> {
-            let known = [(Kind::Person, "Зуев Игорь Павлович"), (Kind::City, "Минск"), (Kind::Position, "нотариус")];
+            let known = [
+                (Kind::Person, "Зуев Игорь Павлович"),
+                (Kind::City, "Минск"),
+                (Kind::Position, "нотариус"),
+                (Kind::Org, "Лютик"),
+            ];
             Ok(known.iter().filter(|(_, t)| page.contains(t)).map(|(k, t)| (*k, t.to_string())).collect())
         }
     }
@@ -2958,7 +3907,19 @@ mod tests {
 
     impl Table {
         fn ok(&self, command: &str, args: Value) -> Value {
-            self.desk.call(command, &args).unwrap_or_else(|e| panic!("{command}: {e}"))
+            let answer = self.desk.call(command, &args).unwrap_or_else(|e| panic!("{command}: {e}"));
+            if command == "save" && answer["step"] == "reading" {
+                // What was changed after the search is read first.
+                assert_eq!(self.wait()["state"], "ready");
+                return self.ok(command, args);
+            }
+            answer
+        }
+        /// Does something with the things of the document that is shown now.
+        fn shape(&self, view: &str, id: &str, act: &str, more: Value) -> Value {
+            let mut args = json!({"id": id, "state": self.ok(view, json!({ "id": id }))["state"], "act": act});
+            merge(&mut args, more);
+            self.ok("compare_change", args)
         }
         fn wait(&self) -> Value {
             for _ in 0..6000 {
@@ -2974,7 +3935,13 @@ mod tests {
             let path = self.dir.join("договор.docx");
             std::fs::write(&path, Package::plain(lines).write().unwrap()).unwrap();
             self.ok("open", json!({ "path": path }));
-            self.wait()["id"].as_str().expect("document processed").to_string()
+            let mut answer = self.wait();
+            if answer["state"] == "unsure" {
+                // Another one is with the translator.
+                self.ok("open", json!({"path": path, "new": true}));
+                answer = self.wait();
+            }
+            answer["id"].as_str().expect("document processed").to_string()
         }
     }
 
@@ -3110,14 +4077,14 @@ mod tests {
         assert!(rows.iter().all(|r| r["original"] != "нотариус"), "a post stays readable");
         let person = rows.iter().find(|r| r["kind"] == "Person").unwrap();
         t.ok("spell", json!({"id": id, "index": person["index"], "text": "Zuyeu Ihar Paulavich"}));
-        let done = t.ok("finish", json!({ "id": id }));
+        let done = t.ok("finish", json!({"id": id, "seen": true}));
         let out = lines(&done["path"]);
         assert_eq!(out[0], "Città di Minsk, 14.03.2024", "{done}");
         assert!(out[1].contains("Il venditore Zuyeu Ihar Paulavich e la sua ditta"), "{out:?}");
         assert!(out[2].contains("187 500 rubli"), "{out:?}");
         assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "ready");
         // Saving again does not overwrite the previous file.
-        assert_ne!(t.ok("finish", json!({ "id": id }))["path"], done["path"]);
+        assert_ne!(t.ok("finish", json!({"id": id, "seen": true}))["path"], done["path"]);
     }
 
     #[test]
@@ -3299,7 +4266,10 @@ mod tests {
         let masked = lines(&json!(second)).join("\n");
         t.ok("pasted", json!({"text": masked.replace("Удостоверил", "Autenticato dal"), "id": id}));
         t.wait();
-        let (done, edited) = (path(t.ok("finish", json!({ "id": id }))), path(t.ok("finish", json!({ "id": id }))));
+        let (done, edited) = (
+            path(t.ok("finish", json!({"id": id, "seen": true}))),
+            path(t.ok("finish", json!({"id": id, "seen": true}))),
+        );
         write_doc(&edited, &["исправлено руками"]);
         let foreign = first.with_file_name("чужой.docx");
         write_doc(&foreign, &["x"]);
@@ -3582,7 +4552,7 @@ mod tests {
         let masked = lines(&t.ok("save", json!({ "id": id }))["path"]).join("\n");
         t.ok("pasted", json!({"text": masked.replace("Удостоверил", "Autenticato dal"), "id": id}));
         assert_eq!(t.wait()["state"], "ready");
-        t.ok("finish", json!({ "id": id }));
+        t.ok("finish", json!({"id": id, "seen": true}));
         assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "ready");
         // The marks change after the translation: the old translation must not come out with mocks inside.
         t.ok("show", json!({"id": id, "paragraph": 0, "from": 6}));
@@ -4096,7 +5066,7 @@ mod tests {
                 assert!(s["state"] == "ready" || s["message"].as_str().is_some_and(|m| m != texts::CRASHED), "{s}");
             }
         }
-        t.ok("open", json!({ "path": later }));
+        t.ok("open", json!({"path": later, "new": true}));
         let new = t.wait()["id"].clone();
         assert!(
             new != json!(id) && t.ok("review", json!({ "id": new }))["compare"].is_null(),
@@ -4118,6 +5088,645 @@ mod tests {
         let id = t.desk.vault.add(&case, b"%PDF-").unwrap();
         t.desk.vault.put(&id, DOCUMENT, &Package::plain(texts).write().unwrap()).unwrap();
         id
+    }
+
+    /// Everything on the pages is changed in the program itself; each step can be taken back, after a restart too.
+    #[test]
+    fn pages_are_changed_in_the_window() {
+        let mut t = table("shape");
+        let id = &paper(&t, &["Первая страница", "Город Минск, Зуев Игорь Павлвич", "Третья страница"]);
+        let args = json!({ "id": id });
+        let part = "word/document.xml";
+        let change = |t: &Table, act: &str, n: usize, text: &str| {
+            let state = t.ok("compare", json!({ "id": id }))["state"].clone();
+            let items = json!([{"part": part, "kind": "p", "n": n}]);
+            t.desk.call("compare_change", &json!({"id": id, "state": state, "act": act, "items": items, "text": text}))
+        };
+        let words = |view: &Value| -> Vec<String> {
+            view["lines"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap().to_string()).collect()
+        };
+        let first = t.ok("compare", args.clone());
+        assert_eq!((&first["undo"], &first["redo"], &first["form"]), (&json!(false), &json!(false), &json!("text")));
+        t.ok("compare_page", json!({"id": id, "page": 2, "good": true}));
+        let fixed = "Город Минск, Ромашкин Олег Ильич";
+        t.ok("edit", json!({"id": id, "paragraph": 1, "text": fixed}));
+        assert_eq!(t.ok("compare", args.clone())["good"], json!([]), "a changed page is looked at again");
+        let view = change(&t, "add", 0, "Новая строка").unwrap();
+        assert_eq!(view["items"], json!([{"part": part, "kind": "p", "n": 1}]));
+        assert_eq!((&view["starts"], &view["unclear"]), (&json!([0, 2, 3]), &json!([[2, 3]])), "{view}");
+        assert_eq!(t.desk.case(id).unwrap().looks, [(2, 2)]);
+        let view = change(&t, "up", 2, "").unwrap();
+        assert_eq!(words(&view), ["Первая страница", fixed, "Новая строка", "Третья страница"]);
+        assert_eq!(view["unclear"], json!([[1, 2]]), "the doubt goes with its line");
+        let view = change(&t, "delete", 3, "").unwrap();
+        assert_eq!((&view["starts"], &view["pages"]), (&json!([0, 3, 3]), &json!(3)), "a page may become empty");
+        for (act, n, why) in
+            [("delete", 9, texts::SHAPE_STALE), ("up", 0, texts::SHAPE_EDGE), ("move", 0, texts::SHAPE_REFUSED)]
+        {
+            assert_eq!(change(&t, act, n, ""), Err(why.to_string()));
+        }
+        let mut stale = json!({"id": id, "state": first["state"], "act": "delete"});
+        stale["items"] = json!([{"part": part, "kind": "p", "n": 0}]);
+        assert_eq!(t.desk.call("compare_change", &stale), Err(texts::SHAPE_STALE.to_string()));
+
+        // All the way back and forth, with restarts between.
+        let last = t.ok("compare", args.clone());
+        t.desk = desk(&t.dir, &[t.dir.join("out")], Box::new(|_, _| Ok(Box::new(Fake))));
+        let steps: Vec<Value> = (0..4).map(|_| t.ok("compare_undo", args.clone())).collect();
+        for k in ["state", "starts", "unclear"] {
+            assert_eq!(steps[3][k], first[k], "{k}");
+        }
+        assert_eq!((&steps[3]["undo"], &steps[3]["redo"]), (&json!(false), &json!(true)));
+        assert_eq!(t.ok("compare_undo", args.clone())["state"], first["state"], "nothing more to take back");
+        t.desk = desk(&t.dir, &[t.dir.join("out")], Box::new(|_, _| Ok(Box::new(Fake))));
+        for _ in 0..4 {
+            t.ok("compare_redo", args.clone());
+        }
+        let again = t.ok("compare", args.clone());
+        for k in ["state", "starts", "unclear", "lines"] {
+            assert_eq!(again[k], last[k], "{k}");
+        }
+        // Word has the last say for a while, and then everything from before is back with its steps.
+        in_word(&t, id, |p| write_doc(p, &["Другое"]));
+        t.ok("rework_take", args.clone());
+        assert_eq!(t.ok("compare", args.clone())["undo"], false);
+        t.ok("rework_back", args.clone());
+        let back = t.ok("compare", args.clone());
+        assert_eq!((&back["state"], &back["undo"]), (&last["state"], &json!(true)));
+
+        // The search sees the changed text: the corrected name is hidden, and it comes back in the translation.
+        t.ok("compared", args.clone());
+        assert_eq!(t.wait()["id"], json!(id));
+        let review = t.ok("review", args.clone());
+        assert!(pieces(&review, "Person").iter().any(|(_, _, text)| text.contains("Ромашкин")), "{review}");
+        t.ok("checked", args.clone());
+        t.ok("hide_all", args.clone());
+        let saved = t.ok("save", args.clone())["path"].clone();
+        let sent = lines(&saved);
+        assert_eq!((sent[0].as_str(), sent.len()), ("Первая страница", 3), "{sent:?}");
+        assert!(!sent.concat().contains("Ромашкин"), "{sent:?}");
+        t.ok("translated", json!({"id": id, "path": saved}));
+        assert_eq!(t.wait()["id"], json!(id));
+        let done = lines(&t.ok("finish", args.clone())["path"]);
+        assert!(done.concat().contains("Ромашкин"), "{done:?}");
+    }
+
+    /// What was deleted on the page is in no file that leaves the program: not the words, not the picture, not the mark.
+    #[test]
+    fn what_was_deleted_is_nowhere() {
+        let t = table("nowhere");
+        let id = &paper(&t, &["Первая страница", "Тайный Кузьма", "Третья страница, Минск"]);
+        let args = json!({ "id": id });
+        let mut package = Package::plain(&["Первая страница", "Тайный Кузьма", "Третья страница, Минск"]);
+        let drawing = |n: usize| {
+            format!(
+                "<w:r><w:drawing xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+                 xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"><wp:anchor>\
+                 <a:blip xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" r:embed=\"rId{n}\"/></wp:anchor></w:drawing></w:r>"
+            )
+        };
+        let body = package.part_str("word/document.xml").unwrap();
+        let body = body.replacen("<w:p>", &format!("<w:p>{}{}", drawing(1), drawing(2)), 1);
+        package.set("word/document.xml", body.into_bytes());
+        let link = |n: usize| {
+            format!(
+                "<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" \
+                 Target=\"media/image{n}.png\"/>"
+            )
+        };
+        let links = format!(
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{}{}</Relationships>",
+            link(1),
+            link(2)
+        );
+        package.add("word/_rels/document.xml.rels", links.into_bytes());
+        package.add("word/media/image1.png", b"deleted-stamp".to_vec());
+        package.add("word/media/image2.png", b"other-stamp".to_vec());
+        t.desk.vault.put(id, DOCUMENT, &package.write().unwrap()).unwrap();
+        let change = |kind: &str, n: usize| {
+            let state = t.ok("compare", args.clone())["state"].clone();
+            let items = json!([{"part": "word/document.xml", "kind": kind, "n": n}]);
+            t.ok("compare_change", json!({"id": id, "state": state, "act": "delete", "items": items}));
+        };
+        change("p", 1);
+        change("d", 0);
+        let holds = |data: &[u8]| {
+            let p = Package::read(data).unwrap();
+            let all: Vec<u8> = p.entries.iter().flat_map(|e| e.data.iter().copied()).collect();
+            let has = |what: &str| all.windows(what.len()).any(|w| w == what.as_bytes());
+            (has("Кузьма") || has("deleted-stamp") || has("sh-"), has("other-stamp"))
+        };
+        let word = t.ok("word", args.clone())["path"].clone();
+        let word = std::fs::read(word.as_str().unwrap()).unwrap();
+        assert_eq!(holds(&word), (false, true), "the file for the person");
+        let word = Package::read(&word).unwrap();
+        assert!(word.get("word/media/image1.png").is_none());
+        assert!(!word.part_str("word/_rels/document.xml.rels").unwrap().contains("image1.png"));
+        t.ok("compare_undo", args.clone());
+        let back = t.ok("word", args.clone())["path"].clone();
+        assert!(holds(&std::fs::read(back.as_str().unwrap()).unwrap()).0, "until then everything can come back");
+        t.ok("compare_redo", args.clone());
+        t.ok("compared", args.clone());
+        assert_eq!(t.wait()["id"], json!(id));
+        let case = t.desk.case(id).unwrap();
+        assert_eq!(case.gone.len(), 2, "what was removed lies in the case and can come back");
+        assert_eq!(case.review.findings.len(), 2, "and nobody has searched it");
+        assert!(t.desk.vault.get(id, DOCUMENT).is_err() && t.desk.vault.parts(id).unwrap().len() == 2);
+        t.ok("checked", args.clone());
+        t.ok("hide_all", args.clone());
+        let sent = PathBuf::from(t.ok("save", args.clone())["path"].as_str().unwrap());
+        assert_eq!(holds(&std::fs::read(&sent).unwrap()), (false, false), "the translator gets no picture at all");
+        t.ok("translated", json!({"id": id, "path": sent}));
+        assert_eq!(t.wait()["id"], json!(id));
+        let done = t.ok("finish", args.clone())["path"].clone();
+        assert_eq!(holds(&std::fs::read(done.as_str().unwrap()).unwrap()), (false, true), "the other picture is back");
+    }
+
+    /// After the search the document changes as well: marks go with their paragraphs, new words are searched, files sent
+    /// before still get their data back, and what was removed at any step can return.
+    #[test]
+    fn the_document_changes_after_the_search_too() {
+        let mut t = table("later");
+        let person = "Зуев Игорь Павлович";
+        let id = &paper(&t, &["Первая страница", "Продавец Зуев Игорь Павлович", "Город Минск", "Третья страница"]);
+        let args = json!({ "id": id });
+        let item = |n: usize| json!({"items": [{"part": "word/document.xml", "kind": "p", "n": n}]});
+        // One line goes before the search, so nobody has looked for data in it.
+        t.shape("compare", id, "delete", item(2));
+        t.ok("compared", args.clone());
+        t.wait();
+        t.ok("checked", args.clone());
+        let view = t.ok("review", args.clone());
+        assert_eq!(pieces(&view, "Person"), [(1, 9, person.to_string())]);
+        assert!(pieces(&view, "City").is_empty() && view["parts"]["word/document.xml"].is_string());
+        assert_eq!(view["gone"].as_array().unwrap().len(), 1);
+        let first = PathBuf::from(t.ok("save", args.clone())["path"].as_str().unwrap());
+
+        // The marks go with the line.
+        let view = t.shape("review", id, "up", item(1));
+        assert_eq!(pieces(&view, "Person"), [(0, 9, person.to_string())]);
+        assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "review", "the saved file is old");
+        // A new line: the rules at once, the model before the file is saved.
+        let mut new = item(0);
+        new["text"] = json!("Телефон +375 29 123-45-67, Лютик");
+        let view = t.shape("review", id, "add", new);
+        assert_eq!((pieces(&view, "Phone").len(), pieces(&view, "Org").len()), (1, 0));
+        let answer = t.desk.call("save", &args).unwrap();
+        assert_eq!(answer["step"], "reading", "nothing is written yet");
+        t.wait();
+        let view = t.ok("review", args.clone());
+        assert_eq!((view["fresh"].as_u64(), pieces(&view, "Org").len()), (Some(0), 1));
+
+        // The removed line comes back after a restart, and it is searched.
+        t.desk = desk(&t.dir, &[t.dir.join("Ширма")], Box::new(|_, _| Ok(Box::new(Fake))));
+        let gone = t.ok("review", args.clone())["gone"][0]["id"].clone();
+        let view = t.shape("review", id, "back", json!({"ids": [gone]}));
+        assert!(view["gone"].as_array().unwrap().is_empty() && view["fresh"] == 1);
+        let second = PathBuf::from(t.ok("save", args.clone())["path"].as_str().unwrap());
+        let city = pieces(&t.ok("review", args.clone()), "City");
+        assert_eq!(city.len(), 1, "{city:?}");
+        let sent = lines(&json!(second)).concat();
+        for secret in ["Зуев", "Минск", "123-45-67", "Лютик"] {
+            assert!(!sent.contains(secret), "{secret}");
+        }
+        for path in [&first, &second] {
+            let all = std::fs::read(path).unwrap();
+            let p = Package::read(&all).unwrap();
+            assert!(p.entries.iter().all(|e| !e.data.windows(3).any(|w| w == b"sh-")));
+        }
+        // Undo of a shape after the search, with a file saved in between.
+        let before = t.ok("review", args.clone());
+        t.shape("review", id, "delete", item(0));
+        let undone = t.ok("undo", args.clone());
+        for k in ["paragraphs", "state", "starts"] {
+            assert_eq!(undone[k], before[k], "{k}");
+        }
+        // Both files find their document and get their data back.
+        for (path, line) in [(&first, "Третья страница"), (&second, "Лютик")] {
+            t.ok("translated", json!({ "path": path }));
+            assert_eq!(t.wait()["id"], json!(id));
+            let done = lines(&t.ok("finish", args.clone())["path"]).concat();
+            assert!(done.contains(person) && done.contains(line), "{done}");
+            assert_eq!(done.contains("Минск"), path == &second, "{done}");
+        }
+    }
+
+    /// A Word file that is opened may be a translation: the program finds out, or asks.
+    #[test]
+    fn an_opened_translation_goes_to_its_document() {
+        let t = table("recognised");
+        let id = t.open(&DOC);
+        let args = json!({ "id": id });
+        let new = t.dir.join("новый.docx");
+        write_doc(&new, &["Совсем другой документ"]);
+        t.ok("open", json!({ "path": new }));
+        assert_eq!(t.wait()["state"], "ready", "nothing is awaited, so it is a new document");
+        t.ok("hide_all", args.clone());
+        let sent = t.ok("save", args.clone())["path"].clone();
+        t.ok("open", json!({ "path": sent }));
+        assert_eq!(t.wait(), json!({"state": "returned", "id": id}));
+        assert_eq!(t.ok("home", json!({}))["cases"].as_array().unwrap().len(), 2, "no new document is made of it");
+        t.ok("undo", args.clone());
+        t.ok("hide_all", args.clone());
+        t.ok("save", args.clone());
+        let other = t.dir.join("ещё.docx");
+        write_doc(&other, &["Ещё один документ"]);
+        t.ok("open", json!({ "path": other }));
+        assert_eq!(t.wait(), json!({"state": "unsure", "path": other, "id": null}));
+        t.ok("open", json!({"path": other, "new": true}));
+        assert_eq!(t.wait()["state"], "ready");
+        // One hidden value may stand in a new document by chance.
+        let short = t.dir.join("короткий.docx");
+        write_doc(&short, &["Город Минск"]);
+        t.ok("open", json!({"path": short, "new": true}));
+        let id = t.wait()["id"].clone();
+        t.ok("hide_all", json!({ "id": id }));
+        let sent = t.ok("save", json!({ "id": id }))["path"].clone();
+        t.ok("open", json!({ "path": sent }));
+        assert_eq!(t.wait(), json!({"state": "unsure", "path": sent, "id": id}));
+    }
+
+    /// Stamps are not in the text; one press writes a line for each and takes exactly these out again.
+    #[test]
+    fn lines_for_stamps_are_written_on_request() {
+        let mut t = table("stamps");
+        let id = &paper(&t, &["Город Минск", "Вторая строка", "Третья строка"]);
+        let args = json!({ "id": id });
+        let mut case = t.desk.case(id).unwrap();
+        let c = case.unread.as_mut().unwrap().compare.as_mut().unwrap();
+        c.stamps = vec![LeftOut { kind: Left::Stamp, page: 1, place: None }; 2];
+        c.corners = BTreeSet::from([1]);
+        t.desk.update(id, &case).unwrap();
+        let mut package = Package::plain(&["Город Минск", "Вторая строка", "Третья строка"]);
+        let marked = shape::mark_stamps(package.part_str("word/document.xml").unwrap(), &[(0, 0), (1, 2)]).unwrap();
+        package.set("word/document.xml", marked.into_bytes());
+        t.desk.vault.put(id, DOCUMENT, &package.write().unwrap()).unwrap();
+        let words = |v: &Value| -> Vec<String> {
+            v["lines"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap().to_string()).collect()
+        };
+        let plain = ["Город Минск", "Вторая строка", "Третья строка"];
+        let written = ["Город Минск", "[печать]", "Вторая строка", "Третья строка", "[штамп]"];
+        let view = t.ok("compare", args.clone());
+        assert_eq!(
+            (words(&view), &view["written"]),
+            (plain.map(String::from).to_vec(), &json!({"0": "out", "1": "out"}))
+        );
+        let view = t.shape("compare", id, "stamps", json!({}));
+        assert_eq!(
+            (words(&view), &view["written"]),
+            (written.map(String::from).to_vec(), &json!({"0": "in", "1": "in"}))
+        );
+        assert_eq!(words(&t.ok("compare_undo", args.clone())), plain);
+        assert_eq!(words(&t.ok("compare_redo", args.clone())), written);
+        assert_eq!(words(&t.shape("compare", id, "no_stamps", json!({}))), plain);
+        assert_eq!(words(&t.shape("compare", id, "stamps", json!({"stamp": 1}))).last().unwrap(), "[штамп]");
+        // After a restart; a line with words of the person stays unless they say otherwise.
+        t.desk = desk(&t.dir, &[t.dir.join("out")], Box::new(|_, _| Ok(Box::new(Fake))));
+        t.ok("edit", json!({"id": id, "paragraph": 3, "text": "[штамп] Архив"}));
+        let view = t.shape("compare", id, "stamps", json!({}));
+        assert_eq!(view["written"], json!({"0": "in", "1": "own"}));
+        let view = t.shape("compare", id, "no_stamps", json!({}));
+        assert_eq!((words(&view).len(), &view["written"]), (4, &json!({"0": "out", "1": "own"})));
+        assert_eq!(words(&t.shape("compare", id, "no_stamps", json!({"all": true}))), plain);
+        t.shape("compare", id, "stamps", json!({}));
+        t.ok("compared", args.clone());
+        t.wait();
+        t.ok("checked", args.clone());
+        let sent = t.ok("save", args.clone())["path"].clone();
+        assert!(lines(&sent).concat().contains("[печать]") && !lines(&sent).concat().contains("Минск"));
+        let data = std::fs::read(sent.as_str().unwrap()).unwrap();
+        let all = Package::read(&data).unwrap();
+        assert!(all.entries.iter().all(|e| !e.data.windows(3).any(|w| w == b"sh-")));
+        t.ok("translated", json!({ "path": sent }));
+        t.wait();
+        assert_eq!(lines(&t.ok("finish", args.clone())["path"]), written);
+    }
+
+    /// The page as the translator gets it: every hidden value with what stands there, or with a key if the person asks.
+    #[test]
+    fn stand_ins_are_shown_and_can_be_keys() {
+        let t = table("standins");
+        let id = t.open(&["Продавец Зуев Игорь Павлович", "Зуев Игорь Павлович и Минск"]);
+        let args = json!({ "id": id });
+        assert!(t.ok("review", args.clone())["paragraphs"][0]["pieces"][1]["mock"].is_null());
+        let shown = |v: &Value| -> Vec<String> {
+            let all = v["paragraphs"].as_array().unwrap().iter().flat_map(|p| p["pieces"].as_array().unwrap());
+            all.map(|x| x["mock"].as_str().or(x["text"].as_str()).unwrap().to_string()).collect()
+        };
+        let sent = lines(&t.ok("save", args.clone())["path"]).concat();
+        let view = t.ok("review", args.clone());
+        assert_eq!(shown(&view).concat(), sent, "exactly what stands in the file");
+        let name = view["paragraphs"][0]["pieces"][1]["mock"].as_str().unwrap().to_string();
+        let view = t.ok("other", json!({"id": id, "paragraph": 0, "from": 9}));
+        assert!(view["old"] == true && view["paragraphs"][0]["pieces"][1]["mock"].is_null());
+        assert!(view["paragraphs"][1].to_string().contains("mock"), "the town is as it was");
+        let second = lines(&t.ok("save", args.clone())["path"]).concat();
+        assert!(!second.contains(&name) && !second.contains("Зуев"), "{second}");
+        assert_eq!(shown(&t.ok("review", args.clone())).concat(), second);
+        let view = t.ok("undo", args.clone());
+        assert!(view["paragraphs"][0]["pieces"][1]["mock"].is_null(), "made-up words again, not known yet");
+        assert_eq!(lines(&t.ok("save", args)["path"]).concat(), sent);
+    }
+
+    /// The translation is put right in the program as well: words, lines, order, each step with a way back.
+    #[test]
+    fn the_translation_is_changed_in_the_window() {
+        let mut t = table("translation");
+        let id = t.open(&["Город Минск", "Продавец Зуев Игорь Павлович", "Лишняя строка", "Конец"]);
+        let args = json!({ "id": id });
+        let sent = t.ok("save", args.clone())["path"].clone();
+        t.ok("translated", json!({"id": id, "path": sent}));
+        t.wait();
+        let words = |v: &Value| -> Vec<String> {
+            v["lines"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap().to_string()).collect()
+        };
+        let first = t.ok("returning_page", args.clone());
+        assert_eq!((words(&first), &first["undo"]), (lines(&sent), &json!(false)));
+        let change = |t: &Table, act: &str, n: usize, more: Value| {
+            let state = t.ok("returning_page", args.clone())["state"].clone();
+            let mut all = json!({"id": id, "state": state, "act": act, "items": [{"part": "word/document.xml", "kind": "p", "n": n}]});
+            merge(&mut all, more);
+            t.ok("returned_change", all)
+        };
+        t.ok("returned_edit", json!({"id": id, "paragraph": 3, "text": "Самый конец"}));
+        let view = change(&t, "delete", 2, json!({}));
+        assert_eq!((words(&view).len(), view["gone"].as_array().unwrap().len()), (3, 1));
+        t.desk = desk(&t.dir, &[t.dir.join("Ширма")], Box::new(|_, _| Ok(Box::new(Fake))));
+        let done = t.ok("finish", json!({"id": id, "seen": true}))["path"].clone();
+        assert_eq!(lines(&done), ["Город Минск", "Продавец Зуев Игорь Павлович", "Самый конец"]);
+        let all = Package::read(&std::fs::read(done.as_str().unwrap()).unwrap()).unwrap();
+        assert!(all.entries.iter().all(|e| !e.data.windows(3).any(|w| w == b"sh-")));
+        let gone = t.ok("returning_page", args.clone())["gone"][0]["id"].clone();
+        assert_eq!(words(&change(&t, "back", 0, json!({"ids": [gone]}))).len(), 4);
+        for _ in 0..3 {
+            t.ok("returned_undo", args.clone());
+        }
+        assert_eq!(words(&t.ok("returned_undo", args.clone())), lines(&sent));
+        // The same translation taken again keeps what was done with it, another one begins anew.
+        t.ok("returned_edit", json!({"id": id, "paragraph": 3, "text": "Самый конец"}));
+        t.ok("translated", json!({"id": id, "path": sent}));
+        t.wait();
+        assert_eq!(words(&t.ok("returning_page", args.clone()))[3], "Самый конец");
+        let other = t.dir.join("другой.docx");
+        let mut list = lines(&sent);
+        list[2] = "Another line".into();
+        write_doc(&other, &list.iter().map(String::as_str).collect::<Vec<_>>());
+        t.ok("translated", json!({"id": id, "path": other}));
+        t.wait();
+        assert_eq!(words(&t.ok("returning_page", args)), list);
+    }
+
+    /// A value that was put somewhere stays on its word whatever happens to the text around it, and it is written there.
+    #[test]
+    fn what_was_put_by_hand_follows_the_text() {
+        let t = table("put");
+        let id = t.open(&["Лишняя строка", "Город Минск", "Продавец Зуев Игорь Павлович продаёт", "Конец"]);
+        let mut list = lines(&t.ok("save", json!({ "id": id }))["path"]);
+        list[2] = "The seller SOMEBODY sells".into();
+        let back = t.dir.join("перевод.docx");
+        write_doc(&back, &list.iter().map(String::as_str).collect::<Vec<_>>());
+        t.ok("translated", json!({"id": id, "path": back}));
+        t.wait();
+        let args = json!({ "id": id });
+        let table = t.ok("returning", args.clone());
+        assert_eq!(
+            (&table["counts"]["missing"], &table["rows"][0]["state"]),
+            (&json!(1), &json!("missing")),
+            "{table}"
+        );
+        let row = &table["rows"][0]["id"];
+        let place = |v: &Value| {
+            let rows = v["rows"].as_array().unwrap();
+            let own = rows.iter().find(|r| r["id"] == *row).unwrap();
+            let p = &own["places"][0];
+            (p["paragraph"].clone(), p["found"].clone(), p["before"].clone())
+        };
+        let put = t.ok("returning_put", json!({"id": id, "row": row, "paragraph": 2, "from": 13, "to": 13}));
+        assert_eq!(place(&put), (json!(2), json!("SOMEBODY"), json!("The seller ")));
+        t.ok("returned_edit", json!({"id": id, "paragraph": 2, "text": "Today the honest seller SOMEBODY sells"}));
+        let moved = place(&t.ok("returning", args.clone()));
+        assert_eq!(moved, (json!(2), json!("SOMEBODY"), json!("Today the honest seller ")));
+        let change = |act: &str, n: usize, more: Value| {
+            let state = t.ok("returning_page", args.clone())["state"].clone();
+            let mut all = json!({"id": id, "state": state, "act": act, "items": [{"part": "word/document.xml", "kind": "p", "n": n}]});
+            merge(&mut all, more);
+            t.ok("returned_change", all)
+        };
+        change("delete", 0, json!({}));
+        assert_eq!(place(&t.ok("returning", args.clone())).0, 1);
+        let written = |v: &Value| lines(&v["path"]).into_iter().find(|l| l.contains("honest")).unwrap();
+        let done = t.ok("finish", json!({"id": id, "seen": true}));
+        let line = written(&done);
+        assert!(line.starts_with("Today the honest seller ") && line.ends_with(" sells"), "{line}");
+        assert!(!line.contains("SOMEBODY") && line.chars().count() > 35, "{line}");
+        assert_eq!(lines(&done["path"]).len(), 3);
+        // The paragraph itself goes: the value has no place any more. Undone, it is there again.
+        change("delete", 1, json!({}));
+        assert_eq!(t.ok("returning", args.clone())["counts"]["missing"], 1);
+        t.ok("returned_undo", args.clone());
+        assert_eq!(place(&t.ok("returning", args)).1, "SOMEBODY");
+    }
+
+    /// Typing beside a hidden value or in it: the mark stays on the value and on nothing else.
+    #[test]
+    fn marks_follow_what_is_typed_around_them() {
+        let t = table("typing");
+        let id = t.open(&["1.2. Продавец Зуев Игорь Павлович продаёт дом", "Город Минск"]);
+        let hidden = |v: &Value| -> Vec<String> {
+            let all = v["paragraphs"][0]["pieces"].as_array().unwrap().iter().filter(|x| x["kind"].is_string());
+            all.map(|x| x["text"].as_str().unwrap().to_string()).collect()
+        };
+        for (text, wanted) in [
+            ("1.2. Настоящим продавец Зуев Игорь Павлович продаёт дом", "Зуев Игорь Павлович"),
+            ("1.2. Настоящим продавец Зуев Игорь Павлович продаёт дом Журавскому", "Зуев Игорь Павлович"),
+            ("1.2. Настоящим продавец Зуев Игорь Петрович продаёт дом Журавскому", "Зуев Игорь Петрович"),
+            ("Зуев Игорь Петрович продаёт дом Журавскому", "Зуев Игорь Петрович"),
+        ] {
+            let v = t.ok("edit", json!({"id": id, "paragraph": 0, "text": text}));
+            assert_eq!(hidden(&v), [wanted], "{text}");
+            assert_eq!(v["paragraphs"][0]["fresh"], true, "and it is searched before saving");
+        }
+        let v = t.ok("edit", json!({"id": id, "paragraph": 0, "text": "Зуев Игорь продаёт дом Журавскому"}));
+        assert_eq!(hidden(&v), ["Зуев Игорь"]);
+        // The stand-in for the model does not know the shorter name, so a person has to read the page.
+        assert_eq!(t.desk.call("save", &json!({ "id": id })).unwrap()["step"], "reading");
+        t.wait();
+        t.ok("checked", json!({ "id": id }));
+        assert_eq!(t.ok("review", json!({ "id": id }))["doubts"], 1, "the name that was typed is asked about");
+        t.ok("hide_all", json!({ "id": id }));
+        let sent = lines(&t.ok("save", json!({ "id": id }))["path"]).concat();
+        assert!(
+            !sent.contains("Зуев")
+                && !sent.contains("Игорь")
+                && !sent.contains("Журавск")
+                && sent.contains("продаёт дом")
+        );
+    }
+
+    /// A correction made while an earlier one is being read is never lost: nothing is saved before it is read too, and a
+    /// page that the model could not vouch for stays to be read by a person whatever comes in between.
+    #[test]
+    fn a_correction_during_the_reading_is_read_as_well() {
+        struct Gated(Arc<AtomicBool>);
+        impl Finder for Gated {
+            fn find(&mut self, _: &str) -> Result<Vec<(Kind, String)>, FindError> {
+                while !self.0.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(vec![])
+            }
+        }
+        impl Mind for Gated {}
+        impl Phrases for Gated {
+            fn translate(&mut self, _: &str, _: Lang, _: Lang) -> Option<String> {
+                None
+            }
+        }
+        let gate = Arc::new(AtomicBool::new(true));
+        let mut t = table("race");
+        let own = Arc::clone(&gate);
+        t.desk = desk(&t.dir, &[t.dir.join("Ширма")], Box::new(move |_, _| Ok(Box::new(Gated(Arc::clone(&own))))));
+        let id = t.open(&["Дом стоит у реки", "Сад большой"]);
+        let args = json!({ "id": id });
+        let edit = |i: usize, text: &str| t.ok("edit", json!({"id": id, "paragraph": i, "text": text}));
+        let save = || t.desk.call("save", &args);
+        edit(0, "Дом продают Зуев, Ромашкин и Стрельцов у реки");
+        gate.store(false, Ordering::Relaxed);
+        assert_eq!(save().unwrap()["step"], "reading");
+        std::thread::sleep(Duration::from_millis(60));
+        edit(1, "Сад большой, тел. +375 29 555-17-43");
+        gate.store(true, Ordering::Relaxed);
+        t.wait();
+        // The reading saw another text, so it counts for nothing and begins again.
+        assert_eq!(save().unwrap()["step"], "reading");
+        t.wait();
+        // The model passes over three words that look like names: a person has to read the page.
+        assert_eq!(t.ok("review", args.clone())["unchecked"], true);
+        for _ in 0..3 {
+            assert_eq!(save().unwrap_err(), texts::UNCHECKED_LEFT);
+        }
+        // Another correction does not take the question away, and a confirmed page with new words is read again.
+        edit(1, "Сад очень большой, тел. +375 29 555-17-43");
+        assert_eq!(save().unwrap_err(), texts::UNCHECKED_LEFT);
+        t.ok("checked", args.clone());
+        assert_eq!(save().unwrap_err(), texts::DOUBTS_LEFT);
+        t.ok("hide_all", args.clone());
+        assert_eq!(save().unwrap()["step"], "reading");
+        t.wait();
+        // The new words are asked about once, and then nothing holds the file back.
+        assert_eq!(save().unwrap_err(), texts::UNCHECKED_LEFT);
+        t.ok("checked", args.clone());
+        let sent = lines(&save().unwrap()["path"]).concat();
+        assert!(!sent.contains("Зуев") && !sent.contains("555-17-43"), "{sent}");
+    }
+
+    /// A paper in two languages: each choice is a version of its own with its own changes.
+    #[test]
+    fn each_language_keeps_its_changes() {
+        let t = table("languages");
+        let id = &paper(&t, &["Русский текст", "Вторая страница"]);
+        let args = json!({ "id": id });
+        assert_eq!(t.ok("compare", args.clone())["languages"], json!(null));
+        assert!(t.desk.call("compare_language", &json!({"id": id, "take": "be"})).is_err(), "there is only one");
+        let both = |taken| Some(Languages { found: vec![Lang::Ru, Lang::Be], taken });
+        let mut case = t.desk.case(id).unwrap();
+        let unread = case.unread.as_mut().unwrap();
+        (unread.form, unread.take) = (Form::Text, Take::Only(Lang::Ru));
+        unread.compare.as_mut().unwrap().languages = both(Some(Lang::Ru));
+        t.desk.update(id, &case).unwrap();
+        t.ok("edit", json!({"id": id, "paragraph": 0, "text": "Русский текст, правка"}));
+        for (take, taken, text) in
+            [(Take::Only(Lang::Be), Some(Lang::Be), "Беларускі тэкст"), (Take::Both, None, "Абодва, оба")]
+        {
+            // As `reshape` leaves it.
+            let mut case = t.desk.case(id).unwrap();
+            let data = Package::plain(&[text, "два"]).write().unwrap();
+            let part = case.spare_part();
+            assert!(!case.needed().contains(part.as_deref().unwrap()), "no version is written over");
+            t.desk.vault.put(id, part.as_deref().unwrap(), &data).unwrap();
+            let ps = Package::read(&data).unwrap().paragraphs().unwrap();
+            case.swap(Version {
+                form: Form::Text,
+                take,
+                part,
+                own: None,
+                first: None,
+                patches: vec![],
+                review: Review { findings: vec![vec![]; 2], ..Review::default() },
+                reading: reading(&ps),
+                seen: vec![],
+                looks: vec![],
+                compare: Compare { starts: vec![0, 1], languages: both(taken), ..Compare::default() },
+                combs: true,
+                trail: Trail::default(),
+            });
+            t.desk.update(id, &case).unwrap();
+            clear_out(&t.desk.vault, id, &case);
+        }
+        let seen = |take: &str| {
+            assert_eq!(t.ok("compare_language", json!({"id": id, "take": take}))["step"], "compare");
+            let view = t.ok("compare", args.clone());
+            let taken = if take == "both" { json!(null) } else { json!(take) };
+            assert_eq!(view["languages"], json!({"found": ["ru", "be"], "taken": taken}));
+            view["lines"][0]["text"].as_str().unwrap().to_string()
+        };
+        assert_eq!(seen("both"), "Абодва, оба");
+        assert_eq!(seen("be"), "Беларускі тэкст");
+        t.ok("edit", json!({"id": id, "paragraph": 0, "text": "Беларускі, праўка"}));
+        assert_eq!(seen("ru"), "Русский текст, правка");
+        assert_eq!(seen("be"), "Беларускі, праўка");
+        assert!(t.desk.call("compare_language", &json!({"id": id, "take": "en"})).is_err());
+        t.ok("compared", args.clone());
+        assert_eq!(t.wait()["id"], json!(id));
+        assert_eq!(t.desk.vault.parts(id).unwrap().len(), 2, "one document is left");
+        let case = serde_json::to_string(&t.desk.case(id).unwrap()).unwrap();
+        assert!(!case.contains("Русский") && !case.contains("Абодва"), "nothing of the texts that were not taken");
+    }
+
+    /// Both forms of one document keep their own changes.
+    #[test]
+    fn each_form_keeps_its_changes() {
+        let t = table("forms");
+        let id = &paper(&t, &["Первая страница", "Вторая страница", "Третья страница"]);
+        let args = json!({ "id": id });
+        t.ok("edit", json!({"id": id, "paragraph": 0, "text": "Первая страница, правка"}));
+        // As `reshape` leaves it: the reading of the paper itself needs the library for PDF.
+        let mut case = t.desk.case(id).unwrap();
+        let data = Package::plain(&["Копия", "два", "три"]).write().unwrap();
+        t.desk.vault.put(id, SECOND, &data).unwrap();
+        let ps = Package::read(&data).unwrap().paragraphs().unwrap();
+        case.swap(Version {
+            form: Form::Copy,
+            take: Take::Auto,
+            part: Some(SECOND.into()),
+            own: None,
+            first: None,
+            patches: vec![],
+            review: Review { findings: vec![vec![]; 3], ..Review::default() },
+            reading: reading(&ps),
+            seen: vec![],
+            looks: vec![],
+            compare: Compare { starts: vec![0, 1, 2], ..Compare::default() },
+            combs: true,
+            trail: Trail::default(),
+        });
+        t.desk.update(id, &case).unwrap();
+        clear_out(&t.desk.vault, id, &case);
+        let view = t.ok("compare", args.clone());
+        assert_eq!((&view["form"], &view["other"]), (&json!("copy"), &json!(true)));
+        assert_eq!(view["lines"][0]["text"], "Копия");
+        t.ok("edit", json!({"id": id, "paragraph": 0, "text": "Копия, правка"}));
+        for (form, text) in [("text", "Первая страница, правка"), ("copy", "Копия, правка"), ("copy", "Копия, правка")]
+        {
+            assert_eq!(t.ok("compare_form", json!({"id": id, "form": form}))["step"], "compare");
+            let view = t.ok("compare", args.clone());
+            assert_eq!((&view["lines"][0]["text"], &view["undo"]), (&json!(text), &json!(true)));
+        }
+        assert_eq!(lock(&t.desk.shared.settings).form, Some(Form::Copy), "the next document begins so");
+        t.ok("compared", args.clone());
+        assert_eq!(t.wait()["id"], json!(id));
+        assert_eq!(t.desk.vault.parts(id).unwrap().len(), 2, "one document is left");
+        assert_eq!(t.ok("review", args.clone())["paragraphs"][0]["pieces"][0]["text"], "Копия, правка");
     }
 
     /// What Word does with the copy, and the window until the core says that the file can be taken.
@@ -4256,6 +5865,22 @@ mod tests {
         let saved = lines(&t.ok("save", args.clone())["path"]);
         assert_eq!(saved[1], changed[1]);
         assert!(saved.len() == 4 && !saved.concat().contains("Ромашкин"), "{saved:?}");
+    }
+
+    #[test]
+    fn hidden_by_hand_and_then_found_stays_hidden_when_its_kind_is_switched_off() {
+        let t = table("rework-kept");
+        let id = &t.open(&["Кодовое слово зуев", "Конец"]);
+        let args = json!({ "id": id });
+        t.ok("hide", json!({"id": id, "paragraph": 0, "from": 14, "to": 18}));
+        in_word(&t, id, |p| write_doc(p, &["Зуев Игорь Павлович", "Конец"]));
+        t.ok("rework_take", args.clone());
+        t.wait();
+        assert_eq!(pieces(&t.ok("review", args.clone()), "Person").len(), 1, "now the search finds it itself");
+        t.ok("kind", json!({"id": id, "name": "Person", "on": false}));
+        t.ok("hide_all", args.clone());
+        let saved = lines(&t.ok("save", args.clone())["path"]);
+        assert!(!saved.concat().contains("Зуев"), "{saved:?}");
     }
 
     #[test]
@@ -4401,7 +6026,7 @@ mod tests {
         assert_eq!((&home["last"], &home["cases"][0]["state"]), (&json!(id), &json!("returned")));
         assert_eq!(t.ok("resume", json!({ "id": id }))["step"], "matching");
         assert_eq!(t.wait()["state"], "ready");
-        let out = lines(&t.ok("finish", json!({ "id": id }))["path"]);
+        let out = lines(&t.ok("finish", json!({"id": id, "seen": true}))["path"]);
         assert!(out[0].contains("Zuyeu Ihar"), "{out:?}");
         let home = t.ok("home", json!({}));
         assert_eq!((&home["last"], &home["cases"][0]["state"]), (&Value::Null, &json!("ready")));
@@ -4642,6 +6267,233 @@ mod tests {
             let clock = std::time::Instant::now();
             t.ok(command, json!({ "id": id }));
             eprintln!("{command} {:?}", clock.elapsed());
+        }
+    }
+
+    /// An English letter that comes back in Belarusian with its stand-ins written by ear.
+    fn returned(name: &str) -> (Table, String) {
+        let t = table(name);
+        let lines =
+            ["Patient Julian Edmund Thistleford was seen.", "Send the letter to Rosalind Crane.", "Nothing else."];
+        let id = t.open(&lines);
+        t.ok("keep_all", json!({ "id": id }));
+        t.ok("checked", json!({ "id": id }));
+        t.ok("hide", json!({"id": id, "paragraph": 0, "from": 8, "to": 33}));
+        t.ok("hide", json!({"id": id, "paragraph": 1, "from": 19, "to": 33}));
+        let masked = lines_of(&t, &id);
+        let ear = |line: &str, cut: &str, end: &str| {
+            let mock = line.strip_prefix(cut).and_then(|l| l.strip_suffix(end)).expect("the text around stays");
+            crate::foreign::cyrillic(mock, Lang::En, Lang::Be)
+        };
+        let (first, second) = (ear(&masked[0], "Patient ", " was seen."), ear(&masked[1], "Send the letter to ", "."));
+        // The surname of the second person has changed beyond recognition.
+        let second = second.split(' ').next().unwrap().to_string();
+        let sent = format!(
+            "Пацыента {first} агледзелі ўчора.\n\nАдпраўце ліст: {second} Щюъ.\n\nБольш нічога няма ў гэтым лісце."
+        );
+        t.ok("pasted", json!({"text": sent, "id": id}));
+        t.wait();
+        (t, id)
+    }
+
+    fn lines_of(t: &Table, id: &str) -> Vec<String> {
+        lines(&t.ok("save", json!({ "id": id }))["path"])
+    }
+
+    #[test]
+    fn a_returned_translation_is_one_table() {
+        let (t, id) = returned("returning");
+        let list = t.ok("returning", json!({ "id": id }));
+        assert_eq!((&list["to"], &list["can_save"]), (&json!("be"), &json!(false)), "{list}");
+        assert_eq!(list["counts"]["missing"], 1, "{list}");
+        let rows = list["rows"].as_array().unwrap();
+        assert_eq!((&rows[0]["state"], &rows[0]["original"]), (&json!("missing"), &json!("Rosalind Crane")));
+        assert_eq!(rows[0]["places"][0]["source_before"], "Send the letter to ");
+        assert_eq!(rows[1]["result"], "Джуліян Эдмунд Тыслфард");
+        assert_eq!(rows[1]["places"][0]["before"], "Пацыента ");
+        assert_eq!(
+            (&rows[1]["places"][0]["name"], &rows[1]["places"][0]["n"]),
+            (&json!("word/document.xml"), &json!(0))
+        );
+        // Nothing is saved silently.
+        let done = t.ok("finish", json!({ "id": id }));
+        assert!(done["path"].is_null() && done["returning"]["counts"] == list["counts"], "{done}");
+
+        let missing = rows[0]["id"].clone();
+        let text = t.ok("returning_text", json!({ "id": id }));
+        let line = text["paragraphs"][1]["text"].as_str().unwrap().to_string();
+        let from = "Адпраўце ліст: ".chars().count();
+        let to = line.chars().count() - 1;
+        let put = json!({"id": id, "row": missing, "paragraph": 1, "from": from, "to": to});
+        let list = t.ok("returning_put", put.clone());
+        assert_eq!((&list["counts"]["missing"], &list["can_save"]), (&json!(0), &json!(true)), "{list}");
+        // Kept in the case, so another look gives the same; one step back takes it away.
+        assert_eq!(t.ok("returning", json!({ "id": id })), list);
+        assert_eq!(t.ok("returning_undo", json!({ "id": id }))["counts"]["missing"], 1);
+        t.ok("returning_put", put);
+        let taken = t.ok("returning_take", json!({"id": id, "row": missing, "paragraph": 1, "from": from}));
+        assert_eq!(taken["counts"]["missing"], 1, "{taken}");
+        t.ok("returning_undo", json!({ "id": id }));
+
+        let other = rows[1]["id"].clone();
+        let list = t.ok("returning_change", json!({"id": id, "row": other, "result": "Джуліян Эдмунд Цісалвуд"}));
+        let row = list["rows"].as_array().unwrap().iter().find(|r| r["id"] == other).unwrap().clone();
+        assert_eq!(row["result"], "Джуліян Эдмунд Цісалвуд");
+        // Several forms are agreed to in one step, and taken back in one.
+        let before = t.ok("returning", json!({ "id": id }))["counts"].clone();
+        let both = json!({"id": id, "row": missing, "with": [other]});
+        t.ok("returning_accept", both.clone());
+        assert_eq!(t.ok("returning_undo", json!({ "id": id }))["counts"], before);
+        let list = t.ok("returning_accept", both);
+        assert_eq!(list["counts"], json!({"missing": 0, "check": 0, "ready": 2, "look": 0}), "{list}");
+        let out = lines(&t.ok("finish", json!({ "id": id }))["path"]);
+        assert_eq!(out[0], "Пацыента Джуліян Эдмунд Цісалвуд агледзелі ўчора.");
+        assert_eq!(out[1], "Адпраўце ліст: Разалінд Крэйн.");
+    }
+
+    #[test]
+    fn unchecked_rows_are_told_once_and_do_not_forbid_saving() {
+        let (t, id) = returned("unchecked");
+        let row = t.ok("returning", json!({ "id": id }))["rows"][0]["id"].clone();
+        t.ok("returning_put", json!({"id": id, "row": row, "paragraph": 1, "from": 16, "to": 16}));
+        let done = t.ok("finish", json!({ "id": id }));
+        assert!(done["path"].is_null() && done["returning"]["can_save"] == true, "{done}");
+        assert_ne!(done["returning"]["counts"]["check"], 0);
+        assert!(t.ok("finish", json!({"id": id, "seen": true}))["path"].is_string());
+        // An unknown row changes nothing.
+        assert!(t.desk.call("returning_accept", &json!({"id": id, "row": "0"})).is_err());
+    }
+
+    #[test]
+    fn the_table_shows_what_is_written_in_every_place() {
+        let t = table("shown");
+        let text = [
+            "Send it to Mr Julian Thistleford now.",
+            "Born on 14 March 1961 here.",
+            "The number is KDM-418-2057 there.",
+        ];
+        let id = t.open(&text);
+        t.ok("keep_all", json!({ "id": id }));
+        t.ok("checked", json!({ "id": id }));
+        for (paragraph, from, to) in [(0, 11, 32), (1, 8, 21), (2, 14, 26)] {
+            t.ok("hide", json!({"id": id, "paragraph": paragraph, "from": from, "to": to}));
+        }
+        let masked = lines_of(&t, &id);
+        let cut = |n: usize, a: &str, b: &str| {
+            masked[n].strip_prefix(a).and_then(|l| l.strip_suffix(b)).expect("the text around stays").to_string()
+        };
+        let (name, date) = (cut(0, "Send it to Mr ", " now."), cut(1, "Born on ", " here."));
+        let born = crate::lang::plain_date(crate::lang::dates(&date)[0].date, Lang::Be);
+        let sent = format!(
+            "Дашліце гэта: спадар {} зараз.\n\nНарадзіўся {born} тут.\n\nНумар {} запісаны там.",
+            crate::foreign::cyrillic(&name, Lang::En, Lang::Be),
+            cut(2, "The number is ", " there."),
+        );
+        t.ok("pasted", json!({"text": sent, "id": id}));
+        t.wait();
+        let list = t.ok("returning", json!({ "id": id }));
+        let of = |list: &Value, original: &str| -> Value {
+            let rows = list["rows"].as_array().unwrap();
+            rows.iter().find(|r| r["original"] == original).unwrap_or_else(|| panic!("{original}: {list}")).clone()
+        };
+        let person = of(&list, "Mr Julian Thistleford");
+        assert_eq!(
+            (&person["result"], &person["places"][0]["shown"]),
+            (&json!("Спадар Джуліян Тыслфард"), &json!("Джуліян Тыслфард"))
+        );
+        let born = of(&list, "14 March 1961");
+        assert_eq!(
+            (&born["result"], &born["places"][0]["shown"]),
+            (&json!("14 сакавіка 1961"), &json!("14 сакавіка 1961"))
+        );
+        assert_eq!(born["state"], "ready", "{born}");
+        // The person may correct a number as well, and the file gets what the table shows.
+        let number = of(&list, "KDM-418-2057")["id"].clone();
+        let list = t.ok("returning_change", json!({"id": id, "row": number, "result": "KDM-418-2058"}));
+        assert_eq!(of(&list, "KDM-418-2057")["places"][0]["shown"], "KDM-418-2058");
+        let out = lines(&t.ok("finish", json!({"id": id, "seen": true}))["path"]);
+        assert_eq!(out[0], "Дашліце гэта: спадар Джуліян Тыслфард зараз.");
+        assert_eq!(out[1], "Нарадзіўся 14 сакавіка 1961 тут.");
+        assert_eq!(out[2], "Нумар KDM-418-2058 запісаны там.");
+    }
+
+    /// A whole page with fixed stand-ins and a translation of it that was written by hand, not made by the program.
+    #[test]
+    fn a_translated_page_shows_what_the_file_gets() {
+        macro_rules! page {
+            ($name:literal) => {
+                include_str!(concat!("../../../tests/fixtures/synthetic/returned/", $name)).lines().collect::<Vec<_>>()
+            };
+        }
+        let (original, translation) = (page!("original.txt"), page!("translation.txt"));
+        let pairs: Vec<Vec<&str>> = page!("pairs.txt").iter().map(|l| l.split('|').collect()).collect();
+        let t = table("page");
+        let mut case = Case::new("page.docx".into(), Lang::En);
+        case.review.findings = vec![vec![]; original.len()];
+        for (paragraph, line) in original.iter().enumerate() {
+            for p in &pairs {
+                let kind: Kind = serde_json::from_value(json!(p[0])).unwrap();
+                case.replacements.extend(line.match_indices(p[1]).map(|(at, _)| Replacement {
+                    paragraph,
+                    range: at..at + p[1].len(),
+                    kind,
+                    original: p[1].into(),
+                    mock: p[2].into(),
+                }));
+            }
+        }
+        case.replacements.sort_by_key(|r| (r.paragraph, r.range.start));
+        assert_eq!(case.replacements.len(), pairs.len());
+        case.masked = Some(t.dir.join("sent.docx"));
+        let id = t.desk.vault.add(&case, &Package::plain(&original).write().unwrap()).unwrap();
+        t.ok("pasted", json!({"text": translation.join("\n\n"), "id": id}));
+        assert_eq!(t.wait()["state"], "ready");
+
+        let list = t.ok("returning", json!({ "id": id }));
+        assert_eq!((&list["from"], &list["to"]), (&json!("en"), &json!("be")));
+        // The translator put the number of the house after the street. Such an address is asked about, never guessed.
+        let list = match list["rows"].as_array().unwrap().iter().find(|r| r["state"] == "missing") {
+            Some(r) => {
+                assert_eq!(r["original"], "27 Millbrook Road", "{list}");
+                t.ok("returning_put", json!({"id": id, "row": r["id"], "paragraph": 3, "from": 7, "to": 22}))
+            }
+            None => list,
+        };
+        assert_eq!((&list["counts"]["missing"], &list["counts"]["look"]), (&json!(0), &json!(0)), "{list}");
+        let text = t.ok("returning_text", json!({ "id": id }));
+        let shown: Vec<String> = text["paragraphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                let line: Vec<u16> = p["text"].as_str().unwrap().encode_utf16().collect();
+                let (mut out, mut from) = (String::new(), 0);
+                for m in p["marks"].as_array().unwrap() {
+                    let (start, end) = (m["from"].as_u64().unwrap() as usize, m["to"].as_u64().unwrap() as usize);
+                    out += &String::from_utf16(&line[from..start]).unwrap();
+                    out += m["shown"].as_str().unwrap();
+                    from = end;
+                }
+                out + &String::from_utf16(&line[from..]).unwrap()
+            })
+            .collect();
+        let out = lines(&t.ok("finish", json!({"id": id, "seen": true}))["path"]);
+        assert_eq!(out, shown);
+        // The words between the values are those of the translator, a title is not said twice, no stand-in stays.
+        assert_eq!(out[0], translation[0]);
+        assert_eq!(out[2], "Дата нараджэння: 9 кастрычніка 1957 года");
+        assert!(out[1].starts_with("Пацыент: спадар ") && out[1].ends_with(" Хартлі"), "{}", out[1]);
+        assert!(out[3].contains("27") && out[3].ends_with(", LA9 9ZZ"), "{}", out[3]);
+        assert_eq!(out[4], "Нумар запісу: QTN-580-3316");
+        assert_eq!(out[5], "Спадар Э. Р. Хартлі паступіў у аддзяленне 3 лютага 2026 года.");
+        assert!(out[6].ends_with(", тэлефон 01539 555 0142."), "{}", out[6]);
+        assert!(out[7].starts_with("Спадар Хартлі вяртаецца дадому") && out[7].ends_with(" Хартлі."), "{}", out[7]);
+        let all = out.join("\n").to_lowercase();
+        assert!(!all.contains("спадар спадар") && !all.contains("доктарам доктар"), "{all}");
+        for mock in
+            ["гордан", "майлз", "фенвік", "хелен", "марлаў", "ірэн", "эшфілд", "данфард", "wkp", "cf5", "1954", "01632"]
+        {
+            assert!(!all.contains(mock), "{mock}: {all}");
         }
     }
 }

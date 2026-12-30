@@ -45,6 +45,7 @@ Limits: the handwriting is a font, stamps are drawn, and photos are made by calc
 - **Round trip.** Hide → restore without translation → the original text, on both sets.
 - **Changed translation.** Another transliteration, date and number formats, grammatical cases, merged and lost paragraphs: each is corrected or shown.
 - **The journey.** The commands of the window with a stand-in for the model.
+- **Changes on the page.** Every action on every thing of a document with tables, joined cells, stamps, page breaks and sections: whatever was not touched stays the same byte for byte, and Word's rules hold. Undo and redo over a restart; a name corrected on the page is hidden and comes back.
 - **Changes in Word.** Damaged, half-written, empty and locked files never replace the document; doubts follow their paragraphs; the way back; a restart in the middle; on Windows a file held as Word holds it.
 - **Updates.** Only a signed newer release is accepted, every byte of the installer is checked.
 

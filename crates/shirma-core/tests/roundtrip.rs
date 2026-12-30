@@ -3,7 +3,7 @@
 use shirma_core::detect::{self, FindError, Finder};
 use shirma_core::docx::Package;
 use shirma_core::lang::Lang;
-use shirma_core::restore::{NoPhrases, Source, language_of, restore, spellings};
+use shirma_core::restore::{NoPhrases, Restored, Source, language_of, readable, restore, spellings};
 use shirma_core::rules::Kind;
 use shirma_core::{hide, rules};
 use std::path::{Path, PathBuf};
@@ -67,7 +67,11 @@ fn a_file_hidden_and_restored_has_its_own_text() {
                 let list = spellings(&h.replacements, h.lang, h.lang, &mut NoPhrases);
                 let source =
                     Source { package: &package, paragraphs: &paragraphs, replacements: &h.replacements, lang: h.lang };
-                let back = restore(&source, &Package::read(&h.file).unwrap(), h.lang, &list).unwrap();
+                let sent = Package::read(&h.file).unwrap();
+                let back = restore(&source, &sent, h.lang, &list).unwrap();
+                for text in not_as_shown(&source, &sent, &back) {
+                    wrong.push(format!("{name}, {way}, seed {seed}: shown but not written {text:?}"));
+                }
                 let back = Package::read(&back.file).unwrap().paragraphs().unwrap();
                 assert_eq!(back.len(), paragraphs.len(), "{name}");
                 for (i, (a, b)) in paragraphs.iter().zip(&back).enumerate().filter(|(_, (a, b))| a.text != b.text) {
@@ -77,6 +81,24 @@ fn a_file_hidden_and_restored_has_its_own_text() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Paragraphs of the translation as the window shows them, with every value in its place, that the finished file does
+/// not have.
+fn not_as_shown(source: &Source, sent: &Package, back: &Restored) -> Vec<String> {
+    let solid = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let done = Package::read(&back.file).unwrap().paragraphs().unwrap();
+    let done = done.iter().map(|p| solid(&p.text)).collect::<Vec<_>>().join("\n");
+    let shown = readable(source, sent).unwrap().paragraphs().unwrap();
+    let texts = shown.into_iter().enumerate().filter_map(|(n, p)| {
+        let mut text = p.text;
+        let list: Vec<_> = back.spots.iter().filter(|s| s.paragraph == n).collect();
+        for s in list.iter().rev() {
+            text.replace_range(s.range.clone(), &s.shown);
+        }
+        (!list.is_empty() && !done.contains(&solid(&text))).then_some(text)
+    });
+    texts.collect()
 }
 
 /// Another word in each paragraph of a file: two letters are added to one that is not a part of a mock.
@@ -134,6 +156,9 @@ fn a_file_sent_back_untranslated_keeps_its_letters() {
                 let to = language_of(&source, &sent).unwrap();
                 let back =
                     restore(&source, &sent, to, &spellings(&h.replacements, h.lang, to, &mut NoPhrases)).unwrap();
+                for text in not_as_shown(&source, &sent, &back) {
+                    wrong.push(format!("{name}, {way}, seed {seed}: shown but not written {text:?}"));
+                }
                 let texts = Package::read(&back.file).unwrap().paragraphs().unwrap();
                 let told: Vec<usize> = back.missing.iter().map(|i| h.replacements[*i].paragraph).collect();
                 reported += told.len();
@@ -240,8 +265,9 @@ fn changed_initials_are_found_in_a_translation() {
                 let sent = to.replace("[]", &spellings(&[stand_in], lang, target, &mut NoPhrases)[0].text);
                 let known = spellings(&h.replacements, lang, target, &mut NoPhrases);
                 let source = Source { package: &package, paragraphs: &paragraphs, replacements: &h.replacements, lang };
-                let back = restore(&source, &Package::plain(&[&sent, to.split("[]").next().unwrap()]), target, &known);
-                let back = back.unwrap();
+                let sent_file = Package::plain(&[&sent, to.split("[]").next().unwrap()]);
+                let back = restore(&source, &sent_file, target, &known).unwrap();
+                assert_eq!(not_as_shown(&source, &sent_file, &back), Vec::<String>::new(), "{name} {seed}");
                 let text = Package::read(&back.file).unwrap().paragraphs().unwrap()[0].text.clone();
                 runs += 1;
                 if text != to.replace("[]", &known[0].text) {

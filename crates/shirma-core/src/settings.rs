@@ -1,7 +1,7 @@
 //! What the person has chosen once for all documents. Nothing here comes from a document.
 
 use crate::rules::Kind;
-use crate::vault::{VaultError, write_private};
+use crate::vault::{Form, VaultError, write_private};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,6 +19,8 @@ pub struct Settings {
     pub plain: Option<String>,
     /// The version whose news the person has read. Versions before 0.4 did not keep it.
     pub news: Option<String>,
+    /// What a Word document made from paper looks like, as the person has chosen it last.
+    pub form: Option<Form>,
 }
 
 const FILE: &str = "settings.json";
@@ -66,6 +68,7 @@ mod tests {
             speed: Some("quiet".into()),
             open: Some([Kind::Date].into()),
             plain: Some("1".into()),
+            form: Some(Form::Copy),
             news: None,
         };
         chosen.save(&dir).unwrap();

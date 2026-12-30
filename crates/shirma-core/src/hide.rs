@@ -3,11 +3,11 @@
 use crate::comb::{self, View};
 use crate::detect;
 use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit};
-use crate::lang::{Lang, distance, is_cyrillic, plain_latin, skeleton, to_latin};
-use crate::mock::{Mocker, keeps, split};
+use crate::lang::{self, Lang, distance, is_cyrillic, plain_latin, skeleton, to_latin};
+use crate::mock::{Mocker, keeps, keeps_in_name, split};
 use crate::ocr::plain_digit;
 use crate::restore::{self, Source};
-use crate::rules::{self, Finding, Kind};
+use crate::rules::{self, Finding, Kind, overlaps};
 use crate::sanitize::{self, Report};
 use crate::xml::{self, Scanner, TokenKind, splice};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,18 @@ pub fn hide_allowing(
     seed: u64,
     allowed: &BTreeSet<String>,
 ) -> Result<Hidden, DocxError> {
-    let mut keyed = BTreeSet::new();
+    hide_with(pkg, ps, findings, seed, (allowed, &BTreeSet::new()))
+}
+
+/// `keyed` holds the values for which the person wants a key and no made-up words, as [`identity`] writes them.
+pub(crate) fn hide_with(
+    pkg: &Package,
+    ps: &[Paragraph],
+    findings: &[Vec<Finding>],
+    seed: u64,
+    (allowed, keyed): (&BTreeSet<String>, &BTreeSet<String>),
+) -> Result<Hidden, DocxError> {
+    let mut keyed = keyed.clone();
     let mut best = hide_safely(pkg, ps, findings, seed, allowed, &keyed)?;
     for i in 1.. {
         // A file that leaks is not handed out at all, so there is nothing to restore.
@@ -81,7 +92,7 @@ pub fn hide_allowing(
             // Numbers come back by themselves more often than words do, and a key in one half of a paper looks like
             // another number beside the mock in the other half.
             let all = i > OTHER_WORDS + 1;
-            let values = places.map(|r| (r.kind, plain(&comb::solid(&r.original))));
+            let values = places.map(|r| (r.kind, r.original.clone()));
             keyed.extend(values.filter(|(k, v)| all || !twins::has_numbers(*k, v)).map(|(k, v)| identity(k, &v)));
         }
         let next = hide_safely(pkg, ps, findings, seed.wrapping_add(i.wrapping_mul(OTHER_SEED)), allowed, &keyed)?;
@@ -98,7 +109,8 @@ const KEYED: u64 = 3;
 const OTHER_SEED: u64 = 0xd1b5_4a32_d192_ed03;
 
 /// One name for all spellings of a number: they are treated in the same way.
-fn identity(kind: Kind, value: &str) -> String {
+pub(crate) fn identity(kind: Kind, value: &str) -> String {
+    let value = &plain(&comb::solid(value));
     if twins::has_numbers(kind, value) { twins::same_number(kind, value) } else { value.to_string() }
 }
 
@@ -111,7 +123,14 @@ pub(crate) fn not_back(pkg: &Package, ps: &[Paragraph], hidden: &Hidden) -> Resu
     }
     let source = Source { package: pkg, paragraphs: ps, replacements: list, lang: hidden.lang };
     let words = restore::spellings(list, hidden.lang, hidden.lang, &mut restore::NoPhrases);
-    let back = restore::restore_with(&source, &Package::read(&hidden.file)?, hidden.lang, &words, &|_| (), false)?;
+    let back = restore::restore_with(
+        &source,
+        &Package::read(&hidden.file)?,
+        hidden.lang,
+        &words,
+        &|_| (),
+        restore::Wish::default(),
+    )?;
     let back = Package::read(&back.file)?.paragraphs()?;
     if back.len() != ps.len() {
         return Ok(list.iter().map(|r| r.paragraph).collect::<BTreeSet<_>>().into_iter().collect());
@@ -334,7 +353,9 @@ fn hide_once(
             let own_key = own_keys.get(&own_name(f.kind, &value)).cloned();
             let mut mock = own_key.clone().unwrap_or_else(|| {
                 let own = mocker.mock(f.kind, &value);
-                twins.fit(f.kind, &value, own)
+                let fitted = twins.fit(f.kind, &value, own.clone());
+                // Another spelling of a number may bring digits that are real in this one.
+                if mocker.is_real(f.kind, &fitted) { own } else { fitted }
             });
             if ps[paragraph].comb || comb::is_loose(&original) {
                 // A box for every letter. The same letters must not stand for somebody else.
@@ -452,7 +473,8 @@ impl Secrets {
                         continue;
                     }
                     let ordinary = matches!(r.kind, Kind::Org | Kind::Address) && detect::is_ordinary(&t);
-                    if keeps(&t) || ordinary || !(capital || r.kind == Kind::Person) {
+                    let kept = if r.kind == Kind::Person { keeps_in_name(&t, &r.original) } else { keeps(&t) };
+                    if kept || ordinary || !(capital || r.kind == Kind::Person) {
                         continue;
                     }
                     if size == 3 && r.kind == Kind::Person {
@@ -554,7 +576,14 @@ impl Secrets {
     /// Where the secrets are, in bytes. Values are compared whole: "10000" inside another number does not count.
     fn hits(&self, text: &str, weak: bool) -> Vec<Range<usize>> {
         let mut out = self.places(text);
-        out.extend(tokens(text).into_iter().filter(|(_, t)| self.word(t, weak)).map(|(r, _)| r));
+        let mut named: Vec<Range<usize>> =
+            tokens(text).into_iter().filter(|(_, t)| self.word(t, weak)).map(|(r, _)| r).collect();
+        if !named.is_empty() {
+            // «5 Липня 2026», "5 March": the month stays though Mr March is hidden.
+            let dates: Vec<Range<usize>> = lang::dates(text).into_iter().map(|d| d.range).collect();
+            named.retain(|r| !dates.iter().any(|d| overlaps(d, r)));
+        }
+        out.extend(named);
         out
     }
 

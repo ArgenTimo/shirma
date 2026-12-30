@@ -33,6 +33,7 @@
 | `scan_page` | Rows, rules and pictures become the blocks of a Word page |
 | `scan_regions` | Seals and logos (PP-DocLayoutV4) |
 | `layout` | From letters on a page to paragraphs, columns and tables |
+| `shape` | Changes of the person on the page: delete, move, add, inside the Word file itself |
 | `blocks` | What a new Word document consists of, and writing it |
 | `fonts`, `widths` | Fonts of a PDF → fonts of Windows; heights of lines and widths of letters |
 | `edit`, `look` | Corrections of the text by the person; small pictures and scanned pages for the window |
@@ -69,7 +70,8 @@ Everything is saved at once, encrypted like the rest of the case:
 
 - **Reading.** The case and its source are saved before the first page. Each recognised page and each answer of the model goes into its own small file, named by a hash of what was asked. After a stop or a crash the same steps run again and take the ready answers; only the unfinished page is read again. When the document is read, these files are removed.
 - **Decisions and corrections** are written with the case, in one file, before the window sees them. Corrections of the text are kept as a list of changes over the stored document, so a file saved earlier is always restored to the text it was made from.
-- **The translation** and the corrected spellings are kept until the end of the case.
+- **The translation**, the corrected spellings, the values put in place by hand and the changes of its text are kept until the end of the case. The changes are patches over the file as it came; everything reads it through one function, so paragraph numbers agree.
+- **Removed things** are kept in the case beside the patches. In the stored text a processing instruction holds the place; it is taken out of everything that is searched, sent or saved as a file.
 
 What is heavy is bounded: a finished case not touched for 30 days loses the pictures of its pages; above 1 GiB in all, the oldest finished cases lose their pictures and then their text, only while their finished file is still on the disk. Unfinished cases are never touched: if they are what fills the disk, the start screen asks to delete what is not needed.
 
@@ -139,3 +141,9 @@ Versions and checksums of the models and libraries are in [`models.lock.json`](.
 ## Comparing pages
 
 `Unread.compare` in the case means that a PDF or a picture has been read and waits for the person; the search has not begun and nothing can be marked or saved. The source and the pieces of the reading stay until then, so turning one page reads only that page again. The command `compare` gives the window the XML of the document, its headers and footers with the corrections applied. `ui/sheets.js` draws exactly the subset of WordprocessingML that `blocks.rs` writes: **a new element in the writer needs a line in the renderer.** A document changed in Word comes with its styles and lists and is put into the same words first (see [Documents](06-documents.md#a-document-changed-in-word)). Pages are broken by CSS columns: the text of a section stands in columns of the size of its text area, one column is one sheet; pictures and tables anchored to the page are placed over it. No library and no network.
+
+**Changing things on the page.** The Word file is the only model of the document. The window knows a thing by its part, its kind (`p`, `t`, `r`, `d`: paragraph, table, row, drawing) and its number among those in the part; `state`, a hash of the parts, goes with every command, so a number never points into a file that has changed. `compare_change` lets `shape.rs` change the XML by cutting and inserting exact ranges, and the answer is the whole document again.
+- During a step `shape` puts instructions of its own into the XML: before the chosen things, before every paragraph with its number, and where the pages begin. Doubts, page starts and page pictures are carried by these marks, not guessed from the text.
+- The end of a section, a page break and things anchored to a paragraph stay when its text goes or moves: a paragraph without height holds them.
+- A step is stored in the case as patches together with what was known before and after it (`Trail`), so undo and redo survive a restart.
+- `Case.other` holds the other form of the document with its own part, patches and steps. The first switch makes it from the pieces of the reading, without recognition.

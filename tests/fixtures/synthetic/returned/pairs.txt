@@ -1,0 +1,12 @@
+Person|Mr Edwin Rowan Hartley|Mr Gordon Miles Fenwick
+Person|Mr E. R. Hartley|Mr G. M. Fenwick
+Person|Mr Hartley|Mr Fenwick
+Person|Alice Hartley|Irene Fenwick
+Person|Dr Nora Whitcombe|Dr Helen Marlow
+Birth|9 October 1957|21 June 1954
+Date|3 February 2026|11 March 2026
+Address|27 Millbrook Road|14 Ashfield Lane
+City|Kendal|Dunford
+Address|LA9 9ZZ|CF5 9ZZ
+DocNumber|QTN-580-3316|WKP-274-9051
+Phone|01539 555 0142|01632 555 0187

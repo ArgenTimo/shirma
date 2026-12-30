@@ -6,7 +6,7 @@ Every finding has a kind. `Kind::hidden_by_default()` is false for ordinary date
 
 One place may be found as several kinds. After the merge a finding keeps the main kind and the others in `also`, and it opens only when all of them are switched off: a switch never shows what another switch hides. A unit number beside a company ("Suite 5, … Ltd") is an address of its own; the company stays a company. Make findings with `Finding::new`, change the kind with `becomes`.
 
-Names that need no model: `rules::introduced` finds a name after a relative («со слов жены …»), after «зовут», in a greeting and after one initial; a well-known first name (`mock::known_name`) standing alone is hidden too. An ordinary word in such a place stays.
+Names that need no model: `rules::introduced` finds a name after a relative («со слов жены …»), after «зовут», in a greeting and after one initial; a well-known first name (`mock::known_name`) standing alone is hidden too. An ordinary word in such a place is a question (`detect/evidence.rs`, see below).
 
 Three layers add up: rules, the model, and a search across the whole document. The model only suggests: code decides whether a word can point at somebody.
 
@@ -21,6 +21,8 @@ Everything with a shape or a label is found without the model, so it does not de
 - Sums: next to a currency, or with two decimals where the table speaks of money. After «Итого», "Total", "Totale" two decimals are enough.
 - Addresses, postcodes, towns after `г.`, before a street, a postcode or a province in brackets.
 - People: initials with a surname, a name with a patronymic, a name after a title ("Mr", "Sig.ra") or after a label (`ФИО:`, "Cognome" in the cell before).
+- The words around are stronger than a list of words (`detect/evidence.rs`). «Липень», "Price", "Marzo" are ordinary words and surnames, so the lists alone must never keep one visible in silence. After the rules a second look goes over every place where somebody must be named and nothing is hidden. Hidden: the word after two initials (or before them, if nothing better stands after), after "Mr", "sig.", «господин», after a label of a surname («Фамилия: Май»), and the surname beside a first name with a patronymic. Asked about: the word after or before one initial, after «жена», "Dear", "Holder:", «Исп.», before a town phone on a line of its own («Липень 55 04 19»), beside a first name, letters that a scan spoiled, and the second word when both sides of the initials could be the name. Silent: actions («Согласовано»), labels of a person, countries, posts when the name is on the other side, letters of a list («А. … Б. … В. Приложения») and "U.S.", "P.O.".
+- A surname that is an ordinary word is hidden in its other cases too («Липеня», «Липеню»). At the start of a sentence, in a line of capitals and beside another ordinary Latin word ("Purchase Price") it is a question. In small letters it stays, and so does a month in a date («5 Ліпеня 2026», "5 March").
 - Organisations: a legal form with a name, a title in quotation marks after `предприятие`, an institution named after a place.
 
 There is no net for "any word with a digit" any more: it hid marks, hours and tables. Checksums are not verified, so a typo in a number does not cancel a finding.
@@ -83,8 +85,18 @@ Labels of forms and heads of tables in five languages are listed in `detect/labe
 
 - a town, a street and a postcode are hidden, whatever their words mean;
 - a house number alone in its cell is hidden when a street stands in the same record; «ДОМ | 37» without a street stays, and so do numbers under «Кол-во» or «ДНЕЙ»;
-- a trade, a mark or a level in capitals («ШВЕЙНЫЙ ЦЕХ», «ОПЛАЧЕН») is not asked about;
+- a trade, a mark or a level in capitals («ШВЕЙНЫЙ ЦЕХ», «ОПЛАЧЕН») is not asked about if a list knows every word of it as an ordinary one; any other word may be a name, and the usual rules decide;
 - free words (a reason, a note, a title) are treated as before: they may name anybody.
+
+A label answers the first filled cell after it and no other; only «УЛИЦА, ДОМ | ЛЕСНАЯ | 37» says itself that it has two answers. In a head row an unknown cell is a head only if all its words are ordinary or words of labels: somebody's name may stand there.
+
+A Latin word alone in a cell, or alone in the line after a label ("ROSSETTI", "Clara"), is a question unless a list knows it as an ordinary word: the form of a Latin word does not tell a surname. The words of English and Italian forms are in `answers.txt`. Words that are surnames or first names too ("Baker", "Bianca") are left out of it on purpose, so they are asked about; the few that stay in it ("Parent", "Total", "Street") are usual words of forms.
+
+`english.txt` (56 000 words, 0.5 MB) is a dictionary for the rest of English, made by `tests/tools/english.py` from SCOWL. It has no word that SCOWL knows as a name and none that 100 people or more had as a surname in the US Census of 2010 (www.census.gov, "Frequently Occurring Surnames", a work of the US government). It is the weakest list: it silences a word only where nothing speaks for a person. Beside a title ("Dr") or a found name its words are questions. Beside or under a label that asks for a name ("Surname", "Holder", "Signature", "Cognome") every word is a question, whatever the lists say. `surnames.txt` has the ordinary words that 1000 people or more bear ("Price", "Powers"): they are questions though the other lists know them.
+
+Measured on words nobody of us chose, each alone in a neutral cell. Cost: of 1094 different words with a capital from blank US tax forms, 169 are questions (15 %). These are tax forms only; other English forms and Italian ones are not measured this way. Safety: of the 1000 commonest US surnames that are also English words, 24 stay silent, all of them usual words of forms in `answers.txt` ("Street", "Driver", "Parent").
+
+SCOWL is Copyright 2000-2011 by Kevin Atkinson: "Permission to use, copy, modify, distribute and sell these word lists, the associated scripts, the output created from the scripts, and its documentation for any purpose is hereby granted without fee, provided that the above copyright notice appears in all copies and that both that copyright notice and this permission notice appear in supporting documentation. Kevin Atkinson makes no representations about the suitability of this array for any purpose. It is provided "as is" without express or implied warranty." The whole notice with its sources is in `packaging/licenses/SCOWL.txt`; the installer and `packaging/build-linux-app.sh` put it into the folder `licenses` of the program.
 
 ## Measuring
 

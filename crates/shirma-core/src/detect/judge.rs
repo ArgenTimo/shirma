@@ -69,7 +69,7 @@ fn is_code(word: &str) -> bool {
 }
 
 /// Frequent Italian surnames that have the base of an ordinary word: "conto", "corso".
-fn is_frequent_surname(word: &str) -> bool {
+pub(super) fn is_frequent_surname(word: &str) -> bool {
     ["conti", "conte", "longo", "corsi", "medici", "marchi"].contains(&word.to_lowercase().as_str())
 }
 
@@ -128,12 +128,18 @@ fn abstract_shape(word: &str) -> bool {
 }
 
 /// «Белорусский», «Российской»: these adjectives belong to a country, not to a place in it.
-fn is_national(word: &str) -> bool {
+pub(super) fn is_national(word: &str) -> bool {
     const LIST: &str = "белорусск российск русск украинск итальянск европейск польск литовск латвийск немецк американск \
         английск французск союзн республиканск беларуск расійск украінск італьянск еўрапейск українськ російськ \
         білоруськ італійськ європейськ польськ евразийск еўразійск";
     let w = word.to_lowercase();
     LIST.split_whitespace().any(|l| w.strip_prefix(l).is_some_and(|rest| rest.chars().count() <= 3))
+}
+
+/// Posts that are frequent surnames: «Майстер», «Писарь».
+pub(super) fn is_listed_trade(word: &str) -> bool {
+    const LIST: &str = " мастер майстер майстар маистер ";
+    LIST.contains(&format!(" {} ", word.to_lowercase()))
 }
 
 /// Letters that a scanner could not read: capitals inside a word, two alphabets in one word, no vowels.
@@ -154,7 +160,10 @@ pub(super) fn is_rubbish(word: &str) -> bool {
     let cyrillic = word.chars().filter(|c| crate::lang::is_cyrillic(*c)).count();
     let vowel = |c: char| "аеёиоуыэюяіїєўaeiouyàèéìíòóùúäöüı".contains(c);
     let low = word.to_lowercase();
-    let run = low.split(vowel).map(|r| r.chars().filter(|c| c.is_alphabetic() && *c != 'ь').count()).max().unwrap_or(0);
+    // "Goldschmidt": three letters for one sound.
+    let sounds = low.replace("sch", "s");
+    let run =
+        sounds.split(vowel).map(|r| r.chars().filter(|c| c.is_alphabetic() && *c != 'ь').count()).max().unwrap_or(0);
     cyrillic > 0 && cyrillic < letters
         || MIXED.is_match(word) && !PREFIX.is_match(word) && !word.contains(['\'', '’'])
         || letters >= 4 && !low.contains(vowel)

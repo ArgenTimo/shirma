@@ -693,6 +693,13 @@ pub fn is_town_phone(text: &str) -> bool {
     WHOLE.is_match(text)
 }
 
+/// Where the name of who prepared a letter begins: after «Исп.», «Выканаўца», «Виконавець».
+pub fn after_prepared(text: &str) -> Vec<usize> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"{PREPARED}(?:\p{{Lu}})")));
+    let start = |m: regex::Match| m.end() - m.as_str().chars().next_back().map_or(0, char::len_utf8);
+    LABEL.find_iter(text).map(start).collect()
+}
+
 /// Whether a paragraph names who prepared the letter or ends with a name and initials.
 pub fn says_who_prepared(text: &str) -> bool {
     static WHO: LazyLock<Regex> =
@@ -809,6 +816,26 @@ pub fn labelled_names(text: &str) -> Vec<Range<usize>> {
 /// Names that the words around give away: «со слов жены Тамары», «его зовут Захар», «Рустам, добрый день», "Dear Una",
 /// «О. Мельничук». The caller drops ordinary words.
 pub fn introduced(text: &str) -> Vec<Range<usize>> {
+    // One initial and a surname.
+    static INITIAL: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:^|[^\p{L}\d.])(?P<v>\p{Lu}\.[ \u{a0}]?\p{Lu}[\p{L}'’ʼ-]{3,})"));
+    let initial = INITIAL.captures_iter(text).filter_map(|c| c.name("v"));
+    let initial = initial.filter(|m| !ends_with_lettered(&text[..m.start()]));
+    by_kin(text).into_iter().map(|(r, _)| r).chain(initial.map(|m| m.range())).collect()
+}
+
+/// «Витамин С. Препарат …», "Section B. Payments …": a letter of a list and the next sentence.
+pub fn ends_with_lettered(before: &str) -> bool {
+    static LETTERED: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?i)\b(?:витамин|вітамін|vitamin|групп|груп|приложени|додат|дадат|раздел|розділ|част|частин|част|класс|клас|блок|корпус|литер|літер|категори|катэгор|тип|вариант|варіант|пункт|section|part|appendix|annex|schedule|exhibit|figure|table|group|type|class|block|allegato|lettera|gruppo|parte|classe|tipo|sezione|punto)\p{L}{0,3}[ \u{a0}]*$",
+        )
+    });
+    LETTERED.is_match(before)
+}
+
+/// Names after a relative and in a greeting (`true`): «со слов жены Тамары», "Dear Una".
+pub fn by_kin(text: &str) -> Vec<(Range<usize>, bool)> {
     const NAME: &str = r"(?P<v>\p{Lu}[\p{L}'’ʼ-]+(?:[ \u{a0}]\p{Lu}[\p{L}'’ʼ-]+){0,2})";
     static KIN: LazyLock<Regex> = LazyLock::new(|| {
         re(&format!(
@@ -817,22 +844,12 @@ pub fn introduced(text: &str) -> Vec<Range<usize>> {
     });
     static GREETED: LazyLock<Regex> = LazyLock::new(|| {
         re(&format!(
-            r"(?m)(?:^[ \t]*{NAME}(?:,[ \u{{a0}}]*(?i:добр|здрав|привет|вітаю|прив[іи]т|дзень|good (?:morning|afternoon|evening)|buon))|\b(?:Dear|Hi|Hello|Ciao|Car[oa]|Gentile|(?i:уважаем\p{{L}}{{2}}|дорог(?:ой|ая)|шаноўн\p{{L}}{{1,2}}|шановн\p{{L}}{{1,2}}|здравствуйте|привет|привіт|вітаю|прывітанне)),?[ \u{{a0}}]+(?P<w>\p{{Lu}}[\p{{L}}'’ʼ-]+(?:[ \u{{a0}}]\p{{Lu}}[\p{{L}}'’ʼ-]+){{0,2}}))"
+            r"(?m)(?:^[ \t]*{NAME}(?:,[ \u{{a0}}]*(?i:добр|здрав|привет|вітаю|прив[іи]т|дзень|good (?:morning|afternoon|evening)|buon))|\b(?:Dear|Hi|Hello|Ciao|Car[oa]|Gentile|(?i:уважаем\p{{L}}{{2}}|дорог(?:ой|ая)|шаноўн\p{{L}}{{1,2}}|паважан\p{{L}}{{1,2}}|шановн\p{{L}}{{1,2}}|здравствуйте|привет|привіт|вітаю|прывітанне)),?[ \u{{a0}}]+(?P<w>\p{{Lu}}[\p{{L}}'’ʼ-]+(?:[ \u{{a0}}]\p{{Lu}}[\p{{L}}'’ʼ-]+){{0,2}}))"
         ))
     });
-    // One initial and a surname.
-    static INITIAL: LazyLock<Regex> =
-        LazyLock::new(|| re(r"(?:^|[^\p{L}\d.])(?P<v>\p{Lu}\.[ \u{a0}]?\p{Lu}[\p{L}'’ʼ-]{3,})"));
-    // «Витамин С. Препарат …», "Section B. Payments …": a letter of a list and the next sentence.
-    static LETTERED: LazyLock<Regex> = LazyLock::new(|| {
-        re(
-            r"(?i)\b(?:витамин|вітамін|vitamin|групп|груп|приложени|додат|дадат|раздел|розділ|част|частин|част|класс|клас|блок|корпус|литер|літер|категори|катэгор|тип|вариант|варіант|пункт|section|part|appendix|annex|schedule|exhibit|figure|table|group|type|class|block|allegato|lettera|gruppo|parte|classe|tipo|sezione|punto)\p{L}{0,3}[ \u{a0}]*$",
-        )
-    });
-    let initial = INITIAL.captures_iter(text).filter_map(|c| c.name("v"));
-    let initial = initial.filter(|m| !LETTERED.is_match(&text[..m.start()]));
-    let by_words = [&KIN, &GREETED].into_iter().flat_map(|r| r.captures_iter(text));
-    by_words.filter_map(|c| c.name("v").or(c.name("w"))).chain(initial).map(|m| m.range()).collect()
+    let by_kin = KIN.captures_iter(text).map(|c| (c, false));
+    let all = by_kin.chain(GREETED.captures_iter(text).map(|c| (c, true)));
+    all.filter_map(|(c, greeted)| Some((c.name("v").or(c.name("w"))?.range(), greeted))).collect()
 }
 
 /// Places named by their kind: «г. Старая Крушня», «Костромская обл.».

@@ -1,7 +1,7 @@
 """The whole journey in the real window on Windows. The document is invented; button captions come from the window."""
 import pathlib, subprocess, time
 from playwright.sync_api import sync_playwright
-from window import app, back, button, connect, documents, launch, read, save, say, shots, text, SECRETS
+from window import app, back, button, connect, documents, launch, read, save, say, shots, text, words, SECRETS
 
 source = documents / "Договор № 1 (копия).pdf"
 source.write_bytes(pathlib.Path("tests/fixtures/synthetic/contract.pdf").read_bytes())
@@ -53,7 +53,13 @@ with sync_playwright() as p:
     for secret in SECRETS:
         assert secret not in hidden, "real data is left in the file"
     say("saved a file without real data")
-    final = text(back(g, masked)); g.screenshot(path=shots / "7.png")
+    # The way back belongs to the document: the start screen names its next step, and a file dropped there is recognised.
+    g.evaluate("run(home)")
+    g.locator(".go").wait_for(timeout=60000); g.screenshot(path=shots / "6.png")
+    step = g.evaluate("T.nextStep.waiting")
+    assert g.locator(".go button").first.inner_text() == step, "the card does not name the next step"
+    assert g.locator(".cases li").first.get_by_role("button", name=step, exact=True).count(), "nor does the list"
+    final = text(back(g, masked, dropped=True, shot="7")); g.screenshot(path=shots / "7.png")
     for value in ["Ковалевич", "Мельникова", "2847561", "Барыкина", "BY86AKBB30120000751930000000"]:
         assert value in final, "the data did not come back"
     say("the data is back")
@@ -62,7 +68,7 @@ with sync_playwright() as p:
     scan = documents / "Скан.pdf"
     scan.write_bytes(pathlib.Path("tests/fixtures/synthetic/scan.pdf").read_bytes())
     say("scan:", read(g, scan, "8"))
-    seen = g.locator(".sheet").inner_text()
+    seen = words(g)
     for value in ["Ковалевич", "2847561", "Барыкина", "BY86AKBB30120000751930000000"]:
         assert value in seen, "the scan was misread: " + value
     say("the whole journey is done")

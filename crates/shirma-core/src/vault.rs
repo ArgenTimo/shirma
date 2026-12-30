@@ -1,9 +1,11 @@
 //! Cases: what was replaced with what. Stored only on this computer and only encrypted.
 
 use crate::hide::Replacement;
-use crate::lang::Lang;
+use crate::lang::{Lang, Take};
+use crate::restore::Pin;
 use crate::restore::Spelling;
 use crate::rules::{Finding, Kind};
+use crate::shape::Gone;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,8 @@ pub const TRANSLATION: &str = "translation";
 pub const PIECE: &str = "piece-";
 /// A document changed in Word; the rest of the name tells one change from another.
 pub const OWN: &str = "word-";
+/// The same document in its other form: see [`Version`].
+pub const SECOND: &str = "second";
 /// A small picture of a scanned page.
 pub const LOOK: &str = "look-";
 
@@ -72,6 +76,33 @@ pub struct Review {
     /// Hidden by hand, in lower case: a switch does not open these.
     #[serde(default)]
     pub by_hand: BTreeSet<String>,
+    /// Paragraphs changed after the search. Rules have looked at them; the model does so before the file is saved.
+    #[serde(default)]
+    pub fresh: BTreeSet<usize>,
+    /// Values the person has left visible, in lower case.
+    #[serde(default)]
+    pub left: BTreeSet<String>,
+    /// Values that get a key and no made-up words in the file for the translator: see [`crate::hide::identity`].
+    #[serde(default)]
+    pub keyed: BTreeSet<String>,
+}
+
+/// What a Word document made from paper looks like.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Form {
+    /// The text with its tables, easy to change.
+    #[default]
+    Text,
+    /// Every thing in its place, as on the page.
+    Copy,
+}
+
+impl Form {
+    /// Earlier versions knew only this one.
+    fn older() -> Self {
+        Self::Copy
+    }
 }
 
 /// A document whose reading is not finished yet.
@@ -86,6 +117,10 @@ pub struct Unread {
     pub converted: bool,
     /// Making it took long: pages were read from a PDF or from pictures.
     pub costly: bool,
+    #[serde(default = "Form::older")]
+    pub form: Form,
+    #[serde(default)]
+    pub take: Take,
     /// The person compares the pages with the original; the search waits for that.
     #[serde(default)]
     pub compare: Option<Compare>,
@@ -105,10 +140,53 @@ pub struct Compare {
     pub seen: BTreeSet<usize>,
     /// Quarters of a circle by which the person has turned a page.
     pub turns: BTreeMap<usize, u8>,
+    /// Stamps that are not in the document, as [`Form::Text`] wants it.
+    #[serde(default)]
+    pub stamps: Vec<LeftOut>,
+    /// Those of them, by their number, that have corners.
+    #[serde(default)]
+    pub corners: BTreeSet<usize>,
+    /// Only for a paper that says the same in two languages.
+    #[serde(default)]
+    pub languages: Option<Languages>,
     /// All pages are approved. What to do with the document is not chosen yet.
     #[serde(default)]
     pub agreed: bool,
 }
+
+/// The languages of a paper that says the same in each of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Languages {
+    pub found: Vec<Lang>,
+    /// The one that is in the document, or nothing when all of them are.
+    pub taken: Option<Lang>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Left {
+    #[default]
+    Stamp,
+    /// The same text in the other language.
+    Language,
+    /// Small print under a line, or the number of the page.
+    Caption,
+}
+
+/// What the original has and the document does not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeftOut {
+    #[serde(default)]
+    pub kind: Left,
+    /// Counted from 1.
+    pub page: usize,
+    /// Left, top, right, bottom as shares of the page. Nothing where the page was straightened so much that a frame
+    /// on the original would miss.
+    pub place: Option<[f32; 4]>,
+}
+
+// A share is never NaN.
+impl Eq for LeftOut {}
 
 /// The document is open in Word: the person changes it there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +206,56 @@ pub struct First {
     pub looks: Vec<(usize, usize)>,
     pub compare: Compare,
     pub combs: bool,
+    #[serde(default)]
+    pub trail: Trail,
+}
+
+/// What the person has changed on the pages, step by step. It lies in the case, so every step can be taken back after
+/// a restart as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trail {
+    pub done: Vec<Change>,
+    /// Taken back; the last one comes first again.
+    pub undone: Vec<Change>,
+}
+
+/// One step. Its patches are the last ones of the case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    /// Where the person was.
+    pub page: usize,
+    pub patches: Vec<Patch>,
+    /// Only words have changed: such a step is repeated when a page is read again.
+    pub words: bool,
+    pub before: Known,
+    pub after: Known,
+}
+
+/// What is known about the paragraphs by their numbers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    pub unchecked: Vec<Range<usize>>,
+    pub starts: Vec<usize>,
+    pub looks: Vec<(usize, usize)>,
+}
+
+/// The document made from paper in the form that is not shown now, with everything the person did there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub form: Form,
+    #[serde(default)]
+    pub take: Take,
+    pub part: Option<String>,
+    pub own: Option<String>,
+    pub first: Option<Box<First>>,
+    pub patches: Vec<Patch>,
+    pub review: Review,
+    pub reading: String,
+    pub seen: Vec<usize>,
+    pub looks: Vec<(usize, usize)>,
+    pub compare: Compare,
+    pub combs: bool,
+    pub trail: Trail,
 }
 
 /// A correction of the text: which letters of a part gave way to which. The original on the disk stays as it was, so
@@ -138,6 +266,24 @@ pub struct Patch {
     pub at: usize,
     pub old: String,
     pub new: String,
+}
+
+/// Changes of the translation, as [`Patch`]es over the file that was received.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Back {
+    pub patches: Vec<Patch>,
+    pub gone: Vec<Gone>,
+    /// The state before each change, for Undo.
+    pub steps: Vec<BackStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackStep {
+    /// How many patches there were.
+    pub patches: usize,
+    /// Paragraphs were removed, moved or added, and not only words changed.
+    pub shape: bool,
+    pub places: Vec<Pin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +349,23 @@ pub struct Case {
     pub own: Option<String>,
     #[serde(default)]
     pub first: Option<Box<First>>,
+    /// The part that holds the document as it was read, if it is not [`DOCUMENT`].
+    #[serde(default)]
+    pub part: Option<String>,
+    #[serde(default)]
+    pub trail: Trail,
+    /// What the person has removed. Only what still has its mark in the text can come back: see [`crate::shape`].
+    #[serde(default)]
+    pub gone: Vec<Gone>,
+    /// The one that was shown last is at the end.
+    #[serde(default)]
+    pub others: Vec<Version>,
+    /// What the person has changed in the translation that came back.
+    #[serde(default)]
+    pub back: Back,
+    /// What the person has done with the translation: which value stands where.
+    #[serde(default)]
+    pub hand: crate::desk::Hand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +376,50 @@ pub struct Made {
 }
 
 impl Case {
+    /// The part with the document as it was read.
+    pub fn base(&self) -> &str {
+        self.part.as_deref().unwrap_or(DOCUMENT)
+    }
+
+    /// The parts with a document that this case still needs.
+    pub fn needed(&self) -> BTreeSet<String> {
+        let one = |part: &Option<String>, own: &Option<String>, first: bool| {
+            let base = (own.is_none() || first).then(|| part.clone().unwrap_or_else(|| DOCUMENT.into()));
+            own.iter().cloned().chain(base).collect::<Vec<_>>()
+        };
+        let others = self.others.iter().flat_map(|o| one(&o.part, &o.own, o.first.is_some()));
+        one(&self.part, &self.own, self.first.is_some()).into_iter().chain(others).collect()
+    }
+
+    /// A part for one more version of the document: [`DOCUMENT`] itself is nothing.
+    pub fn spare_part(&self) -> Option<String> {
+        let used = |part: &Option<String>| self.part == *part || self.others.iter().any(|o| o.part == *part);
+        std::iter::once(None).chain((1..).map(|n| Some(format!("{SECOND}{n}")))).find(|p| !used(p)).flatten()
+    }
+
+    /// Puts another version of the document in the place of this one.
+    pub fn swap(&mut self, new: Version) {
+        let Some(unread) = self.unread.as_mut() else { return };
+        let Some(compare) = unread.compare.as_mut() else { return };
+        let page = compare.page;
+        let old = Version {
+            form: std::mem::replace(&mut unread.form, new.form),
+            take: std::mem::replace(&mut unread.take, new.take),
+            part: std::mem::replace(&mut self.part, new.part),
+            own: std::mem::replace(&mut self.own, new.own),
+            first: std::mem::replace(&mut self.first, new.first),
+            patches: std::mem::replace(&mut self.patches, new.patches),
+            review: std::mem::replace(&mut self.review, new.review),
+            reading: std::mem::replace(&mut self.reading, new.reading),
+            seen: std::mem::replace(&mut self.seen, new.seen),
+            looks: std::mem::replace(&mut self.looks, new.looks),
+            compare: std::mem::replace(compare, Compare { page, agreed: false, ..new.compare }),
+            combs: std::mem::replace(&mut self.combs, new.combs),
+            trail: std::mem::replace(&mut self.trail, new.trail),
+        };
+        self.others.push(old);
+    }
+
     pub fn new(title: String, lang: Lang) -> Self {
         Self {
             created: now(),
@@ -239,6 +446,12 @@ impl Case {
             rework: None,
             own: None,
             first: None,
+            part: None,
+            trail: Trail::default(),
+            gone: vec![],
+            others: vec![],
+            back: Back::default(),
+            hand: crate::desk::Hand::default(),
         }
     }
 
@@ -359,7 +572,7 @@ impl Vault {
     }
 
     pub fn document(&self, id: &str, case: &Case) -> Result<Vec<u8>, VaultError> {
-        self.open_sealed(id, case.own.as_deref().unwrap_or(DOCUMENT))
+        self.open_sealed(id, case.own.as_deref().unwrap_or(case.base()))
     }
 
     /// Where the working copy for Word lies. It is not encrypted, so it is there only while the person works on it;

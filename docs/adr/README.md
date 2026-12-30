@@ -8,6 +8,7 @@
 | 004 | Two installers, the model separate from updates | Proposed; in use. Checked on Windows Server 2025, waiting for Windows 11 |
 | 005 | The original as the assembly frame | Proposed; in use, waiting for M3-T5 |
 | 006 | Scans are read by PP-OCRv6 small (lines) and PP-OCRv5 mobile Cyrillic and Latin (letters) through ONNX Runtime | Proposed; in use since 0.2.0, waiting for the owner |
+| 007 | A document made from paper has two forms, "text" (default) and "copy" | Accepted by the owner |
 
 **001.** The core is in Rust: one executable file, fast work with large documents, shared code for Windows and Linux. The interface is through Tauri: the system WebView2, good accessibility, updating with our own small module (`shirma-update`) instead of the built-in one. Rejected: Electron (larger, a second language in the core), egui (weaker text handling and screen reader support).
 
@@ -22,3 +23,5 @@
 **006.** Three small models, about 26 MB together, on the processor, without the internet. The small detector finds lines; the Cyrillic model reads them; the Latin one rereads Latin lines and long numbers, where it is more exact. Apache-2.0. The [measurement](../12-models.md) compares one page per language and quality. Rejected: Tesseract (gave nothing on poor scans). Open: PP-OCRv6_small_rec_cyrillic reads poor Belarusian and Ukrainian pages better and English and Italian ones worse; with the Latin model beside it, it may be the better choice. Compare them inside the program and on real scans before accepting this decision.
 
 Recognition models, checked again on 29.12.2026: PP-OCRv6 small Cyrillic was compared inside the program on 55 invented scan pages with defects (be, uk, ru). It gave 4.7 % letter errors against 2.4 % for the current model, 27 wrong numbers against 6, and 39 pages with an unnoticed error against 4. The current model stays.
+
+**007.** The translator who uses the program wants nothing but text in the file: pictures and exact positions get in the way of editing and are redone after the translation anyway. The full copy stays as the second form. Both are made of the same pages already read, so the form can be changed without reading the scan again. Stamps are left out of the text form without a trace in the file; the window says how many there were and on which page.

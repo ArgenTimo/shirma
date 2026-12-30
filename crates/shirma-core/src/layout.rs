@@ -4,13 +4,16 @@
 //! The place of every line is known, so the room before a paragraph is counted from where Word will have got to.
 
 use crate::blocks::{
-    self, Align, Block, Cell, Color, Edge, Format, Leader, Origin, PAGE, PAGES, Para, Picture, Pitch, Place, Raise,
-    Run, Section, Stand, Style, Tab, TabKind, Table, Turn,
+    self, Align, Block, Cell, Color, Content, Edge, Format, Leader, Origin, PAGE, PAGES, Para, Picture, Pitch, Place,
+    Raise, Run, Section, Shows, Stand, Style, Tab, TabKind, Table, Turn,
 };
 use crate::docx::Package;
 use crate::fonts;
+use crate::lang::Take;
 use crate::ocr::superscript;
 use crate::pdf::{Art, Aside, Glyph, Page, Pen, Quality, Rect, Slot};
+use crate::plain::Plain;
+use crate::vault::{Form, Languages, LeftOut};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
@@ -113,8 +116,42 @@ pub fn document(pages: &[Page]) -> Package {
     traced(pages).0
 }
 
+/// The document in the form the person has chosen, with what was left out of it.
+pub fn document_as(pages: &[Page], form: Form) -> (Package, Vec<LeftOut>, Option<Languages>) {
+    let (package, _, left_out, languages) = traced_as(pages, form, Take::Auto);
+    (package, left_out, languages)
+}
+
 /// The same with the place where every paragraph was read, in the order of `Package::paragraphs`.
 pub(crate) fn traced(pages: &[Page]) -> (Package, Vec<Origin>) {
+    laid(pages, None)
+}
+
+/// In the text form also what was left out: the stamps, and the second text of a paper in two languages.
+pub(crate) fn traced_as(
+    pages: &[Page],
+    form: Form,
+    take: Take,
+) -> (Package, Vec<Origin>, Vec<LeftOut>, Option<Languages>) {
+    if form == Form::Copy {
+        let (package, origins) = laid(pages, None);
+        return (package, origins, vec![], None);
+    }
+    let both = Plain::of(pages, None);
+    let (package, origins) = laid(pages, Some(&both));
+    let Some((langs, better)) = both.languages() else { return (package, origins, both.left_out(), None) };
+    let found = langs.to_vec();
+    let taken = match take {
+        Take::Both => return (package, origins, both.left_out(), Some(Languages { found, taken: None })),
+        Take::Only(lang) if langs.contains(&lang) => lang,
+        Take::Only(_) | Take::Auto => better,
+    };
+    let one = Plain::of(pages, Some(taken));
+    let (package, origins) = laid(pages, Some(&one));
+    (package, origins, one.left_out(), Some(Languages { found, taken: Some(taken) }))
+}
+
+fn laid(pages: &[Page], plain: Option<&Plain>) -> (Package, Vec<Origin>) {
     let mut pages: Vec<Page> = pages.to_vec();
     // In a scan `ocr` has looked at the image itself, and a doubt about a number is reported there.
     let printed = pages.iter_mut().filter(|p| p.quality != Quality::Seen);
@@ -125,8 +162,16 @@ pub(crate) fn traced(pages: &[Page]) -> (Package, Vec<Origin>) {
     let mut from = 0;
     while from < pages.len() {
         let size = (pages[from].width, pages[from].height);
-        if let Some((mut blocks, margins)) = pages[from].blocks.take() {
+        if let Some((mut blocks, mut margins)) = pages[from].blocks.take() {
+            if let Some(plain) = plain {
+                if let Some(own) = pages[from].unstamped.take() {
+                    (blocks, margins) = own;
+                }
+                blocks = plain.page(blocks, &pages[from], from);
+                margins = Plain::margins(margins);
+            }
             came_from(&mut blocks, from);
+            let size = plain.map_or(size, |p| p.sheet(from, size));
             let edges = [20.0; 2];
             out.push(Section { blocks, width: size.0, height: size.1, margins, edges, ..Section::default() });
             from += 1;
@@ -136,8 +181,14 @@ pub(crate) fn traced(pages: &[Page]) -> (Package, Vec<Origin>) {
         let end = from + pages[from..].iter().take_while(same).count().max(1);
         // Word keeps one header for a section and one more for its first page.
         let end = (from + 2..end).find(|n| running[*n].text() != running[from + 1].text()).unwrap_or(end);
-        let mut section = section(&pages[from..end], from, &running[from..end], &words);
+        let mut section = section(&pages[from..end], from, &running[from..end], &words, plain);
         section.start = start.filter(|_| from == 0);
+        // Halves of lying sheets that follow each other stand upright, when all pages of the section are such.
+        if let Some(plain) = plain
+            && (from..end).all(|n| plain.sheet(n, size) != size)
+        {
+            (section.width, section.height) = plain.sheet(from, size);
+        }
         out.push(section);
         from = end;
     }
@@ -198,7 +249,7 @@ pub(crate) fn begins(origins: &[Origin], page: usize) -> usize {
 }
 
 /// Pages of one size. `number` is the first of them in the document.
-fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>) -> Section {
+fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>, plain: Option<&Plain>) -> Section {
     let (width, height) = (pages[0].width, pages[0].height);
     let mut ready: Vec<(Stuff, Sheet)> = pages.iter().map(sort_out).collect();
     let extents: Vec<Option<Rect>> = ready.iter().map(|(s, _)| extent(s)).collect();
@@ -235,9 +286,13 @@ fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>
         for t in aside {
             sideways(t, &mut blocks);
         }
-        came_from(&mut blocks, number + n);
         shift(&mut blocks, a - left, 0.0);
         let mut floats: Vec<Block> = sheet.floats.drain(..).map(Block::Picture).collect();
+        if let Some(plain) = plain {
+            floats.append(&mut blocks);
+            blocks = plain.page(std::mem::take(&mut floats), &pages[n], number + n);
+        }
+        came_from(&mut blocks, number + n);
         if n > 0 {
             // The page may have so much free room at the end without pulling a line or a row from the next one.
             let next = match blocks.first() {
@@ -250,6 +305,14 @@ fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>
             }
             if let Some(before) = ends.last_mut() {
                 before.2 = runs_on;
+            }
+            // A sentence stays whole on the sheet where it began; what follows it begins the next one.
+            if plain.is_some()
+                && runs_on
+                && matches!(out.blocks.last(), Some(Block::Para(_)))
+                && let Some(Block::Para(p)) = blocks.first_mut()
+            {
+                p.new_page = true;
             }
         }
         out.blocks.append(&mut floats);
@@ -264,7 +327,7 @@ fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>
     let bottom = spare.max(height - foot + 2.0).clamp(14.0, height * 0.5);
     for (n, (from, end, runs_on)) in ends.iter().enumerate() {
         let to = ends.get(n + 1).map_or(out.blocks.len(), |e| e.0);
-        if !runs_on {
+        if !runs_on && plain.is_none() {
             // The page before may leave a line of a common paragraph to this one.
             let more = n > 0 && ends[n - 1].2;
             let spare = if more { 1.5 * SPARE } else { SPARE };
@@ -275,6 +338,9 @@ fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>
     }
     // One point more on the right: Word rounds the widths of letters its own way.
     out.margins = [left, (width - border - 1.0).max(0.0), top, bottom];
+    if plain.is_some() {
+        out.margins = Plain::margins(out.margins);
+    }
     // An empty header or footer pushes the text too.
     out.edges = [(top - 1.0).clamp(0.0, 20.0), (bottom - 2.0).clamp(0.0, 20.0)];
     let sample = running.get(1).unwrap_or(&running[0]);
@@ -283,9 +349,13 @@ fn section(pages: &[Page], number: usize, running: &[Running], words: &Rc<Words>
         let Some(page) = page else { return Vec::new() };
         let (stuff, mut sheet) = sort_out(page);
         let mut zone = Zone { left, right: border, edge: right, y: at, narrow: false };
-        let mut blocks = region(stuff, &mut zone, &mut sheet);
+        let blocks = region(stuff, &mut zone, &mut sheet);
+        let mut blocks: Vec<Block> = sheet.floats.into_iter().map(Block::Picture).chain(blocks).collect();
+        if let Some(plain) = plain {
+            blocks = plain.page(blocks, page, from);
+        }
         came_from(&mut blocks, from);
-        sheet.floats.into_iter().map(Block::Picture).chain(blocks).collect()
+        blocks
     };
     let tops = |r: &Running| r.header.as_ref().and_then(top_of);
     let head_at = running.iter().filter_map(tops).fold(f32::MAX, f32::min);
@@ -871,6 +941,7 @@ fn paint(r: &Rect, pen: &Pen, ink: impl Fn(usize, usize, usize, usize, usize) ->
         width: r.width(),
         height: r.height(),
         place: Place::OnPage { left: r.left, top: r.top, behind: true },
+        what: Content { kind: Shows::Decoration, ..Content::default() },
     })
 }
 
@@ -1061,6 +1132,7 @@ fn region(stuff: Stuff, zone: &mut Zone, sheet: &mut Sheet) -> Vec<Block> {
                 width: r.width(),
                 height: r.height(),
                 place: Place::OnPage { left: r.left, top: r.top, behind },
+                what: Content::default(),
             });
         } else {
             atoms.push(Atom { rect: r, kind: Kind::Art(a) });
@@ -1145,6 +1217,7 @@ fn region(stuff: Stuff, zone: &mut Zone, sheet: &mut Sheet) -> Vec<Block> {
                         width: p.rect.width(),
                         height: p.rect.height(),
                         place: Place::Inline { align, left, before },
+                        what: Content::default(),
                     }));
                     zone.y = zone.y.max(p.rect.top) + p.rect.height() + 3.0;
                 }
@@ -1657,6 +1730,11 @@ fn paragraphs(ls: &[Line], zone: &mut Zone, sheet: &Sheet) -> Vec<Block> {
         let (first, last) = (g.lines[0], g.lines[g.lines.len() - 1]);
         let count = g.lines.len();
         let mut p = Para::default();
+        let place = |l: &Line| {
+            let (up, all) = l.metrics();
+            Rect { left: l.left(), right: l.right(), top: l.base - up, bottom: l.base - up + all }
+        };
+        p.origin.at = g.lines.iter().map(|l| place(l)).reduce(|a, b| a.union(&b)).map(|r| blocks::spot(&r));
         let mark = list_mark(first);
         for (n, l) in g.lines.iter().enumerate() {
             let own = runs(l, zone, sheet, if n == 0 { mark } else { None }, &mut p.tabs);
@@ -1832,7 +1910,8 @@ fn groups<'a>(ls: &'a [Line], zone: &Zone, pitch: f32) -> Vec<Group<'a>> {
 /// Text up or down the edge of the sheet stands there in a table of its own, which takes no room from the others.
 fn sideways(t: Aside, blocks: &mut Vec<Block>) {
     let style = Style { size: t.size, font: "Arial", ..Style::default() };
-    let para = Block::Para(Para { runs: vec![Run { text: t.text, style }], ..Para::default() });
+    let origin = Origin { at: Some(blocks::spot(&t.rect)), ..Origin::default() };
+    let para = Block::Para(Para { runs: vec![Run { text: t.text, style }], origin, ..Para::default() });
     let last = blocks.iter().rposition(|b| matches!(b, Block::Para(_)));
     let (wide, high) = (t.rect.width().max(1.2 * t.size), t.rect.height());
     // The table hangs on the paragraph after it; the first one of the page may belong to the page before.
@@ -2497,7 +2576,15 @@ impl Grid {
         }
         let widths = self.xs.windows(2).map(|w| w[1] - w[0]).collect();
         let heights = self.ys.windows(2).map(|w| w[1] - w[0]).collect();
-        Block::Table(Table { widths, rows: out, heights, left: self.xs[0] - zone.left, pad, ..Table::default() })
+        Block::Table(Table {
+            widths,
+            rows: out,
+            heights,
+            left: self.xs[0] - zone.left,
+            pad,
+            at: Some([self.xs[0], self.ys[0]]),
+            ..Table::default()
+        })
     }
 }
 
@@ -3074,7 +3161,7 @@ mod tests {
         let scan = || {
             let para = |text: &str, doubt| {
                 let runs = vec![Run { text: text.into(), style: Style::default() }];
-                Block::Para(Para { runs, origin: Origin { pages: None, doubt }, ..Para::default() })
+                Block::Para(Para { runs, origin: Origin { doubt, ..Origin::default() }, ..Para::default() })
             };
             let blocks = vec![para("Договор.", false), para("Паспорт МР 1234567", true), para("Подписи", false)];
             Page { blocks: Some((blocks, [50.0; 4])), quality: Quality::Seen, ..sheet() }

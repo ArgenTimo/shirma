@@ -2,7 +2,8 @@
 //!
 //! PP-OCR finds and reads the lines through ONNX Runtime. Everything happens on this computer.
 
-use crate::blocks::{Block, Place};
+use crate::blocks::{Block, Content, Place, Shows};
+use crate::kinds;
 use crate::pdf::{Glyph, Page, Quality, Rect};
 use crate::scan;
 use crate::scan_ink::{self, Paint, Rest};
@@ -769,6 +770,9 @@ pub struct Eyes {
     pub(crate) as_given: bool,
 }
 
+/// A slant that moves the edge of a sheet by about a hundredth of its side.
+const FAR: f32 = 0.02;
+
 /// The box of a row and its slant.
 type Found = (Rect, f32);
 
@@ -829,7 +833,7 @@ impl Eyes {
             None if page.width > 0.0 => picture.width as f32 / page.width,
             _ => SCALE,
         };
-        let (mut picture, found) = self.upright(cut.as_ref().unwrap_or(picture))?;
+        let (mut picture, found, turned) = self.upright(cut.as_ref().unwrap_or(picture))?;
         let (cx, cy) = (picture.width as f32 / 2.0, picture.height as f32 / 2.0);
         let slopes: Vec<_> = found
             .iter()
@@ -872,6 +876,8 @@ impl Eyes {
             (bend.lean, bend.lean_by_x) = (lean, lean_by_x);
             picture = picture.unbend(*bend);
         }
+        let bent = bent.is_some_and(|b| b.slant.iter().chain([&b.lean, &b.lean_by_x]).any(|v| v.abs() > FAR));
+        page.moved = cut.is_some() || turned || bent;
         let (seen, glyphs, sure) = self.see(&picture, scale)?;
         (page.width, page.height) = (seen.width, seen.height);
         page.glyphs = glyphs;
@@ -879,6 +885,8 @@ impl Eyes {
         page.turned.clear();
         page.images.clear();
         page.quality = Quality::Seen;
+        let own = scan_page::for_text(&seen);
+        page.unstamped = scan_page::spread(own.as_ref().unwrap_or(&seen)).or_else(|| own.map(scan_page::page));
         let (mut blocks, margins) = scan_page::page(seen);
         let sure = scan_page::sure(&mut blocks, sure);
         page.blocks = Some((blocks, margins));
@@ -993,6 +1001,7 @@ impl Eyes {
         usual.sort_by(f32::total_cmp);
         let usual = usual.get(usual.len() * 2 / 3).copied().unwrap_or(0.0);
         areas.retain(|(a, own)| strength(a, *own) > 0.4 * usual);
+        areas = rows_apart(areas, |a, own| two_rows(&light, &black, a, own, scale));
         // The finder misses a single digit in a cell, and a dash that means «nothing».
         let mut dashes: Vec<Rect> = Vec::new();
         for cell in grids.iter().flat_map(scan_page::Grid::cells) {
@@ -1064,6 +1073,22 @@ impl Eyes {
                 let clear = read.iter().filter(|(a, _, l)| within(a, r) && l.trust > 0.95 && l.letters.len() > 6);
                 *kind == Kind::Seal || clear.count() < 5
             })
+            // A stamp melted with signatures looks like a picture to the model. A round logo stands alone.
+            .map(|(kind, r)| {
+                let (wide, high) = ((r.right - r.left) / scale, (r.bottom - r.top) / scale);
+                if kind == Kind::Seal || wide.min(high) < 50.0 || wide.max(high) > 420.0 {
+                    return (kind, r);
+                }
+                let r = Rect { left: r.left.max(0.0).floor(), top: r.top.max(0.0).floor(), ..r };
+                let dots = bare.cut(&r);
+                match kinds::ring(&dots, None, scale) {
+                    Some(o) if kinds::is_blue(&dots) || !kinds::beyond(&dots, &[o], scale).is_empty() => {
+                        let o = kinds::Ring { x: o.x + r.left, y: o.y + r.top, ..o };
+                        (Kind::Seal, o.rect())
+                    }
+                    _ => (kind, r),
+                }
+            })
             .collect();
         // Confidently read lines decide which alphabet the page is in.
         let firm = |f: fn(char) -> bool| {
@@ -1077,20 +1102,34 @@ impl Eyes {
             grids,
             rules,
             cuts: Vec::new(),
+            fields: Vec::new(),
         };
         let (mut glyphs, mut taken) = (Vec::new(), Vec::new());
+        // Rows of a pen, and words of the document that a stamp made unreadable.
+        let (mut hands, mut unread): (Vec<Rect>, Vec<Rect>) = (Vec::new(), Vec::new());
+        // Rows inside of stamps and pictures, and whether they are coloured.
+        let mut under: Vec<(Rect, bool)> = Vec::new();
         let mut whole: Vec<Rect> = regions.iter().map(|r| r.1).collect();
         let has_colour = |r: &Rect| share(&coloured, picture.width, r) > 0.25 * ink(&light, &bare, r);
         let mut heights: Vec<f32> = read.iter().map(|r| r.0.bottom - r.0.top).collect();
         heights.sort_by(f32::total_cmp);
         let usual_high = heights.get(heights.len() / 2).copied().unwrap_or(0.0);
         let (mut sure, mut count) = (0.0, 0usize);
+        let read_areas: Vec<Rect> = read.iter().map(|r| r.0).collect();
+        let sure_areas: Vec<Rect> = read.iter().filter(|r| r.2.trust > 0.75).map(|r| r.0).collect();
         for (area, own, mut line) in read {
             let latin = line.letters.iter().any(|l| l.ch.is_ascii_alphabetic());
             if russian && latin && line.trust < CLEAR && !line.foreign {
                 line.letters = line.cyrillic;
             }
             tidy(&mut line.letters);
+            if russian {
+                account(&mut line.letters);
+            }
+            // The alphabets doubt between «с» and «С» in a row of capitals, and that alone makes the trust low.
+            if line.trust > 0.62 && line.trust < 0.8 && line.split.is_empty() && capitals(&mut line.letters) {
+                (line.trust, line.odd) = (0.8, true);
+            }
             let shown = line.letters.iter().filter(|l| l.ch != ' ').count();
             if shown == 0 {
                 continue;
@@ -1145,6 +1184,7 @@ impl Eyes {
                     italic: false,
                     color: None,
                     soiled: false,
+                    stamp: false,
                     doubt,
                 });
                 taken.push((area, own));
@@ -1153,6 +1193,13 @@ impl Eyes {
             if stamped || doubted || !printed(&line.letters, line.trust, pen) {
                 // Handwriting, a stamp, dirt: a picture says more than guessed letters.
                 whole.push(area);
+                if stamped {
+                    under.push((area, own));
+                } else if hand {
+                    hands.push(area);
+                } else if area.bottom - area.top > 0.5 * usual_high {
+                    unread.push(area);
+                }
                 continue;
             }
             sure += line.trust * shown as f32;
@@ -1240,8 +1287,35 @@ impl Eyes {
                     }
                 }
                 whole.push(gap);
+                unread.extend((seal && !own).then_some(gap));
                 gaps.push((from + 0.01, to - 0.01));
                 doubt = true;
+            }
+            // The box of a row may end at the rim of a stamp: «308-44» was 308-44-12. What is cut short looks whole, so ink
+            // that goes on from the row is said to be unread. After a word it must follow without a space.
+            let high = more.min(usual_high);
+            let ends = [(found.words.last(), true), (found.words.first(), false)];
+            for (w, after) in ends.into_iter().filter_map(|(w, after)| Some((w?, after))) {
+                let letter = if after { w.text.chars().next_back() } else { w.text.chars().next() };
+                if own || !letter.is_some_and(char::is_alphanumeric) {
+                    continue;
+                }
+                let strip = |from: f32, to: f32| {
+                    let (left, right) = if after {
+                        (w.right * scale + from * high, w.right * scale + to * high)
+                    } else {
+                        (w.left * scale - to * high, w.left * scale - from * high)
+                    };
+                    Rect { left, right, ..area }
+                };
+                let next = strip(0.05, 0.85);
+                let stamped = regions.iter().any(|(kind, r)| *kind == Kind::Seal && overlap(&next, r) > 0.4);
+                let other = |a: &Rect| overlap(&next, a) > 0.5 && (a.left - area.left).abs() > 1.0;
+                let goes_on = number(w) || missed(&light, sheet, &strip(0.05, 0.3), 0.5 * high);
+                if stamped && goes_on && !sure_areas.iter().any(other) && missed(&light, sheet, &next, high) {
+                    unread.push(next);
+                    doubt = true;
+                }
             }
             let mut from = 0;
             for near in found.words.chunk_by(one) {
@@ -1263,7 +1337,10 @@ impl Eyes {
             for near in good.chunk_by(|a, b| a == b) {
                 let (first, last) = (&found.words[from], &found.words[from + near.len() - 1]);
                 if !near[0] {
-                    whole.push(Rect { left: first.left * scale - 2.0, right: last.right * scale + 2.0, ..area });
+                    let place = Rect { left: first.left * scale - 2.0, right: last.right * scale + 2.0, ..area };
+                    whole.push(place);
+                    unread.extend((seal && !own).then_some(place));
+                    hands.extend(hand.then_some(place));
                 }
                 from += near.len();
             }
@@ -1291,6 +1368,7 @@ impl Eyes {
             }
             if !found.words.is_empty() {
                 found.doubt = doubt;
+                found.stamp = own && regions.iter().any(|(k, r)| *k == Kind::Seal && within(&area, r) && has_colour(r));
                 out.rows.push(found);
             }
         }
@@ -1350,8 +1428,343 @@ impl Eyes {
                 }
             }
         }
+        let mut seals: Vec<(Rect, Option<kinds::Ring>)> = regions
+            .iter()
+            .filter(|r| r.0 == Kind::Seal)
+            .map(|(_, r)| {
+                let pad = 0.2 * (r.right - r.left).max(r.bottom - r.top);
+                let (x, y) = ((r.left - pad).max(0.0).floor(), (r.top - pad).max(0.0).floor());
+                let part = bare.cut(&Rect { left: x, top: y, right: r.right + pad, bottom: r.bottom + pad });
+                let own = Rect { left: r.left - x, top: r.top - y, right: r.right - x, bottom: r.bottom - y };
+                let ring = kinds::ring(&part, Some(&own), scale);
+                (*r, ring.map(|o| kinds::Ring { x: o.x + x, y: o.y + y, ..o }))
+            })
+            .collect();
+        // A stamp that the model has not seen. A round logo stands alone, a stamp lies over something.
+        for c in &out.cuts {
+            let Place::OnPage { left, top, .. } = c.place else { continue };
+            let [l, t, r, b] = [left, top, left + c.width, top + c.height].map(|v| v * scale);
+            let own = Rect { left: l, top: t, right: r, bottom: b };
+            let fits = c.width.min(c.height) > 50.0 && c.width.max(c.height) < 420.0;
+            if !fits || regions.iter().any(|(_, r)| overlap(&own, r) > 0.3) {
+                continue;
+            }
+            let Some(dots) = kinds::opened(&c.bytes, c.width, scale) else { continue };
+            let Some(ring) = kinds::ring(&dots, None, scale) else { continue };
+            if kinds::is_blue(&dots) || !kinds::beyond(&dots, &[ring], scale).is_empty() {
+                let ring = kinds::Ring { x: ring.x + l, y: ring.y + t, ..ring };
+                seals.push((ring.rect(), Some(ring)));
+            }
+        }
+        // Is this ink a piece of a printed row?
+        let in_row = |a: &Rect| {
+            out.rows.iter().any(|r| {
+                let (base, size) = (r.base * scale, r.size * scale);
+                let ends = (r.words[0].left * scale, r.words[r.words.len() - 1].right * scale);
+                let level = a.top > base - 1.35 * size && a.bottom < base + 0.55 * size && a.bottom > base - 0.4 * size;
+                level && a.left < ends.1 + 9.0 * size && a.right > ends.0 - 3.0 * size
+            })
+        };
+        // Black rows under a coloured stamp belong to the document. So do those outside of the rim, and those that go
+        // on where a printed row breaks off.
+        unread.extend(under.iter().filter(|(_, own)| !own).map(|u| u.0).filter(|a| {
+            let (x, y) = (a.left.midpoint(a.right), a.top.midpoint(a.bottom));
+            let in_seal = seals.iter().find(|(r, _)| within(a, r));
+            let outside = in_seal.is_some_and(|(r, ring)| has_colour(r) || ring.is_some_and(|o| !o.has(x, y)));
+            outside || in_row(a)
+        }));
+        // Black ink level with a row that no reader has seen under a coloured stamp.
+        for (seal, _) in seals.iter().filter(|(r, _)| has_colour(r)) {
+            for r in &out.rows {
+                let (base, size) = (r.base * scale, r.size * scale);
+                if base < seal.top || base - size > seal.bottom {
+                    continue;
+                }
+                let used = |x: f32| r.words.iter().any(|w| x > w.left * scale - size && x < w.right * scale + size);
+                // Letters of the stamp in one large box hide nothing.
+                let known = |a: &Rect| read_areas.iter().any(|b| overlap(a, b) > 0.3 && b.bottom - b.top < 1.9 * size);
+                let ends = (r.words[0].left * scale, r.words[r.words.len() - 1].right * scale);
+                let step = 0.5 * size;
+                let from = seal.left.max(ends.0 - 20.0 * size) - 2.0 * size;
+                let count = ((seal.right.min(ends.1 + 20.0 * size) + 4.0 * size - from) / step).max(0.0) as usize;
+                let part = |i: usize| {
+                    let left = from + i as f32 * step;
+                    Rect { left, top: base - 0.75 * size, right: left + step, bottom: base }
+                };
+                let full = |i: &usize| {
+                    let a = part(*i);
+                    a.left > 0.0 && !used(a.left.midpoint(a.right)) && !known(&a) && ink(&light, &black, &a) > 0.08
+                };
+                let full: Vec<Rect> = (0..count).filter(full).map(part).collect();
+                unread.extend(joined(full, 0.8 * size).into_iter().filter(|a| a.right - a.left > 2.0 * size));
+            }
+        }
+        // A signature under the stamp.
+        for ring in seals.iter().filter_map(|s| s.1) {
+            for l in out.rules.iter().filter(|l| l.bottom - l.top < 1.0 && (40.0..260.0).contains(&(l.right - l.left)))
+            {
+                let Some(r) = out.rows.iter().find(|r| (r.base - l.top).abs() < 0.6 * r.size) else { continue };
+                let (size, y) = (r.size * scale, l.top * scale);
+                let (left, right) = ((l.left * scale).max(ring.x - ring.r), (l.right * scale).min(ring.x + ring.r));
+                if right - left < 0.3 * (l.right - l.left) * scale || (y - ring.y).abs() > ring.r {
+                    continue;
+                }
+                let (left, top) = ((l.left * scale).floor(), (y - 1.7 * size).max(0.0).floor());
+                let part = bare.cut(&Rect { left, top, right: l.right * scale, bottom: y + 0.9 * size });
+                let own = kinds::Ring { x: ring.x - left, y: ring.y - top, ..ring };
+                if let Some(s) = kinds::stroke(&part, &own, y - top, size, scale) {
+                    let (left, right) = (s.left + left, s.right + left);
+                    hands.push(Rect { left, right, top: s.top + top, bottom: s.bottom + top });
+                }
+            }
+        }
+        // A pen over the stamp: letters of the rim are rarely level with a row.
+        hands.extend(under.iter().filter(|(a, own)| *own && in_row(a)).map(|u| u.0));
+        let spot = |r: &Rect| {
+            let [left, top, right, bottom] = [r.left, r.top, r.right, r.bottom].map(|v| v / scale);
+            crate::blocks::spot(&Rect { left, top, right, bottom })
+        };
+        let mut counted = vec![false; seals.len()];
+        for c in &mut out.cuts {
+            let Place::OnPage { left, top, .. } = c.place else { continue };
+            let [l, t, r, b] = [left, top, left + c.width, top + c.height].map(|v| v * scale);
+            let own = Rect { left: l, top: t, right: r, bottom: b };
+            let near = |list: &[Rect]| list.iter().any(|r| overlap(&own, r) > 0.5);
+            let dots = kinds::opened(&c.bytes, c.width, scale);
+            let looks = dots.as_ref().map(|p| kinds::of(p, (c.width, c.height)));
+            // The frame of a page goes round the stamp and is no part of it.
+            let much = |r: &Rect| {
+                (own.right - own.left) * (own.bottom - own.top) > 8.0 * (r.right - r.left) * (r.bottom - r.top)
+            };
+            let frame = c.width > 0.7 * out.width && c.height > 0.7 * out.height;
+            let framed = frame && !regions.iter().any(|(_, r)| overlap(&own, r) > 0.5 && !much(r));
+            // The model may see one stamp twice, once together with the signature beside it: the box with a rim counts.
+            let mut here = (0..seals.len()).filter(|&n| overlap(&own, &seals[n].0) > 0.3 && !much(&seals[n].0));
+            let rimmed = here.clone().find(|&n| seals[n].1.is_some());
+            let Some(n) = rimmed.or_else(|| here.next()) else {
+                c.what.kind = match looks {
+                    _ if framed => Shows::Decoration,
+                    _ if seals.iter().filter_map(|s| s.1).any(|o| {
+                        let o = kinds::Ring { x: o.x - l, y: o.y - t, ..o };
+                        dots.as_ref().is_some_and(|p| kinds::on_rim(p, &o, scale))
+                    }) =>
+                    {
+                        Shows::Decoration
+                    }
+                    Some(Shows::Tick(on)) => Shows::Tick(on),
+                    _ if near(&hands) => Shows::Hand,
+                    _ if regions.iter().any(|(_, r)| overlap(&own, r) > 0.5) => Shows::Picture,
+                    // A row of print is as high as the others: a logo is higher.
+                    _ if near(&whole) && b - t < 1.9 * usual_high => Shows::Unread,
+                    _ if c.height < 14.0 && c.width < 30.0 => Shows::Unread,
+                    // Ink as high as a row and level with one: a date or a number of a pen that no finder saw.
+                    Some(Shows::Picture) if b - t < 2.4 * usual_high && in_row(&own) => Shows::Unread,
+                    other => other.unwrap_or_default(),
+                };
+                continue;
+            };
+            let (area, ring) = &seals[n];
+            let mut lost: Vec<Rect> = unread.extract_if(.., |r| overlap(r, &own) > 0.2).collect();
+            let mut hand: Vec<Rect> = hands.extract_if(.., |r| overlap(r, &own) > 0.5).collect();
+            c.what.kind = match ring {
+                Some(ring) => {
+                    let ring = kinds::Ring { x: ring.x - l, y: ring.y - t, ..*ring };
+                    let more = dots.map(|p| kinds::beyond(&p, &[ring], scale)).unwrap_or_default();
+                    let more = more.into_iter().map(|m| Rect {
+                        left: m.left + l,
+                        top: m.top + t,
+                        right: m.right + l,
+                        bottom: m.bottom + t,
+                    });
+                    let words = |m: &Rect| lost.iter().chain(&hand).any(|w| overlap(m, w) > 0.5);
+                    let (rows, signs): (Vec<Rect>, Vec<Rect>) = more.filter(|m| !words(m)).partition(in_row);
+                    // A crumb is what is left of the rim or of a signature that is a picture of its own. The end of a
+                    // row, «173» of «строка 1173», is small too, but has the height of letters.
+                    let large = |m: &&Rect| {
+                        let (wide, high) = (m.right - m.left, m.bottom - m.top);
+                        let print = (0.4..0.95).contains(&(high / usual_high.max(1.0))) && wide > 0.8 * usual_high;
+                        wide.max(high) > 14.0 * scale || print && wide > 1.2 * high
+                    };
+                    c.what.beside = signs.iter().filter(large).map(spot).collect();
+                    let (pen, print): (Vec<Rect>, Vec<Rect>) = rows.into_iter().partition(has_colour);
+                    hand.extend(pen);
+                    lost.extend(print);
+                    Shows::Stamp
+                }
+                // Without a rim only the colour is sure enough.
+                None if has_colour(area) => Shows::Stamp,
+                None => Shows::Picture,
+            };
+            let wide = 1.5 * usual_high;
+            let parts = |list| joined(list, wide).into_iter().flat_map(|a| parted(a, &out.rows, &out.rules, scale));
+            c.what.lost = parts(lost).map(|r| spot(&r)).collect();
+            c.what.hand = parts(hand).map(|r| spot(&r)).collect();
+            if c.what.kind == Shows::Stamp {
+                // A stamp may fall into pieces: it is counted once.
+                if std::mem::replace(&mut counted[n], true) {
+                    c.what.kind = Shows::Decoration;
+                }
+                c.what.stamp = Some(spot(&ring.map_or(*area, |r| r.rect())));
+            }
+        }
+        // A high letter hides the end of handwriting from its row: it goes on in a picture close behind it.
+        let written: Vec<[f32; 4]> = out
+            .cuts
+            .iter()
+            .filter(|c| matches!(c.what.kind, Shows::Hand | Shows::Unread) && c.width > 2.0 * c.height)
+            .filter_map(|c| match c.place {
+                Place::OnPage { left, top, .. } => Some([left, top, left + c.width, top + c.height]),
+                Place::Inline { .. } => None,
+            })
+            .collect();
+        for c in out.cuts.iter_mut().filter(|c| c.what.kind == Shows::Picture && c.width > 2.0 * c.height) {
+            let Place::OnPage { left, top, .. } = c.place else { continue };
+            let on = |w: &[f32; 4]| {
+                let common = w[3].min(top + c.height) - w[1].max(top);
+                let high = w[3] - w[1];
+                common > 0.7 * high && c.height < 1.6 * high && (left - w[2]).abs() < high
+            };
+            let area = [left, top, left + c.width, top + c.height].map(|v| v * scale);
+            let area = Rect { left: area[0], top: area[1], right: area[2], bottom: area[3] };
+            if has_colour(&area) && written.iter().any(on) {
+                c.what.kind = Shows::Unread;
+            }
+        }
+        // Nothing is left of these but the place.
+        if let Some(c) = out.cuts.iter_mut().find(|c| c.what.stamp.is_some()) {
+            let under = |r: &&Rect| seals.iter().any(|(s, _)| overlap(r, s) > 0.1);
+            let more = unread.iter().filter(under).flat_map(|a| parted(*a, &out.rows, &out.rules, scale));
+            c.what.lost.extend(more.map(|r| spot(&r)));
+        }
+        // Handwriting and lost words once more, each alone and as large as the reader takes it. Under a stamp nobody
+        // knows whose letters they are.
+        let mut places: Vec<Rect> = Vec::new();
+        for c in &out.cuts {
+            let own = c.what.lost.iter().chain(&c.what.hand).map(|a| {
+                let [left, top, right, bottom] = a.map(f32::from);
+                Rect { left, top, right, bottom }
+            });
+            places.extend(own);
+            if let (Shows::Hand | Shows::Unread, Place::OnPage { left, top, .. }) = (c.what.kind, &c.place) {
+                places.push(Rect { left: *left, top: *top, right: left + c.width, bottom: top + c.height });
+            }
+        }
+        for i in 0..places.len() {
+            let at = places[i];
+            let [left, top, right, bottom] = [at.left, at.top, at.right, at.bottom].map(|v| v * scale);
+            let area = Rect { left, top, right, bottom };
+            let (x, y) = (left.midpoint(right), top.midpoint(bottom));
+            let stamped = seals.iter().any(|(r, ring)| ring.map_or(overlap(&area, r) > 0.0, |o| o.has(x, y)));
+            let pen = !stamped && (has_colour(&area) || slanted(&bare, &area, 150.0));
+            // What the rows say already is no news, and a part of the next word would be read as a word of its own.
+            let (mut left, mut right) = (left, right);
+            let mut known = false;
+            // Up to the words beside it.
+            let mut room = (0.0f32, bare.width as f32);
+            for r in &out.rows {
+                if r.base <= at.top + 2.0 || r.base - 0.7 * r.size >= at.bottom - 2.0 {
+                    continue;
+                }
+                for w in &r.words {
+                    let common = w.right.min(at.right) - w.left.max(at.left);
+                    if w.left.midpoint(w.right) > at.left.midpoint(at.right) {
+                        room.1 = room.1.min(w.left * scale - 1.0);
+                    } else {
+                        room.0 = room.0.max(w.right * scale + 1.0);
+                    }
+                    known |= common > 0.4 * (at.right - at.left);
+                    if common > 0.0 && w.right > at.right {
+                        right = right.min(w.left * scale - 1.0);
+                    } else if common > 0.0 && w.left < at.left {
+                        left = left.max(w.right * scale + 1.0);
+                    }
+                }
+            }
+            // Handwriting in two pieces: the last letter of the first is not the beginning of the second.
+            for (n, o) in places.iter().enumerate() {
+                let common = o.bottom.min(at.bottom) - o.top.max(at.top);
+                let level = n != i && common > 0.6 * (o.bottom - o.top).min(at.bottom - at.top);
+                if level && o.left < at.left && o.right < at.left + 8.0 && o.right > at.left - 8.0 {
+                    left = left.max(o.right * scale);
+                    room.0 = room.0.max(o.right * scale);
+                }
+            }
+            let area = Rect { left, right, ..area };
+            let text = if stamped || known { None } else { self.alone(&bare, &light, &area, room) };
+            let (text, ink) = text.unzip();
+            let ink = ink.map(|a| a.map(|v| v / scale));
+            out.fields.push(scan_page::Alone { at, text, pen, ink });
+        }
+        // «№» was read with its number, so its own picture is not needed. It shows where the number begins: rules make the
+        // ink of such a place as long as they are.
+        let begins = |f: &scan_page::Alone| f.text.as_ref().is_some_and(|t| t.starts_with("№ "));
+        for f in out.fields.iter_mut().filter(|f| begins(f)) {
+            for c in out.cuts.iter_mut().filter(|c| c.what.kind == Shows::Unread && c.width < 30.0) {
+                let Place::OnPage { left, top, .. } = c.place else { continue };
+                let own = Rect { left, top, right: left + c.width, bottom: top + c.height };
+                let near = Rect { left: f.at.left - 30.0, ..f.at };
+                if overlap(&own, &near) > 0.6 {
+                    c.what.kind = Shows::Decoration;
+                    let [_, top, right, bottom] = f.ink.unwrap_or([f.at.left, f.at.top, f.at.right, f.at.bottom]);
+                    f.ink = Some([left, top, right.max(left + 30.0), bottom]);
+                    break;
+                }
+            }
+        }
         let mean = if count == 0 { 0.0 } else { sure / count as f32 };
         Some((out, glyphs, mean))
+    }
+
+    /// One place alone, cut close to its ink. Two cuts have to give the same words.
+    fn alone(&mut self, sheet: &Picture, light: &Light, area: &Rect, room: (f32, f32)) -> Option<(String, [f32; 4])> {
+        let (x0, x1) = (area.left.max(0.0) as usize, (area.right as usize).min(sheet.width));
+        let (y0, y1) = (area.top.max(0.0) as usize, (area.bottom as usize).min(sheet.height));
+        let dark = |x: usize, y: usize| light.dark(sheet, x, y);
+        let rows: Vec<usize> = (y0..y1).filter(|y| (x0..x1).filter(|x| dark(*x, *y)).count() > 1).collect();
+        let columns: Vec<usize> = (x0..x1).filter(|x| (y0..y1).filter(|y| dark(*x, *y)).count() > 1).collect();
+        let (top, bottom) = (*rows.first()? as f32, *rows.last()? as f32 + 1.0);
+        let (left, right) = (*columns.first()? as f32, *columns.last()? as f32 + 1.0);
+        let high = bottom - top;
+        if high < 8.0 || right - left < 0.3 * high || right - left > 40.0 * high {
+            return None;
+        }
+        let mut read = Vec::new();
+        for (across, along) in [(0.12, 0.3), (0.28, 0.45)] {
+            let own = Rect {
+                left: (left - along * high).max(room.0),
+                right: (right + along * high).min(room.1),
+                top: (top - across * high).max(0.0),
+                bottom: (bottom + across * high).min(sheet.height as f32),
+            };
+            let mut line = self.row(sheet, &own, true)?;
+            tidy(&mut line.letters);
+            let text: String = line.letters.iter().map(|l| l.ch).collect();
+            let good = line.split.is_empty() && !line.odd && line.trust > 0.75 && !nonsense(&line.letters);
+            read.push((
+                text.trim().to_string(),
+                line.trust,
+                good && printed(&line.letters, line.trust.max(0.88), false),
+            ));
+        }
+        let [(a, sure, first), (b, other, second)] = &read[..] else { return None };
+        // Where the second reader differs, two equal readings that are sure are still worth a doubtful word.
+        if a == b && *sure > 0.93 && *other > 0.93 && a.contains(|c: char| c.is_ascii_digit()) {
+            return Some((a.clone(), [left, top, right, bottom]));
+        }
+        let at = [left, top, right, bottom];
+        // The wider cut has the sign before the number.
+        let signed = *sure > 0.93 && *first && b.strip_prefix('№').is_some_and(|n| n.trim() == a);
+        if signed || a == b && a == "№" && *sure > 0.93 && *other > 0.93 {
+            return Some((b.clone(), at));
+        }
+        let own = if *first && (*second && a == b || *sure > 0.95 && a.chars().count() > 1) {
+            a
+        } else if *second && *other > 0.95 && b.chars().count() > 1 {
+            b
+        } else {
+            return None;
+        };
+        own.contains(char::is_alphanumeric).then(|| (own.clone(), at))
     }
 
     /// Boxes of rows, one row in each: not across the border of a cell, not two rows at once, nothing twice.
@@ -1413,10 +1826,12 @@ impl Eyes {
 
     /// The sheet may have been placed sideways or upside down.
     /// Returns it upright, with the boxes of its lines.
-    fn upright(&mut self, picture: &Picture) -> Option<(Picture, Vec<(Rect, f32)>)> {
+    /// The last answer: has it moved so far that a place on it is not the place on the picture as it was given?
+    #[allow(clippy::type_complexity)]
+    fn upright(&mut self, picture: &Picture) -> Option<(Picture, Vec<(Rect, f32)>, bool)> {
         let mut best = self.levelled(picture)?;
         if best.0 > 0.975 || self.as_given {
-            return Some((best.1, best.2));
+            return Some((best.1, best.2, best.3 > FAR));
         }
         let mut from = 0;
         let mut turned = picture.clone();
@@ -1428,28 +1843,22 @@ impl Eyes {
                 (best, from) = (next, turn);
             }
         }
-        Some((best.1, best.2))
+        Some((best.1, best.2, from != 0 || best.3 > FAR))
     }
 
-    /// How legible the sheet is after levelling: slanted lines are illegible in any position.
-    fn levelled(&mut self, picture: &Picture) -> Option<(f32, Picture, Vec<Found>)> {
+    /// How legible the sheet is after levelling: slanted lines are illegible in any position. And its slant before.
+    fn levelled(&mut self, picture: &Picture) -> Option<(f32, Picture, Vec<Found>, f32)> {
         let slope = tilt(picture);
         let straight = if slope.abs() > 0.0005 { picture.level(slope) } else { picture.clone() };
         let (score, found) = self.legible(&straight)?;
-        // The edges of a photographed sheet may have been taken for rows; the boxes of rows know better.
-        let long =
-            found.iter().filter(|(f, _)| f.right - f.left > 5.0 * (f.bottom - f.top) || f.right - f.left > 400.0);
-        let mut slopes: Vec<f32> = long.map(|f| f.1).collect();
-        slopes.sort_by(f32::total_cmp);
-        let left = slopes.get(slopes.len() / 2).copied().unwrap_or(0.0);
-        if score < 0.95 && slopes.len() > 3 && left.abs() > 0.02 {
+        if let Some(left) = left_slope(score, &found) {
             let again = straight.level(left);
             let (other, boxes) = self.legible(&again)?;
             if other > score {
-                return Some((other, again, boxes));
+                return Some((other, again, boxes, (slope + left).abs()));
             }
         }
-        Some((score, straight, found))
+        Some((score, straight, found, slope.abs()))
     }
 
     /// How confidently the clearest pieces of lines are read.
@@ -1523,6 +1932,63 @@ impl Eyes {
         Some(blobs(map, w, h).into_iter().map(|b| (b.scaled(kx, ky, &whole), b.slope * ky / kx)).collect())
     }
 
+    /// «ЗАРЕЧЬЕ / ZARECHYE»: seen as one line, one half is read with the letters of the other. So each half is read alone
+    /// by the reader of its own alphabet.
+    fn two_alphabets(&mut self, picture: &Picture, area: &Rect, letters: &[Letter]) -> Option<(Vec<Letter>, f32)> {
+        let bar = |l: &Letter| "/|".contains(l.ch);
+        let cut = letters.iter().position(bar)?;
+        let words = |w: &[Letter]| w.iter().filter(|l| l.ch.is_alphanumeric()).count();
+        if letters.iter().filter(|l| bar(l)).count() != 1 || words(&letters[..cut]) < 3 || words(&letters[cut..]) < 3 {
+            return None;
+        }
+        let end = |l: Option<&Letter>| l.map(|l| l.at);
+        let ink = |l: &&Letter| !l.ch.is_whitespace();
+        let (before, after) = (end(letters[..cut].iter().rfind(ink))?, end(letters[cut + 1..].iter().find(ink))?);
+        let bar = letters[cut].at;
+        let width = area.right - area.left;
+        // Without a gap around the stroke it is «км/ч» or a number.
+        let step = (letters.last()?.at - letters[0].at) / letters.len() as f32;
+        if bar - before < 1.2 * step || after - bar < 1.2 * step {
+            return None;
+        }
+        let part = |from: f32, to: f32| Rect { left: area.left + from * width, right: area.left + to * width, ..*area };
+        let parts = [(0.0, before.midpoint(bar)), (bar.midpoint(after), 1.0)];
+        let mean = |w: &[Letter]| w.iter().map(|l| l.sure).sum::<f32>() / w.len().max(1) as f32;
+        let mut halves = Vec::new();
+        for (from, to) in parts {
+            let own = part(from, to);
+            let odds = self.letters.odds(picture, &own, 1.0)?;
+            let (free, _) = self.letters.decode(&odds, |_| true)?;
+            let (home, _) = self.letters.decode(&odds, |c| !c.is_alphabetic() || cyrillic(c))?;
+            let (latin, latin_sure) = self.latin.spell(picture, &own)?;
+            // Letters that only one alphabet has.
+            let only = |w: &[Letter], c: bool| {
+                let of = |l: &&Letter| l.ch.is_alphabetic() && cyrillic(l.ch) == c && twin(l.ch, c).is_none();
+                w.iter().filter(of).count()
+            };
+            let known = latin.iter().map(|l| l.ch).collect::<String>().trim().to_lowercase();
+            let foreign = ["photo", "type", "copy"].contains(&known.as_str())
+                || only(&free, false) > 0 && only(&free, false) >= only(&free, true) && latin_sure > 0.85;
+            let read = if foreign { latin } else { home };
+            let place = |l: Letter| Letter { at: from + l.at * (to - from), ..l };
+            halves.push((foreign, read.into_iter().map(place).collect::<Vec<_>>()));
+        }
+        let (second, first) = (halves.pop()?, halves.pop()?);
+        // One of each, or the line is read as any other.
+        if first.0 == second.0 || mean(&first.1) < 0.8 || mean(&second.1) < 0.8 {
+            return None;
+        }
+        let space = |at: f32| Letter { ch: ' ', sure: 1.0, at };
+        let mut out = first.1;
+        while out.last().is_some_and(|l| l.ch.is_whitespace()) {
+            out.pop();
+        }
+        out.extend([space(before.midpoint(bar)), Letter { ch: '/', sure: 1.0, at: bar }, space(bar.midpoint(after))]);
+        out.extend(second.1.into_iter().skip_while(|l| l.ch.is_whitespace()));
+        let trust = mean(&out);
+        Some((out, trust))
+    }
+
     /// A whole line: the second model reads Latin and long numbers.
     fn row(&mut self, picture: &Picture, area: &Rect, pen: bool) -> Option<Line> {
         let mut odds = self.letters.odds(picture, area, 1.0)?;
@@ -1572,6 +2038,9 @@ impl Eyes {
             }
         }
         let (own, _) = self.letters.decode(&odds, |c| !c.is_alphabetic() || cyrillic(c))?;
+        if !pen && let Some((letters, trust)) = self.two_alphabets(picture, area, &letters) {
+            return Some(Line { letters, trust, cyrillic: own, foreign: true, split: Vec::new(), odd: false });
+        }
         let count = |f: fn(char) -> bool| letters.iter().filter(|l| f(l.ch)).count();
         let (latin, all) = (count(|c| c.is_ascii_alphabetic()), count(char::is_alphabetic));
         if latin * 3 > all * 2 {
@@ -1774,6 +2243,99 @@ fn overlap(a: &Rect, b: &Rect) -> f32 {
     w.max(0.0) * h.max(0.0) / size(a).min(size(b)).max(1.0)
 }
 
+/// Pieces of one row that lie close together.
+fn joined(mut list: Vec<Rect>, wide: f32) -> Vec<Rect> {
+    list.sort_by(|a, b| a.left.total_cmp(&b.left));
+    let mut out: Vec<Rect> = Vec::new();
+    for r in list {
+        let level = |o: &&mut Rect| {
+            let common = o.bottom.min(r.bottom) - o.top.max(r.top);
+            common > 0.4 * (o.bottom - o.top).min(r.bottom - r.top) && r.left - o.right < wide
+        };
+        match out.iter_mut().find(level) {
+            Some(o) => {
+                (o.top, o.right, o.bottom) = (o.top.min(r.top), o.right.max(r.right), o.bottom.max(r.bottom));
+            }
+            None => out.push(r),
+        }
+    }
+    out
+}
+
+/// Areas after `part`. A piece that another area holds already is not read a second time.
+fn rows_apart(areas: Vec<(Rect, bool)>, part: impl Fn(Rect, bool) -> Vec<(Rect, bool)>) -> Vec<(Rect, bool)> {
+    let held = |p: &Rect, i: usize| {
+        areas.iter().enumerate().any(|(k, (o, _))| {
+            let wide = o.right.min(p.right) - o.left.max(p.left);
+            let high = o.bottom.min(p.bottom) - o.top.max(p.top);
+            k != i && wide > 0.8 * (p.right - p.left) && high > 0.6 * (p.bottom - p.top)
+        })
+    };
+    let mut out = Vec::with_capacity(areas.len());
+    for (i, (a, own)) in areas.iter().enumerate() {
+        let parts = part(*a, *own);
+        let single = parts.len() == 1;
+        out.extend(parts.into_iter().filter(|(p, _)| single || !held(p, i)));
+    }
+    out
+}
+
+/// Strokes of a pen or a stamp make the finder take two rows for one: they part where there is hardly any ink.
+fn two_rows(light: &Light, sheet: &Picture, area: Rect, own: bool, scale: f32) -> Vec<(Rect, bool)> {
+    let (y0, y1) = (area.top.max(0.0) as usize, (area.bottom as usize).min(sheet.height));
+    let (x0, x1) = (area.left.max(0.0) as usize, (area.right as usize).min(sheet.width));
+    let high = y1.saturating_sub(y0);
+    if own || (high as f32) < 19.0 * scale || (high as f32) > 40.0 * scale || x1.saturating_sub(x0) < 2 * high {
+        return vec![(area, own)];
+    }
+    let row = |y: usize| (x0..x1).filter(|&x| light.dark(sheet, x, y)).count();
+    let ink: Vec<usize> = (y0..y1).map(row).collect();
+    let most = |part: &[usize]| {
+        let mut part = part.to_vec();
+        part.sort_unstable();
+        part.get(part.len() * 3 / 4).copied().unwrap_or(0)
+    };
+    let least = (high * 3 / 10..high * 7 / 10).min_by_key(|&y| ink[y]);
+    match least {
+        Some(y) if (y.min(high - y) as f32) < 7.0 * scale => vec![(area, own)],
+        Some(y) if ink[y] * 6 < most(&ink[..y]).min(most(&ink[y..])) => {
+            let edge = (y0 + y) as f32;
+            vec![(Rect { bottom: edge, ..area }, own), (Rect { top: edge, ..area }, own)]
+        }
+        _ => vec![(area, own)],
+    }
+}
+
+/// Ink that runs from a line to sign on into what stands behind it is a signature and a name.
+fn parted(a: Rect, rows: &[scan_page::Row], rules: &[Rect], scale: f32) -> Vec<Rect> {
+    for r in rows {
+        let (base, size) = (r.base * scale, r.size * scale);
+        let near = |l: &&Rect| l.bottom - l.top < 1.0 && (l.top - r.base).abs() < 0.6 * r.size;
+        for l in rules.iter().filter(near) {
+            let end = l.right * scale;
+            let before = r.words.last().is_some_and(|w| w.right < l.left + r.size);
+            let level = a.top < base - 0.3 * size && a.bottom > base - 0.6 * size;
+            if !before
+                || !level
+                || a.right < end + 2.0 * size
+                || a.left > end + 3.0 * size
+                || a.left < l.left * scale - size
+            {
+                continue;
+            }
+            let name =
+                Rect { left: a.left.max(end + 0.2 * size), top: base - 0.8 * size, bottom: base + 0.2 * size, ..a };
+            let sign = Rect { right: end, top: a.top.max(base - 1.6 * size), ..a };
+            let mut out = vec![name];
+            if sign.right - sign.left > size {
+                out.push(sign);
+            }
+            return out;
+        }
+    }
+    vec![a]
+}
+
 /// A number that ends with a comma: a part of it may be missing.
 fn broken_off(word: &str) -> bool {
     word.ends_with(',') && word.chars().all(|c| c.is_ascii_digit() || ",.".contains(c))
@@ -1840,6 +2402,22 @@ fn tidy(letters: &mut [Letter]) {
         {
             letters[i].ch = ch.to_uppercase().next().unwrap_or(ch);
         }
+        // «СПРАў», «ВОБЛАСЦі»: these two are small only when the reader takes them for others.
+        if "ўі".contains(ch) {
+            let word = |c: &&Letter| c.ch.is_alphabetic();
+            let near: Vec<char> = letters[..i]
+                .iter()
+                .rev()
+                .take_while(word)
+                .chain(letters[i + 1..].iter().take_while(word))
+                .map(|l| l.ch)
+                .collect();
+            if near.iter().filter(|c| c.is_uppercase()).count() > 2
+                && near.iter().all(|c| c.is_uppercase() || "ўі".contains(*c))
+            {
+                letters[i].ch = ch.to_uppercase().next().unwrap_or(ch);
+            }
+        }
         // «Ю. д.», «г. Б. Савчин»: initials are capitals.
         let far = |n: usize| letters[i + 1..].iter().map(|l| l.ch).filter(|c| *c != ' ').nth(n);
         let past = |n: usize| letters[..i].iter().rev().map(|l| l.ch).filter(|c| *c != ' ').nth(n);
@@ -1855,6 +2433,17 @@ fn tidy(letters: &mut [Letter]) {
             letters[i].ch = ',';
         }
     }
+}
+
+/// A row of capitals that was read with small letters among them: «ПрИсТАНИ». No word is written so.
+fn capitals(letters: &mut [Letter]) -> bool {
+    let bumps = letters.windows(2).filter(|p| p[0].ch.is_lowercase() && p[1].ch.is_uppercase()).count();
+    let own = |f: fn(char) -> bool| letters.iter().filter(|l| f(l.ch)).count();
+    if bumps < 2 || own(char::is_uppercase) < own(char::is_lowercase) {
+        return false;
+    }
+    letters.iter_mut().for_each(|l| l.ch = l.ch.to_uppercase().next().unwrap_or(l.ch));
+    true
 }
 
 /// The box of the only thing that stands in an otherwise empty cell, when it is as large as a letter.
@@ -2032,6 +2621,17 @@ fn split_rows(picture: &Picture, area: Rect, usual: f32) -> Vec<Rect> {
     vec![Rect { bottom: y, ..area }, Rect { top: y, ..area }]
 }
 
+/// The slope that is left in a levelled sheet. The edges of a photographed sheet may have been taken for rows; the boxes
+/// of rows know better. Rows that stand upright are for the next quarter turn: levelled here, the sheet would come
+/// right inside a page that lies, and lose its top and its bottom.
+fn left_slope(score: f32, found: &[Found]) -> Option<f32> {
+    let long = found.iter().filter(|(f, _)| f.right - f.left > 5.0 * (f.bottom - f.top) || f.right - f.left > 400.0);
+    let mut slopes: Vec<f32> = long.map(|f| f.1).collect();
+    slopes.sort_by(f32::total_cmp);
+    let left = slopes.get(slopes.len() / 2).copied()?;
+    (score < 0.95 && slopes.len() > 3 && (0.02..0.4).contains(&left.abs())).then_some(left)
+}
+
 /// Is there a stroke in this place, not only the end of a letter beside it?
 fn inked(light: &Light, picture: &Picture, r: &Rect) -> bool {
     let rows = r.top.max(0.0) as usize..(r.bottom.max(0.0) as usize).min(picture.height);
@@ -2194,6 +2794,7 @@ fn words(picture: &Picture, area: &Rect, row: &Placed, color: Option<[u8; 3]>, s
         italic: slanted(picture, area, black.midpoint(paper)),
         color,
         soiled: false,
+        stamp: false,
         doubt: false,
     }
 }
@@ -2386,8 +2987,17 @@ pub(crate) fn keep(picture: &Picture, page: &mut Page) -> bool {
     let (own_width, own_height) = (wide * k, high * k);
     let place = Place::OnPage { left: (width - own_width) / 2.0, top: 0.0, behind: true };
     let format = crate::blocks::Format::Jpeg;
-    let cut = crate::blocks::Picture { bytes, format, width: own_width, height: own_height, place };
-    let seen = Seen { width, height, rows: Vec::new(), grids: Vec::new(), rules: Vec::new(), cuts: vec![cut] };
+    let what = Content { kind: Shows::Sheet, ..Content::default() };
+    let cut = crate::blocks::Picture { bytes, format, width: own_width, height: own_height, place, what };
+    let seen = Seen {
+        width,
+        height,
+        rows: Vec::new(),
+        grids: Vec::new(),
+        rules: Vec::new(),
+        cuts: vec![cut],
+        fields: Vec::new(),
+    };
     *page = Page { width, height, quality: Quality::Seen, blocks: Some(scan_page::page(seen)), ..Page::default() };
     true
 }
@@ -2459,6 +3069,14 @@ fn number_sign(glyphs: &mut Vec<Glyph>) {
             glyphs.remove(i + 1);
         }
         i += 1;
+    }
+}
+
+/// «р/с» before a long number is said in Latin letters when the rest of the row is Latin.
+fn account(letters: &mut [Letter]) {
+    let is = |i: usize, c: char| letters.get(i).is_some_and(|l| l.ch == c);
+    if is(0, 'p') && is(1, '/') && is(2, 'c') && is(3, ' ') {
+        (letters[0].ch, letters[2].ch) = ('р', 'с');
     }
 }
 
@@ -2598,6 +3216,39 @@ mod tests {
     fn read(text: &str) -> Vec<Letter> {
         let n = text.chars().count() as f32;
         text.chars().enumerate().map(|(i, ch)| Letter { ch, sure: 0.9, at: (i as f32 + 0.5) / n }).collect()
+    }
+
+    #[test]
+    fn a_sheet_on_its_side_is_not_turned_back_inside_a_lying_page() {
+        let rows = |slope: f32| -> Vec<Found> {
+            (0..6u8)
+                .map(|n| (Rect { left: 100.0, right: 700.0, top: f32::from(n) * 60.0, bottom: 800.0 }, slope))
+                .collect()
+        };
+        assert_eq!(left_slope(0.7, &rows(0.05)), Some(0.05));
+        assert_eq!(left_slope(0.7, &rows(-0.3)), Some(-0.3));
+        // Rows of a sheet that lies on its side are nearly upright.
+        assert_eq!((left_slope(0.7, &rows(9.0)), left_slope(0.7, &rows(-30.0))), (None, None));
+        assert_eq!((left_slope(0.7, &rows(0.01)), left_slope(0.97, &rows(0.05))), (None, None));
+    }
+
+    #[test]
+    fn a_row_with_an_area_of_its_own_is_not_read_twice() {
+        let area = |left, top, right, bottom| Rect { left, top, right, bottom };
+        let halves = |a: Rect, own: bool| {
+            let middle = (a.top + a.bottom) / 2.0;
+            if a.bottom - a.top < 30.0 {
+                return vec![(a, own)];
+            }
+            vec![(Rect { bottom: middle, ..a }, own), (Rect { top: middle, ..a }, own)]
+        };
+        let tall = (area(10.0, 10.0, 200.0, 50.0), false);
+        let lower = (area(10.0, 31.0, 260.0, 49.0), false);
+        let beside = (area(300.0, 31.0, 400.0, 49.0), false);
+        let tops =
+            |areas: Vec<(Rect, bool)>| -> Vec<f32> { rows_apart(areas, halves).iter().map(|(a, _)| a.top).collect() };
+        assert_eq!(tops(vec![tall, lower]), [10.0, 31.0]);
+        assert_eq!(tops(vec![tall, beside]), [10.0, 30.0, 31.0]);
     }
 
     #[test]

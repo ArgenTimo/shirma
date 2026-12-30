@@ -179,6 +179,12 @@ pub struct Page {
     pub quality: Quality,
     /// Already laid out, with the margins (left, right, top, bottom): the letters are not looked at.
     pub(crate) blocks: Option<(Vec<crate::blocks::Block>, [f32; 4])>,
+    /// The same as the text form needs it, where that differs: see `scan_page::for_text`.
+    #[serde(default)]
+    pub(crate) unstamped: Option<(Vec<crate::blocks::Block>, [f32; 4])>,
+    /// The sheet was cut out, turned or straightened so much that places on it do not fit the picture it was read from.
+    #[serde(default)]
+    pub(crate) moved: bool,
     /// Pictures that may hold text, by their number in `art`. Not kept: they are large.
     #[serde(skip)]
     pub(crate) papers: Vec<Paper>,

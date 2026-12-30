@@ -8,7 +8,7 @@ use shirma_core::layout;
 use shirma_core::ocr::{Eyes, Picture};
 use shirma_core::pdf::{self, Page, Quality};
 use shirma_core::speed::{self, Speed};
-use shirma_core::vault::{Case, Vault};
+use shirma_core::vault::{Case, Form, Left, Vault};
 use shirma_core::{detect, hide, llm, restore, rules::Kind, scan};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,7 +19,9 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "usage:
   shirma-cli roundtrip <in.docx> <out.docx>
-  shirma-cli pdf <in.pdf|jpg|png…> <out.docx>   PDF or a picture to Word, needs SHIRMA_PDFIUM
+  shirma-cli pdf <in.pdf|jpg|png…> <out.docx> [text|copy]
+                                                PDF or a picture to Word: only the text, or every thing
+                                                in its place; needs SHIRMA_PDFIUM
   shirma-cli find <in.docx>                     how much of what is found, without document text
   shirma-cli hide <in.docx> <out.docx>          replace the data with invented data
   shirma-cli restore <translation.docx> <out.docx>  bring the real data back
@@ -43,7 +45,9 @@ fn main() -> ExitCode {
         ["probe-hide", input, words, dir] => probe::hide_words(input, words, dir),
         ["probe-back", dir] => probe::back(dir, None),
         ["probe-back", dir, file] => probe::back(dir, Some(file)),
-        ["pdf", input, output] => pdf_to_word(input, output),
+        ["pdf", input, output] => pdf_to_word(input, output, Form::Text),
+        ["pdf", input, output, "text"] => pdf_to_word(input, output, Form::Text),
+        ["pdf", input, output, "copy"] => pdf_to_word(input, output, Form::Copy),
         ["find", input] => find(input),
         ["hide", input, output] => hide_file(input, output, false),
         ["hide", input, output, "--reviewed"] => hide_file(input, output, true),
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn pdf_to_word(input: &str, output: &str) -> Result<()> {
+fn pdf_to_word(input: &str, output: &str, form: Form) -> Result<()> {
     let library = std::env::var("SHIRMA_PDFIUM").map_err(|_| "SHIRMA_PDFIUM is not set")?;
     let started = Instant::now();
     let mut eyes = Eyes::open(Path::new(&library).parent().unwrap_or(Path::new("")));
@@ -90,10 +94,15 @@ fn pdf_to_word(input: &str, output: &str) -> Result<()> {
         .filter(|(_, p)| matches!(p.quality, Quality::Scan | Quality::Broken))
         .map(|(i, _)| i + 1)
         .collect();
-    let package = layout::document(&pages);
+    let (package, left_out, languages) = layout::document_as(&pages, form);
     let kept: usize = package.paragraphs()?.iter().flat_map(|p| p.text.chars()).filter(|c| !c.is_whitespace()).count();
     println!("pages: {}, without reliable text: {bad:?}, confidence in scans: {sure:.2?}", pages.len());
     println!("letters in the PDF: {glyphs}, in Word: {kept}, time: {:.2} s", started.elapsed().as_secs_f32());
+    let stamps = left_out.iter().filter(|l| l.kind == Left::Stamp).count();
+    println!("stamps left out: {stamps}");
+    if let Some(l) = languages {
+        println!("the same in {:?}, taken: {:?}", l.found, l.taken);
+    }
     std::fs::write(output, package.write()?)?;
     Ok(())
 }

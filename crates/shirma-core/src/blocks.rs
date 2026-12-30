@@ -164,6 +164,14 @@ pub(crate) struct Origin {
     pub pages: Option<(usize, usize)>,
     /// Letters in it were read from a picture with a doubt, or are missing. Saved with the page.
     pub doubt: bool,
+    /// Where it stood on the sheet: left, top, right, bottom, in whole points.
+    #[serde(default)]
+    pub at: Option<[i16; 4]>,
+}
+
+/// A place on the sheet as `Origin` and `Table` keep it.
+pub(crate) fn spot(r: &crate::pdf::Rect) -> [i16; 4] {
+    [r.left, r.top, r.right, r.bottom].map(|v| v.round() as i16)
 }
 
 impl Origin {
@@ -174,6 +182,7 @@ impl Origin {
             (a, b) => a.or(b),
         };
         self.doubt |= other.doubt;
+        self.at = self.at.or(other.at);
     }
 }
 
@@ -238,6 +247,9 @@ pub(crate) struct Table {
     /// Not in the text but at this place of the sheet, from its left top corner.
     #[serde(default)]
     pub on_page: Option<[f32; 2]>,
+    /// The left top corner of a table with borders on the sheet, where it was read. Not written.
+    #[serde(default)]
+    pub at: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +277,43 @@ pub(crate) struct Picture {
     pub width: f32,
     pub height: f32,
     pub place: Place,
+    /// What is seen in it. Not written: only the text form asks.
+    #[serde(default)]
+    pub what: Content,
+}
+
+/// What a cut out picture shows, as far as the text form has to know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) enum Shows {
+    #[default]
+    Picture,
+    /// Frames, rules, grounds: they say nothing.
+    Decoration,
+    /// Only what is certainly a stamp.
+    Stamp,
+    /// Strokes on a line to sign on or beside a name. Only the text form finds this out.
+    Signature,
+    /// A row written by hand.
+    Hand,
+    /// Print that could not be read.
+    Unread,
+    /// A box of a form, with a tick or without.
+    Tick(bool),
+    /// A whole sheet that was not read.
+    Sheet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) struct Content {
+    pub kind: Shows,
+    /// Where words of the document under a stamp could not be read: places on the sheet, as in `Origin`.
+    pub lost: Vec<[i16; 4]>,
+    /// The same for words written by hand.
+    pub hand: Vec<[i16; 4]>,
+    /// Signatures and other things that a stamp has melted with.
+    pub beside: Vec<[i16; 4]>,
+    /// The place of the stamp itself.
+    pub stamp: Option<[i16; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,8 +446,16 @@ impl Writer {
         let (w, h) = (emu(p.width.max(1.0)), emu(p.height.max(1.0)));
         const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
         const PIC: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
+        // The window says by this name what it is: «stamp», «line».
+        let what = match p.what.kind {
+            Shows::Stamp => "Stamp",
+            Shows::Signature | Shows::Hand => "Signature",
+            Shows::Decoration if p.width.min(p.height) > 12.0 => "Frame",
+            Shows::Decoration => "Line",
+            _ => "Picture",
+        };
         let graphic = format!(
-            "<wp:docPr id=\"{id}\" name=\"Picture {id}\"/><a:graphic xmlns:a=\"{MAIN}\"><a:graphicData uri=\"{PIC}\"><pic:pic xmlns:pic=\"{PIC}\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"Picture {id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId{id}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"
+            "<wp:docPr id=\"{id}\" name=\"{what} {id}\"/><a:graphic xmlns:a=\"{MAIN}\"><a:graphicData uri=\"{PIC}\"><pic:pic xmlns:pic=\"{PIC}\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"Picture {id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId{id}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"
         );
         let _ = match p.place {
             Place::Inline { .. } => write!(
@@ -945,7 +1002,7 @@ mod tests {
 
     fn picture(shade: u8, place: Place) -> Picture {
         let bytes = png(2, 1, &[shade, 0, 0, 255, 0, shade, 0, 100]).unwrap();
-        Picture { bytes, format: Format::Png, width: 40.0, height: 20.0, place }
+        Picture { bytes, format: Format::Png, width: 40.0, height: 20.0, place, what: Content::default() }
     }
 
     fn sheet(blocks: Vec<Block>) -> Section {
@@ -1052,7 +1109,7 @@ mod tests {
                 vec![Cell { span: 1, merge: Some(false), ..Cell::default() }, Cell { span: 1, ..Cell::default() }],
             ];
             let heights = vec![20.0, 0.0];
-            Table { widths: vec![0.0, 50.0], rows, heights, left: -4.0, pad: [2.0, 2.0], head: 1, on_page: None }
+            Table { widths: vec![0.0, 50.0], rows, heights, left: -4.0, pad: [2.0, 2.0], head: 1, ..Table::default() }
         };
         let nested = Block::Table(small(vec![Block::Table(small(vec![float.clone()])), Block::Table(small(vec![]))]));
         let squared = Table {
