@@ -2,7 +2,7 @@
 
 use shirma_core::detect::{self, FindError, Finder};
 use shirma_core::docx::Package;
-use shirma_core::restore::{NoPhrases, Source, restore, spellings};
+use shirma_core::restore::{NoPhrases, Source, language_of, restore, spellings};
 use shirma_core::rules::Kind;
 use shirma_core::{hide, rules};
 use std::path::{Path, PathBuf};
@@ -74,6 +74,80 @@ fn a_file_hidden_and_restored_has_its_own_text() {
             }
         }
     }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Another word in each paragraph of a file: two letters are added to one that is not a part of a mock.
+fn touched(file: &[u8], mocks: &[&str]) -> Package {
+    let mut package = Package::read(file).unwrap();
+    let rule = regex::Regex::new(r"(?s)<w:p[ >].*?</w:p>").unwrap();
+    let texts = regex::Regex::new(r"<w:t(?: [^>]*)?>([^<]*)</w:t>").unwrap();
+    let word = regex::Regex::new(r"\b\p{Ll}{5,}\b").unwrap();
+    for entry in package.entries.iter_mut().filter(|e| e.name == "word/document.xml") {
+        let xml = String::from_utf8(entry.data.clone()).unwrap();
+        let change = |p: &regex::Captures| -> String {
+            for t in texts.captures_iter(&p[0]).filter_map(|c| c.get(1)) {
+                let free = |w: &regex::Match| !mocks.iter().any(|m| m.contains(w.as_str()));
+                if let Some(w) = word.find_iter(t.as_str()).find(free) {
+                    let more = if w.as_str().is_ascii() { "qq" } else { "фф" };
+                    let at = t.start() + w.end();
+                    return format!("{}{more}{}", &p[0][..at], &p[0][at..]);
+                }
+            }
+            p[0].to_string()
+        };
+        entry.data = rule.replace_all(&xml, change).into_owned().into_bytes();
+    }
+    package
+}
+
+/// The language is judged from the file that came back, as the window does it. A paper in two languages sent back
+/// without a translation has its own letters in both. More seeds: SHIRMA_SEEDS=50, one document: SHIRMA_ONLY=diploma.
+#[test]
+fn a_file_sent_back_untranslated_keeps_its_letters() {
+    let seeds = std::env::var("SHIRMA_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    let only = std::env::var("SHIRMA_ONLY").unwrap_or_default();
+    let (mut wrong, mut reported, mut runs) = (Vec::new(), 0, 0);
+    for folder in sources() {
+        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.contains(&only) {
+            continue;
+        }
+        let package = Package::read(&std::fs::read(folder.join("source.docx")).unwrap()).unwrap();
+        let paragraphs = package.paragraphs().unwrap();
+        let d = detect::detect(&paragraphs, &mut marked(&folder), |_, _| ());
+        let findings = detect::chosen(&d.findings, Kind::hidden_by_default);
+        let left = d.doubts.iter().map(|(i, r)| paragraphs[*i].text[r.clone()].to_string()).collect();
+        for seed in 0..seeds {
+            let h = hide::hide_allowing(&package, &paragraphs, &findings, seed, &left).unwrap();
+            if !h.leaks.is_empty() {
+                wrong.push(format!("{name}, seed {seed}: no file, paragraphs {:?}", h.leaks));
+                continue;
+            }
+            let source =
+                Source { package: &package, paragraphs: &paragraphs, replacements: &h.replacements, lang: h.lang };
+            let mocks: Vec<&str> = h.replacements.iter().map(|r| r.mock.as_str()).collect();
+            for (way, sent) in [("unchanged", Package::read(&h.file).unwrap()), ("a word", touched(&h.file, &mocks))] {
+                runs += 1;
+                let to = language_of(&source, &sent).unwrap();
+                let back =
+                    restore(&source, &sent, to, &spellings(&h.replacements, h.lang, to, &mut NoPhrases)).unwrap();
+                let texts = Package::read(&back.file).unwrap().paragraphs().unwrap();
+                let told: Vec<usize> = back.missing.iter().map(|i| h.replacements[*i].paragraph).collect();
+                reported += told.len();
+                if way == "unchanged" && !(told.is_empty() && back.guessed.is_empty()) {
+                    wrong.push(format!("{name}, {way}, seed {seed}: reported {told:?}"));
+                }
+                for (i, (a, b)) in paragraphs.iter().zip(&texts).enumerate() {
+                    let b = b.text.replace("фф", "").replace("qq", "");
+                    if a.text != b && !told.contains(&i) {
+                        wrong.push(format!("{name}, {way}, seed {seed}, {to:?}, {i}: {:?} -> {b:?}", a.text));
+                    }
+                }
+            }
+        }
+    }
+    println!("{runs} runs, reported as not found: {reported}");
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 

@@ -438,6 +438,7 @@ mod tests {
     use crate::detect::{self, FindError, Finder};
     use crate::docx::Package;
     use crate::hide::{self, Hidden};
+    use crate::lang::to_latin;
     use crate::restore::{NoPhrases, Restored, Source, restore, spellings};
     use crate::rules::Kind;
     use std::collections::BTreeSet;
@@ -536,7 +537,10 @@ mod tests {
             assert!(text.contains("КОВАЛЬ") && !text.contains(&mock), "{row}: {text}");
         }
         // Another alphabet has another number of letters: nothing is lost.
-        let r = back(&p, &h, &Package::read(&h.file).unwrap(), crate::lang::Lang::En);
+        let row: Vec<String> = to_latin(&mock, h.lang).chars().map(String::from).collect();
+        let row = format!("Surname|{}", row.join("|"));
+        let sent = document(&["Form of the applicant for a certificate", &row, "Signature of the applicant and date"]);
+        let r = back(&p, &h, &sent, crate::lang::Lang::En);
         let text = joined(&boxes(&Package::read(&r.file).unwrap()));
         assert!(text.to_uppercase().contains("KOVAL"), "{text}");
     }

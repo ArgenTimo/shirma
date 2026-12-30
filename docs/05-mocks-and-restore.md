@@ -40,6 +40,7 @@ The translation is accepted as a Word file or as pasted text.
 1. The program finds the document: the one whose mocks occur most in the translation. If fewer than about a third of them do, it says that the translation does not belong to any document.
 2. Paragraphs of the original and the translation are matched by order, digits, mocks, length and place in a table; one paragraph may match up to six, and a whole cell written as one paragraph takes all paragraphs of that cell (`align.rs`). Nothing in this depends on the language. Paragraphs that moved, such as a header put into the text, are matched afterwards by what they share.
 3. In a pair of paragraphs it searches by the kind of data: codes by letters and digits; dates by value; numbers by digits; organisations and job titles by their known translations; names by similar spelling in any alphabet and case. Between Cyrillic and Latin every letter has a list of its spellings (passports of Belarus, Russia and Ukraine, ISO 9, BGN, everyday habits), and first names and patronymics are known in all three languages (`sound.rs`); each part of a name is looked for by itself. Exact kinds go first, names and short numbers last.
+   A paragraph sent back unchanged is not searched at all: every mock stands where it was put, and the paragraph returns letter for letter, whatever the language of the rest.
 4. What was not found in its own paragraph is searched for in the others, if the paragraphs do not match one to one; short numbers only nearby.
 5. Real data that already stands in the translation is reported as such: the translation was probably made from the original.
 6. The last resort, only if the paragraphs match one to one: when a paragraph has exactly as many unexplained numbers of the same look as hidden ones that were not found, the originals are put there in order and listed for checking.
@@ -56,6 +57,8 @@ A name comes back whole or not at all: when a part of it is not found, or two hi
 Text pasted from a chat loses its Markdown marks and the greeting line; bold and italic words are remembered. A Markdown table, or lines with tabs copied from the page of a chat, become a table again if the original has tables with as many columns.
 
 ## How to write real data in another language
+
+The target language is judged from the text that came back, but without the mocks (in a Russian paper they may all be spelled in Belarusian) and without the paragraphs that nobody translated. A paragraph whose visible words are still those of the original keeps its names as they were; a line with fewer than four words is judged together with its neighbours. If too little is left to judge by, the language is that of the original.
 
 Returning the source string is not enough: `Мельниковой О.П.` cannot be left in Cyrillic in an Italian text. The program suggests, the person checks everything in a table.
 

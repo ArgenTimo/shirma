@@ -119,7 +119,7 @@ pub(crate) fn known_names(word: &str) -> (Option<&'static str>, Option<&'static 
         if w == n {
             return true;
         }
-        let base = n.trim_end_matches(['а', 'я', 'й', 'ь', 'о']);
+        let base = name_stem(&n);
         // «Павел» → «Павла»: a fleeting vowel.
         let fugitive = base.strip_suffix("ел").map(|b| format!("{b}л"));
         let tail = w.strip_prefix(base).or_else(|| fugitive.as_deref().and_then(|f| w.strip_prefix(f)));
@@ -127,6 +127,15 @@ pub(crate) fn known_names(word: &str) -> (Option<&'static str>, Option<&'static 
     };
     let pick = |list: &'static str| list.split_whitespace().find(|n| fits(n));
     (pick(MALE), pick(FEMALE))
+}
+
+/// What stays the same in all cases: «Елен» of «Елена», but «Никола» of «Николай».
+fn name_stem(name: &str) -> &str {
+    if name.ends_with("ай") {
+        name.trim_end_matches('й')
+    } else {
+        name.trim_end_matches(['а', 'я', 'й', 'ь', 'о'])
+    }
 }
 
 /// Splits a word into stem and ending.
@@ -144,7 +153,7 @@ pub fn split(word: &str, given: bool) -> (Class, String, String) {
         None
     };
     if given && let Some((male, name)) = known_name(word) {
-        let base_len = name.trim_end_matches(['а', 'я', 'й', 'ь', 'о']).chars().count();
+        let base_len = name_stem(name).chars().count();
         let mut stem: String = w.chars().take(base_len).collect();
         if name.contains("ел")
             && w.chars().count() > base_len - 1
@@ -1580,6 +1589,16 @@ mod tests {
         let mut m = Mocker::new(lang, 7, document);
         m.learn(&known.iter().map(|(k, s)| (*k, s.to_string())).collect::<Vec<_>>());
         m
+    }
+
+    #[test]
+    fn a_name_in_ay_has_a_whole_stand_in() {
+        for (word, ending) in [("Николай", "й"), ("Николая", "я"), ("Николаем", "ем"), ("Мікалаю", "ю")]
+        {
+            let (class, stem, got) = split(word, true);
+            assert_eq!((class, got.as_str()), (Class::NameJ, ending), "{word}");
+            assert!(stem.ends_with("ла"), "{word}: {stem}");
+        }
     }
 
     #[test]

@@ -656,6 +656,10 @@ struct Search<'a> {
     around: BTreeMap<String, usize>,
     /// Only a rough likeness is needed, nothing will be written.
     rough: bool,
+    /// Left in the language of the original although the document was translated: the table of spellings is not for it.
+    kept: bool,
+    /// Words of the original that nobody has hidden or translated: «Замена» is not the stand-in «Заменская».
+    fixed: Vec<Range<usize>>,
 }
 
 static NUMBER: LazyLock<Regex> =
@@ -692,6 +696,8 @@ impl<'a> Search<'a> {
             expected: BTreeMap::new(),
             around: BTreeMap::new(),
             rough: false,
+            kept: false,
+            fixed: vec![],
         }
     }
 
@@ -720,7 +726,8 @@ impl<'a> Search<'a> {
     }
 
     fn free(&self, r: &Range<usize>) -> bool {
-        !self.edits.iter().any(|(e, _)| e.start < r.end && r.start < e.end)
+        let apart = |e: &Range<usize>| e.end <= r.start || r.end <= e.start;
+        self.edits.iter().all(|(e, _)| apart(e)) && self.fixed.iter().all(apart)
     }
 
     fn put(&mut self, mut r: Range<usize>, mut text: String) -> bool {
@@ -745,6 +752,7 @@ impl<'a> Search<'a> {
     /// Puts the original in place of the whole mock, or changes nothing.
     fn apply(&mut self, r: &Replacement, spelling: Option<&str>) -> bool {
         let before = self.edits.len();
+        let spelling = spelling.filter(|_| !self.kept);
         let done = self.apply_partly(r, spelling);
         if !done {
             self.edits.truncate(before);
@@ -1642,7 +1650,11 @@ fn inflect(
     spelled: Option<&str>,
 ) -> String {
     let base = spelled.map_or_else(|| between_slavic(original, from, to), str::to_string);
-    if from == to && found.to_lowercase() == mock.to_lowercase() {
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    // «Данила» stands for «Николай» in the same case as in the original, so there is nothing to decline. The ending of
+    // one on the stem of the other would be «Никола».
+    let nominative = from == to || same(&base, &between_slavic(original, from, to));
+    if nominative && same(found, &between_slavic(mock, from, to)) {
         return base;
     }
     let (class, mock_stem, _) = split(mock, given);
@@ -1677,7 +1689,45 @@ pub struct Source<'a> {
     pub lang: Lang,
 }
 
-/// The language of the translation received.
+/// Words of three letters and more, in lower case: what tells a language and a text from another.
+fn telling(text: &str) -> Vec<String> {
+    let words = text.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() >= 3);
+    words.map(str::to_lowercase).collect()
+}
+
+/// The text of a paragraph without what is hidden in it.
+fn open_text(p: &Paragraph, hidden: &[&Replacement]) -> String {
+    splice(&p.text, hidden.iter().map(|r| (r.range.clone(), " | ".to_string())).collect())
+}
+
+/// The language into which this document was translated. Stand-ins say nothing about it: in a Russian paper they may
+/// all be spelled in Belarusian. Neither do paragraphs that nobody has translated.
+pub fn language_of(source: &Source, translated: &Package) -> Result<Lang, DocxError> {
+    let mocks: BTreeSet<String> = source.replacements.iter().flat_map(|r| telling(&r.mock)).collect();
+    let mut hidden: Vec<Vec<&Replacement>> = vec![vec![]; source.paragraphs.len()];
+    for r in source.replacements {
+        if let Some(list) = hidden.get_mut(r.paragraph) {
+            list.push(r);
+        }
+    }
+    let ours: BTreeSet<String> =
+        source.paragraphs.iter().zip(&hidden).flat_map(|(p, h)| telling(&open_text(p, h))).collect();
+    let (mut kept, mut new) = (0, Vec::new());
+    for p in translated.paragraphs()? {
+        let words: Vec<String> = telling(&p.text).into_iter().filter(|w| !mocks.contains(w)).collect();
+        if words.iter().filter(|w| ours.contains(*w)).count() * 10 >= words.len() * 6 {
+            kept += words.len();
+        } else {
+            new.extend(words);
+        }
+    }
+    if new.len() * 10 <= kept {
+        return Ok(source.lang);
+    }
+    Ok(Lang::detect(&new.join(" ")))
+}
+
+/// The language of a text whose document is not known yet.
 pub fn translation_language(translated: &Package) -> Result<Lang, DocxError> {
     let ps = translated.paragraphs()?;
     Ok(Lang::detect(&ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")))
@@ -1712,7 +1762,8 @@ pub fn restore_telling(
     restore_with(source, translated, to, list, tell, true)
 }
 
-/// Without `look` nobody asks for the words that stayed: the check after hiding compares the text itself.
+/// Without `look` this is the check after hiding: it compares the text itself, so nobody asks for the words that
+/// stayed, and unchanged paragraphs are searched like all others, because a translation will be searched too.
 pub(crate) fn restore_with(
     source: &Source,
     translated: &Package,
@@ -1814,10 +1865,48 @@ pub(crate) fn restore_with(
         let t = theirs[l.theirs.start];
         same[t] = masked[ours[l.ours.start]].trim() == received[t].trim();
     }
+    let kept = kept(&links, (&ours, &theirs), &open, &texts, source);
+    for s in searches.iter_mut().zip(&kept).filter(|(_, kept)| **kept).map(|(s, _)| s) {
+        // Nobody has translated this one: real data returns to it as it was, not as the table of spellings has it.
+        (s.to, s.kept) = (s.from, to != source.lang);
+    }
+    let mocks: BTreeSet<String> = source.replacements.iter().flat_map(|r| telling(&r.mock)).collect();
+    for l in links.iter().filter(|_| look) {
+        let own: BTreeSet<String> = l.ours.clone().flat_map(|o| telling(&open[ours[o]])).collect();
+        for t in l.theirs.clone().map(|t| theirs[t]).filter(|t| kept[*t] || to == source.lang) {
+            let s = &mut searches[t];
+            let known = |w: &Range<usize>| {
+                let word = s.text[w.clone()].to_lowercase();
+                own.contains(&word) && !mocks.contains(&word)
+            };
+            let fixed = s.words.iter().filter(|w| known(w)).cloned().collect();
+            s.fixed = fixed;
+        }
+    }
     let mut second = Vec::new();
     let mut placed = Vec::new();
+    // A paragraph sent back unchanged needs no search: every mock stands where it was put.
+    let mut exact = vec![false; searches.len()];
+    let mut ready = vec![false; source.replacements.len()];
+    for l in links.iter().filter(|l| look && l.ours.len() == 1 && l.theirs.len() == 1) {
+        let (o, t) = (ours[l.ours.start], theirs[l.theirs.start]);
+        let whole = fit::sent_whole(&source.paragraphs[o], &hidden[o]);
+        if whole.text != sent[t].text {
+            continue;
+        }
+        exact[t] = true;
+        searches[t].kept = to != source.lang;
+        for (i, at) in whole.places {
+            let r = &source.replacements[i];
+            // The person may have corrected the table although nothing was translated.
+            let own = spelled.get(&(r.kind, r.original.as_str())).copied().filter(|_| !searches[t].kept);
+            searches[t].edits.push((at.clone(), own.unwrap_or(&r.original).to_string()));
+            placed.push(Placed { index: i, at: t, ranges: vec![at] });
+            ready[i] = true;
+        }
+    }
     tell(5);
-    for (n, i) in order.into_iter().enumerate() {
+    for (n, i) in order.into_iter().enumerate().filter(|(_, i)| !ready[*i]) {
         tell(5 + 15 * n / all);
         let r = &source.replacements[i];
         let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
@@ -1870,12 +1959,14 @@ pub(crate) fn restore_with(
             }
         }
     }
-    undo_mixtures(source, &mut searches, &mut placed, &mut missing);
+    undo_mixtures(source, &mut searches, &mut placed, &mut missing, &exact);
     missing.sort_unstable();
     let real = already_real(source, &mut searches, &place, &mut missing, &mut placed);
     let guessed = if complete { by_place(source, &mut searches, &place, &mut missing, &mut placed) } else { vec![] };
 
-    let finals: Vec<String> = searches.iter().map(|s| splice(s.text, s.edits.clone())).collect();
+    // In an unchanged paragraph a word like a mock is a word of the document.
+    let read = || searches.iter().zip(&exact).filter(|(_, exact)| !**exact).map(|(s, _)| s);
+    let finals: Vec<String> = read().map(|s| splice(s.text, s.edits.clone())).collect();
     let mut leftovers = if look { leftovers(source.replacements, &finals) } else { vec![] };
     let mut distinct = BTreeSet::new();
     for (i, r) in source.replacements.iter().enumerate().filter(|_| look) {
@@ -1883,7 +1974,7 @@ pub(crate) fn restore_with(
         if !distinct.insert((r.kind, r.mock.as_str())) {
             continue;
         }
-        leftovers.extend(searches.iter().flat_map(|s| s.remains(r)));
+        leftovers.extend(read().flat_map(|s| s.remains(r)));
     }
     leftovers.sort();
     leftovers.dedup();
@@ -2154,6 +2245,55 @@ fn columns(frame: &[(Paragraph, Place)]) -> BTreeSet<usize> {
     rows.into_values().filter(|n| *n > 1).collect()
 }
 
+/// Which paragraphs nobody has translated: their visible words are those of the original. A line with few words is
+/// judged together with its neighbours, because «паспорт» is one word in three languages.
+fn kept(
+    links: &[Link],
+    (ours, theirs): (&[usize], &[usize]),
+    open: &[String],
+    sent: &[&str],
+    source: &Source,
+) -> Vec<bool> {
+    let mocks: BTreeSet<String> = source.replacements.iter().flat_map(|r| telling(&r.mock)).collect();
+    let script = |w: &str| w.contains(is_cyrillic);
+    let mut out = vec![false; sent.len()];
+    // For each pair of paragraphs: the words kept, and all its words.
+    let counts: Vec<(usize, usize)> = links
+        .iter()
+        .map(|l| {
+            let known: BTreeSet<String> = l.ours.clone().flat_map(|o| telling(&open[ours[o]])).collect();
+            let words = l.theirs.clone().flat_map(|t| telling(sent[theirs[t]]));
+            let words: Vec<String> = words.filter(|w| known.contains(w) || !mocks.contains(w)).collect();
+            (words.iter().filter(|w| known.contains(*w)).count(), words.len())
+        })
+        .collect();
+    let new: Vec<&str> = links
+        .iter()
+        .zip(&counts)
+        .filter(|(_, (k, n))| k * 10 < n * 6)
+        .flat_map(|(l, _)| l.theirs.clone().map(|t| sent[theirs[t]]))
+        .collect();
+    let foreign = !new.is_empty() && script(&new.concat()) != source.lang.is_slavic();
+    for (n, l) in links.iter().enumerate() {
+        let (mut k, mut all) = counts[n];
+        let sure = all >= 4 || foreign && all > 0;
+        for d in 1..links.len() {
+            if sure || all >= 8 {
+                break;
+            }
+            for m in [n.checked_sub(d), Some(n + d)].into_iter().flatten().filter_map(|m| counts.get(m)) {
+                (k, all) = (k + m.0, all + m.1);
+            }
+        }
+        if k * 10 >= all * 6 {
+            for t in l.theirs.clone() {
+                out[theirs[t]] = true;
+            }
+        }
+    }
+    out
+}
+
 /// Real data that stands in the translation although it was hidden: nothing to put there.
 fn already_real(
     source: &Source,
@@ -2256,7 +2396,13 @@ fn look(mock: &str) -> Option<String> {
 
 /// A name comes back whole or not at all. A real surname next to an invented first name looks right and is the most
 /// dangerous mistake, so whatever was put into a name that is not complete is taken back and reported too.
-fn undo_mixtures(source: &Source, searches: &mut [Search], placed: &mut Vec<Placed>, missing: &mut Vec<usize>) {
+fn undo_mixtures(
+    source: &Source,
+    searches: &mut [Search],
+    placed: &mut Vec<Placed>,
+    missing: &mut Vec<usize>,
+    exact: &[bool],
+) {
     let list = source.replacements;
     let mut next = 0;
     while let Some(&i) = missing.get(next) {
@@ -2267,7 +2413,7 @@ fn undo_mixtures(source: &Source, searches: &mut [Search], placed: &mut Vec<Plac
         let mut spoiled: Vec<usize> = Vec::new();
         let mut known: BTreeMap<usize, Vec<Range<usize>>> = BTreeMap::new();
         for (n, p) in placed.iter().enumerate() {
-            if list[p.index].kind != Kind::Person {
+            if list[p.index].kind != Kind::Person || exact[p.at] {
                 continue;
             }
             // Two hidden parts of one name in the original.
@@ -2658,6 +2804,65 @@ mod tests {
          [[Person|Жилинская Елена Викторовна]] заключили брак, который был объявлен, фамилия мужа [[Person|Савка]]",
         "Запись о браке совершена в книге регистрации",
     ];
+
+    /// The text goes through the program as in the window: the language is judged from the file that came back.
+    fn returned(p: &Package, ps: &[Paragraph], h: &crate::hide::Hidden, sent: &[String]) -> (Lang, Restored) {
+        let source = Source { package: p, paragraphs: ps, replacements: &h.replacements, lang: h.lang };
+        let sent = plain_package(sent);
+        let to = language_of(&source, &sent).unwrap();
+        let list = spellings(&h.replacements, h.lang, to, &mut NoPhrases);
+        (to, restore(&source, &sent, to, &list).unwrap())
+    }
+
+    #[test]
+    fn a_paper_in_two_languages_sent_back_keeps_both() {
+        let (p, ps, all) = marked(&TWICE);
+        let own: Vec<String> = ps.iter().map(|p| p.text.clone()).collect();
+        for seed in 0..50 {
+            let h = hide(&p, &ps, &all, seed).unwrap();
+            let sent = texts(&h.file);
+            let (_, r) = returned(&p, &ps, &h, &sent);
+            assert_eq!(texts(&r.file), own, "{seed}");
+            assert!(r.missing.is_empty() && r.guessed.is_empty() && r.leftovers.is_empty(), "{seed}");
+            // One word of each paragraph is another one: the names are still those of its own language.
+            let edit = |t: &String| t.replace("нарадзіўся", "з'явіўся").replace("родившийся", "рождённый");
+            let edit = |t: &String| edit(t).replace("совершена", "сделана");
+            let (_, r) = returned(&p, &ps, &h, &sent.iter().map(edit).collect::<Vec<_>>());
+            assert_eq!(texts(&r.file), own.iter().map(edit).collect::<Vec<_>>(), "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_translation_has_the_names_of_its_language() {
+        let line =
+            "Гражданин [[Person|Савка Николай Сергеевич]], родившийся в городе [[City|Волковыск]], заключил брак";
+        let (p, ps, all) = marked(&[line, "Запись о браке совершена в книге регистрации"]);
+        for seed in 0..50 {
+            let h = hide(&p, &ps, &all, seed).unwrap();
+            let mock = |i: usize| h.replacements[i].mock.clone();
+            let be =
+                |s: &str| s.split(' ').map(|w| between_slavic(w, Lang::Ru, Lang::Be)).collect::<Vec<_>>().join(" ");
+            let sent = [
+                format!("Грамадзянін {}, які нарадзіўся ў горадзе {}, заключыў шлюб", be(&mock(0)), be(&mock(1))),
+                "Запіс аб шлюбе зроблены ў кнізе рэгістрацыі".to_string(),
+            ];
+            let (to, r) = returned(&p, &ps, &h, &sent);
+            assert_eq!(to, Lang::Be, "{seed}");
+            assert!(
+                texts(&r.file)[0].starts_with("Грамадзянін Савка Ніколай Сергеевіч, які"),
+                "{seed} {:?}",
+                texts(&r.file)
+            );
+            let en = |s: &str| to_latin(s, Lang::Ru);
+            let sent = [
+                format!("Citizen {}, born in the town of {}, married", en(&mock(0)), en(&mock(1))),
+                "The record of the marriage was made in the register".to_string(),
+            ];
+            let (to, r) = returned(&p, &ps, &h, &sent);
+            assert_eq!(to, Lang::En, "{seed}");
+            assert!(!texts(&r.file)[0].contains(is_cyrillic) && r.missing.is_empty(), "{seed} {:?}", texts(&r.file));
+        }
+    }
 
     #[test]
     fn one_person_in_two_languages_has_one_mock() {

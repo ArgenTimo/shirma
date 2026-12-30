@@ -188,7 +188,7 @@ fn restore_file(input: &str, output: &str) -> Result<()> {
         replacements: &case.replacements,
         lang: case.lang,
     };
-    let to = restore::translation_language(&sent)?;
+    let to = restore::language_of(&source, &sent)?;
     let list = restore::spellings(&case.replacements, case.lang, to, &mut restore::NoPhrases);
     let r = restore::restore(&source, &sent, to, &list)?;
     println!("case {id}, likeness {:.0}%, {} → {}, {:?}", score * 100.0, case.lang.code(), to.code(), r.mode);

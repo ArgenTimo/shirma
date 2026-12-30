@@ -442,18 +442,8 @@ impl Desk {
         self.vault.case(id).map_err(|_| texts::GONE.to_string())
     }
 
-    /// The text of the document with the corrections made by the person.
     fn package(&self, id: &str, case: &Case, patches: &[Patch]) -> Result<Package, String> {
-        if case.unread.as_ref().is_some_and(|u| u.compare.is_none()) {
-            return Err(texts::NOT_READ.into());
-        }
-        if case.light {
-            return Err(texts::EMPTIED.into());
-        }
-        let data = self.vault.document(id).map_err(|_| texts::GONE.to_string())?;
-        let mut package = patched(&data, patches)?;
-        package.apart = !case.combs;
-        Ok(package)
+        corrected(&self.vault, id, case, patches)
     }
 
     /// The original, only if the marks and replacements of the case still point at the same places in it.
@@ -1111,6 +1101,20 @@ impl Desk {
         answer["path"] = json!(path);
         Ok(answer)
     }
+}
+
+/// The text of the document with the corrections made by the person.
+fn corrected(vault: &Vault, id: &str, case: &Case, patches: &[Patch]) -> Result<Package, String> {
+    if case.unread.as_ref().is_some_and(|u| u.compare.is_none()) {
+        return Err(texts::NOT_READ.into());
+    }
+    if case.light {
+        return Err(texts::EMPTIED.into());
+    }
+    let data = vault.document(id).map_err(|_| texts::GONE.to_string())?;
+    let mut package = patched(&data, patches)?;
+    package.apart = !case.combs;
+    Ok(package)
 }
 
 fn guarded(work: impl FnOnce() -> Answer) -> Answer {
@@ -2342,7 +2346,6 @@ impl Worker {
             (None, None) => return Err(texts::PICK_AGAIN.into()),
         };
         let sent = Package::read(&data).map_err(not_word)?;
-        let to = restore::translation_language(&sent).map_err(not_word)?;
         let mut best: Option<(f32, String, Case)> = None;
         for (id, case) in self.vault.list().map_err(|_| texts::GONE.to_string())? {
             if chosen.as_ref().is_some_and(|c| *c != id) {
@@ -2372,6 +2375,15 @@ impl Worker {
         if case.light {
             return Err(texts::EMPTIED.into());
         }
+        let to = {
+            let patches = case.base.as_ref().unwrap_or(&case.patches);
+            let own =
+                corrected(&self.vault, &id, &case, patches).and_then(|p| p.paragraphs().map_err(|_| String::new()));
+            let own = own.ok().filter(|ps| in_place(&case.replacements, ps)).unwrap_or_default();
+            let ps = &own[..];
+            let source = Source { package: &sent, paragraphs: ps, replacements: &case.replacements, lang: case.lang };
+            restore::language_of(&source, &sent).map_err(not_word)?
+        };
         if !stored && !self.shared.cancelled() {
             // From here on closing the program loses nothing.
             let _guard = lock(&self.shared.edit);
@@ -3736,7 +3748,7 @@ mod tests {
         let id = t.open(&["Город Минск, Зуев Игорь Павлович", "Удостоверил нотариус"]);
         t.ok("keep_all", json!({ "id": id }));
         let masked = lines(&t.ok("save", json!({ "id": id }))["path"]).join("\n");
-        t.ok("pasted", json!({"text": masked.replace("Удостоверил", "Autenticato dal")}));
+        t.ok("pasted", json!({"text": masked.replace("Город", "Comune di").replace("Удостоверил", "Autenticato dal")}));
         t.wait();
         let rows = t.ok("spellings", json!({ "id": id }))["rows"].clone();
         let person = rows.as_array().unwrap().iter().find(|r| r["kind"] == "Person").unwrap()["index"].clone();

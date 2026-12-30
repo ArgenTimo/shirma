@@ -94,9 +94,9 @@ pub fn back(dir: &str, file: Option<&str>) -> Result<()> {
         None => package(&read("translated.txt")?.trim().lines().collect::<Vec<_>>()),
     };
     let from = Lang::from_code(&lang).ok_or("language")?;
-    let to = shirma_core::restore::translation_language(&sent)?;
-    let list = spellings(&replacements, from, to, &mut NoPhrases);
     let source = Source { package: &pkg, paragraphs: &ps, replacements: &replacements, lang: from };
+    let to = shirma_core::restore::language_of(&source, &sent)?;
+    let list = spellings(&replacements, from, to, &mut NoPhrases);
     let r = restore(&source, &sent, to, &list)?;
     println!(
         "== {} → {} | {:?} | found {} of {}",

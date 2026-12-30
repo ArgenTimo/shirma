@@ -487,6 +487,26 @@ pub(crate) fn seen(p: &Paragraph, hidden: &[(usize, &Replacement)], echoes: &[us
     if out.trim().is_empty() { text(true) } else { out }
 }
 
+/// A paragraph as it was sent, and where each mock stands in it.
+pub(crate) struct Whole {
+    pub text: String,
+    pub places: Vec<(usize, Range<usize>)>,
+}
+
+pub(crate) fn sent_whole(p: &Paragraph, hidden: &[(usize, &Replacement)]) -> Whole {
+    let mut list: Vec<&(usize, &Replacement)> = hidden.iter().collect();
+    list.sort_by_key(|(_, r)| r.range.start);
+    let (mut text, mut places, mut pos) = (String::new(), vec![], 0);
+    for (n, r) in list {
+        text.push_str(p.text.get(pos..r.range.start).unwrap_or_default());
+        places.push((*n, text.len()..text.len() + r.mock.len()));
+        text.push_str(&r.mock);
+        pos = r.range.end;
+    }
+    text.push_str(&p.text[pos..]);
+    Whole { text, places }
+}
+
 /// This place never goes to the translation: a field code or a number that Word counts itself.
 pub(crate) fn untouched(p: &Paragraph, r: &Range<usize>) -> bool {
     let mut touched = p.segments.iter().filter(|s| s.text.start < r.end && r.start < s.text.end).peekable();
