@@ -78,7 +78,11 @@ pub fn hide_allowing(
         // Other words first: they read better in a translation than a key. Then each value of the place is one key.
         if i > OTHER_WORDS {
             let places = best.replacements.iter().filter(|r| best.unsure.contains(&r.paragraph));
-            keyed.extend(places.map(|r| plain(&comb::solid(&r.original))));
+            // Numbers come back by themselves more often than words do, and a key in one half of a paper looks like
+            // another number beside the mock in the other half.
+            let all = i > OTHER_WORDS + 1;
+            let values = places.map(|r| (r.kind, plain(&comb::solid(&r.original))));
+            keyed.extend(values.filter(|(k, v)| all || !twins::has_numbers(*k, v)).map(|(k, v)| identity(k, &v)));
         }
         let next = hide_safely(pkg, ps, findings, seed.wrapping_add(i.wrapping_mul(OTHER_SEED)), allowed, &keyed)?;
         if next.leaks.is_empty() {
@@ -90,8 +94,13 @@ pub fn hide_allowing(
 
 /// How many times other words are tried for a file that does not come back, and how many times keys are.
 const OTHER_WORDS: u64 = 2;
-const KEYED: u64 = 2;
+const KEYED: u64 = 3;
 const OTHER_SEED: u64 = 0xd1b5_4a32_d192_ed03;
+
+/// One name for all spellings of a number: they are treated in the same way.
+fn identity(kind: Kind, value: &str) -> String {
+    if twins::has_numbers(kind, value) { twins::same_number(kind, value) } else { value.to_string() }
+}
 
 /// The file is restored at once, untranslated, and compared with the original. Whatever is lost here would be lost
 /// after a translation too, and nobody would notice.
@@ -248,12 +257,25 @@ fn tongues(ps: &[Paragraph], whole: Lang) -> Vec<Lang> {
     if !whole.is_slavic() || found.iter().flatten().all(|l| *l == whole) {
         return vec![whole; ps.len()];
     }
+    // A column of a table is one half: its short cells speak like the long ones.
+    type Columns<'a> = BTreeMap<(&'a str, usize, usize), Vec<(usize, Lang)>>;
+    let mut columns: Columns = BTreeMap::new();
+    for (i, (p, l)) in ps.iter().zip(&found).enumerate() {
+        if let (Some(c), Some(l)) = (p.cell, l) {
+            columns.entry((&p.part, c.table, c.column)).or_default().push((i, *l));
+        }
+    }
+    let column = |i: usize| {
+        let c = ps[i].cell?;
+        let list = columns.get(&(ps[i].part.as_str(), c.table, c.column))?;
+        list.iter().min_by_key(|(k, _)| k.abs_diff(i)).map(|(_, l)| *l)
+    };
     // The lines before the first long one belong to it.
     let mut now = found.iter().flatten().next().copied().unwrap_or(whole);
     let mut out = Vec::new();
-    for l in found {
+    for (i, l) in found.iter().enumerate() {
         now = l.unwrap_or(now);
-        out.push(now);
+        out.push(l.or_else(|| column(i)).unwrap_or(now));
     }
     out
 }
@@ -285,11 +307,13 @@ fn hide_once(
 
     // Whole numbers first: a part of one, met earlier in the text, takes its digits from the mock of the whole.
     let mut twins = Twins::default();
-    let mut codes: Vec<(Kind, String)> = all.iter().filter(|(k, v)| twins::has_numbers(*k, v)).cloned().collect();
+    let mut codes: Vec<((Kind, String), Lang)> =
+        all.iter().cloned().zip(langs).filter(|((k, v), _)| twins::has_numbers(*k, v)).collect();
     let size = |v: &str| (v.chars().filter(char::is_ascii_digit).count(), v.chars().count());
-    codes.sort_by_key(|(_, v)| std::cmp::Reverse(size(v)));
-    for (kind, value) in codes {
-        if !keyed.contains(&value) {
+    codes.sort_by_key(|((_, v), _)| std::cmp::Reverse(size(v)));
+    for ((kind, value), lang) in codes {
+        if !keyed.contains(&identity(kind, &value)) {
+            mocker.speaks(lang);
             let own = mocker.mock(kind, &value);
             twins.fit(kind, &value, own);
         }
@@ -298,13 +322,16 @@ fn hide_once(
     let mut replacements: Vec<Replacement> = Vec::new();
     let mut edits = Vec::new();
     let mut own_keys: BTreeMap<(Kind, String), String> = BTreeMap::new();
+    // Two streets may have the same numbers, so an address has a key of its own in each spelling.
+    let own_name =
+        |kind: Kind, value: &str| (kind, if kind == Kind::Address { value.to_string() } else { identity(kind, value) });
     for (paragraph, fs) in findings.iter().enumerate() {
         mocker.speaks(tongues[paragraph]);
         let mut list = Vec::new();
         for f in fs {
             let original = surface(paragraph, f);
             let value = word(paragraph, f);
-            let own_key = own_keys.get(&(f.kind, value.clone())).cloned();
+            let own_key = own_keys.get(&own_name(f.kind, &value)).cloned();
             let mut mock = own_key.clone().unwrap_or_else(|| {
                 let own = mocker.mock(f.kind, &value);
                 twins.fit(f.kind, &value, own)
@@ -321,9 +348,9 @@ fn hide_once(
                 mock = (0..60).map(shape).find(good).unwrap_or_else(|| shape(0));
             } else {
                 let repeats = keys && !secrets.hits(&mock, false).is_empty();
-                if own_key.is_none() && (repeats || keyed.contains(&value)) {
+                if own_key.is_none() && (repeats || keyed.contains(&identity(f.kind, &value))) {
                     mock = mocker.key(f.kind, &value);
-                    own_keys.insert((f.kind, value), mock.clone());
+                    own_keys.insert(own_name(f.kind, &value), mock.clone());
                 }
                 // The break itself stays in the document after the mock.
                 mock = mock.replace(['\n', '\t'], " ");
@@ -875,6 +902,87 @@ mod tests {
             mock: String::new(),
         };
         Secrets::new(&list.iter().map(r).collect::<Vec<_>>(), &BTreeSet::new())
+    }
+
+    /// Every value of the lines is one finding; the mocks, line by line.
+    fn mocks(cells: &[(&str, &[(Kind, &str)])], seed: u64) -> Hidden {
+        let pkg = Package::plain(&cells.iter().map(|(t, _)| *t).collect::<Vec<_>>());
+        let ps = pkg.paragraphs().unwrap();
+        let place = |t: &str, v: &str| t.find(v).map(|at| at..at + v.len()).unwrap();
+        let findings: Vec<_> =
+            cells.iter().map(|(t, f)| f.iter().map(|(k, v)| Finding::new(place(t, v), *k)).collect()).collect();
+        hide(&pkg, &ps, &findings, seed).unwrap()
+    }
+
+    /// The Russian half stays as it was, though the paper counts as an English one: no keys are needed.
+    #[test]
+    fn a_passport_in_both_halves_gets_one_treatment() {
+        let ru = "ООО «Семь Лип» в лице директора Плескача Тимура Аркадьевича, паспорт КН 2618043, заключили договор:";
+        let en = "Sem Lip LLC, represented by its director Timur Arkadievich Pleskach, passport KH 2618043, hereinafter \
+                  the Supplier, have concluded this contract with the Buyer:";
+        for seed in 0..10 {
+            let h = mocks(
+                &[
+                    (ru, &[(Kind::Person, "Плескача Тимура Аркадьевича"), (Kind::DocNumber, "КН 2618043")]),
+                    (en, &[(Kind::Person, "Timur Arkadievich Pleskach"), (Kind::DocNumber, "KH 2618043")]),
+                ],
+                seed,
+            );
+            let m: Vec<&str> = h.replacements.iter().map(|r| r.mock.as_str()).collect();
+            assert!(h.unsure.is_empty() && !m.iter().any(|m| m.starts_with("X0")), "{m:?}");
+            assert_eq!(m[1][m[1].len() - 7..], m[3][m[3].len() - 7..], "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_stands_for_all_spellings_of_a_number() {
+        let pkg = Package::plain(&["паспорт КН 2618043", "passport KH2618043"]);
+        let ps = pkg.paragraphs().unwrap();
+        let at = |i: usize, v: &str| ps[i].text.find(v).map(|a| Finding::new(a..a + v.len(), Kind::DocNumber)).unwrap();
+        let findings = vec![vec![at(0, "КН 2618043")], vec![at(1, "KH2618043")]];
+        let keyed = [identity(Kind::DocNumber, "КН 2618043")].into();
+        let h = hide_safely(&pkg, &ps, &findings, 1, &BTreeSet::new(), &keyed).unwrap();
+        assert_eq!((h.replacements[0].mock.as_str(), h.replacements[1].mock.as_str()), ("X0001", "X0001"));
+        assert!(not_back(&pkg, &ps, &h).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_dialled_in_two_ways_is_one_phone() {
+        for (a, b, same) in [
+            ("+375 44 718-20-93", "8 044 718 20 93", 9),
+            ("+380 67 418 20 95", "067 418 20 95", 9),
+            ("+44 1584 496 213", "01584 496213", 10),
+            ("+7 915 308-14-72", "8 (915) 308 14 72", 10),
+        ] {
+            for seed in 0..5 {
+                let h = mocks(&[(a, &[(Kind::Phone, a)]), (b, &[(Kind::Phone, b)])], seed);
+                assert!(h.leaks.is_empty() && h.unsure.is_empty(), "{h:?}");
+                let digits = |t: &str| t.chars().filter(char::is_ascii_digit).rev().take(same).collect::<String>();
+                let (x, y) = (&h.replacements[0].mock, &h.replacements[1].mock);
+                assert_eq!(digits(x), digits(y), "{x} / {y}");
+                assert_ne!(digits(x), digits(a));
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_town_and_house_in_both_halves() {
+        let be = "Арэндадавец перадае гараж плошчай 21,5 кв. м па адрасе: 231300, г. Ліда, вул. Качана, д. 18.";
+        let ru = "Арендодатель передаёт гараж площадью 21,5 кв. м по адресу: 231300, г. Лида, ул. Качана, д. 18.";
+        for seed in 0..20 {
+            let h = mocks(
+                &[
+                    (be, &[(Kind::Address, "231300, г. Ліда"), (Kind::Address, "вул. Качана, д. 18")]),
+                    (ru, &[(Kind::Address, "231300, г. Лида"), (Kind::Address, "ул. Качана, д. 18")]),
+                ],
+                seed,
+            );
+            let m: Vec<&str> = h.replacements.iter().map(|r| r.mock.as_str()).collect();
+            assert!(!m[0].contains('и') && !m[2].contains(['і', 'ў']), "{m:?}");
+            let house = |t: &str| t.rsplit(' ').next().map(str::to_string);
+            assert_eq!(house(m[1]), house(m[3]), "{m:?}");
+            assert!(!m[3].contains(['і', 'ў']), "{m:?}");
+        }
     }
 
     /// A bilingual contract: the same number twice, and the mocks fit each other.

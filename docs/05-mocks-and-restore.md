@@ -21,13 +21,13 @@ Documents saved before version 0.4.1 are read without joining the boxes (`Case.c
 
 - A paper in two languages names the same people twice. A name met in the second language gets the same mock spelled in that language (`Семянюк` and `Семенюк`), and a long number written with another prefix keeps its invented digits and letters. The language is judged paragraph by paragraph, only by letters the other languages do not have.
 
-Spellings of one number get mocks that are one number too (`hide/twins.rs`): both halves of a bilingual contract show the same invented contract number, tax number, passport, account, sum and postcode, each in its own alphabet and with its own separators.
+Spellings of one number get mocks that are one number too (`hide/twins.rs`): both halves of a bilingual contract show the same invented contract number, tax number, passport, account, sum and postcode, each in its own alphabet and with its own separators. «+375 29…» and «8 029…» are one phone: the number after the code of the country is the same. A house has the same number beside the same street or town, and a town and a street are spelled in the language of their half (in a table each column is a half).
 
 ## The record
 
 Every hidden place has a record: the original, the mock, the paragraph and the exact position in it. Before a file is saved the program checks that each place has a record and that the document holds exactly these mocks in these positions; otherwise no file is made. If no plausible mock can be made, a numbered key like `X0001` takes its place. Data whose mock is not found in the translation is listed for the person together with its place in the original.
 
-The new file is then restored on the spot, untranslated, with the same search that later reads a translation, and every paragraph is compared with the original. If one differs, other mocks are tried twice; then each value of that paragraph becomes one numbered key; if even that does not help, the place is shown to the person, who hides the whole line with one button, corrects it or saves the file as it is. An error in this check itself never stops the work: the file is made with a note.
+The new file is then restored on the spot, untranslated, with the same search that later reads a translation, and every paragraph is compared with the original. If one differs, other mocks are tried twice; then each name of that paragraph becomes one numbered key, and only after that the numbers too, in all their spellings at once; if even that does not help, the place is shown to the person, who hides the whole line with one button, corrects it or saves the file as it is. An error in this check itself never stops the work: the file is made with a note.
 
 A mock depends only on the secret seed of the case and on the hidden text, not on the other marks. When the marks change after a file was saved, the earlier list of mocks is kept in the case, and the translation is compared with every saved list.
 
@@ -74,7 +74,7 @@ Returning the source string is not enough: `Мельниковой О.П.` canno
 | Dates and numbers in words, job titles | The local model translates, the person confirms. If the model is not available, the original text is offered |
 | Cities and addresses | Dictionary of known cities, otherwise transliteration |
 | Organisations | The name is transliterated; quotation marks and legal form stay as in the translation |
-| Document numbers, accounts, phones, email | Unchanged; not in the table |
+| Document numbers, accounts, phones, email | Unchanged; not in the table. The letters of a series become Latin in an English or Italian text, but not in the half that stayed in Cyrillic |
 
 Confirmed spellings are stored only in the case. Shared memory between documents is in the backlog: it would be a separate store of personal data.
 

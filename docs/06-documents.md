@@ -81,3 +81,16 @@ Known limits:
 ## Quality measure
 
 Letter errors were counted by hand-run scripts on synthetic pages, see the [roadmap](10-roadmap.md). An automatic comparison of the DOCX with the source page does not exist yet.
+
+## A document changed in Word
+
+`rework.rs` and the commands `rework*` of the desk. Everything here serves one rule: a good document is replaced only by a file that has been read to the end.
+
+- **The working copy** is an ordinary .docx with the corrections made so far, in the folder `word` of the case, inside the private folder of the program and never in "Documents" or a cloud. It is not encrypted, because Word has to read it. Its name says that it holds real data. It is removed when the changes are taken or cancelled, when the document is deleted, and at the next start if Word still held it.
+- **Whole and free.** `reworked` is asked once a second. `ready` means: the content differs from what was given, no lock file of Word (`~$…`) or LibreOffice (`.~lock…#`) lies beside it, the file can be opened for this program alone, and its time and size were the same at the question before. A lock file left by a crash stops only the automatic way; the button works as soon as the file is free.
+- **Taking it.** The file goes through `Package::read` like any document: macros, templates and the size limits are treated the same, and what is stored is the package written back after that. Hiding cleans it again by the list of allowed parts. A file without text, with a password or damaged is refused.
+- **One write.** The new text is stored under a name of its own (`Case.own`), then the case turns to it. A stop at any moment leaves either the old document or the new one, never the marks of one with the text of the other.
+- **The way back.** Until the search begins the first conversion stays with its corrections and doubts (`Case.first`).
+- **Doubts and pages.** Paragraphs of both texts are matched by their words. A doubt goes with its paragraph, also when that was moved; a paragraph changed in its place keeps the doubt; where several took the place of several, all of them get it. The beginnings of pages move in the same way.
+
+`ui/sheets.js` draws such a file too. Word puts formatting into styles, wraps text in links, fields and tracked changes, and counts places from the margins; `plainly` turns this into the direct formatting that the program itself writes. Not drawn: several columns, conditional formatting of table styles, footnotes, shapes other than frames with text, old VML pictures. They are missing only in this picture, not in the document.

@@ -5,6 +5,7 @@
 use super::{sound, squash};
 use crate::lang::is_cyrillic;
 use crate::rules::Kind;
+use crate::sound::akin;
 use std::collections::BTreeMap;
 
 /// Fewer digits say nothing: a house 12 is not a flat 12.
@@ -16,6 +17,8 @@ pub(super) struct Twins {
     whole: BTreeMap<String, Vec<(String, String)>>,
     /// A group of digits → what stands for it.
     groups: BTreeMap<String, String>,
+    /// A word of an address with a number beside it: the mock of the word, the number and what stands for it.
+    houses: Vec<(String, String, String)>,
 }
 
 /// Whether the kind is a number whose spellings are compared.
@@ -25,6 +28,31 @@ pub(super) fn has_numbers(kind: Kind, value: &str) -> bool {
         Kind::DocNumber | Kind::Account | Kind::Phone | Kind::Address | Kind::Amount | Kind::Number | Kind::Other
     ) && !value.contains('@')
         && digits(value).len() >= LEAST
+}
+
+/// What all spellings of one number share.
+pub(super) fn same_number(kind: Kind, value: &str) -> String {
+    match kind {
+        Kind::Address => address_key(&numbers(value)),
+        Kind::Phone => national(value),
+        _ => digits(value),
+    }
+}
+
+/// A phone without the code of its country or the digits dialled instead of it: «+375 29 604…» and «8 029 604…».
+fn national(phone: &str) -> String {
+    let all = digits(phone);
+    let abroad = phone.trim_start().starts_with('+') || all.starts_with("00");
+    let bare = all.strip_prefix("00").unwrap_or(&all);
+    let codes: &[&str] = match (abroad, all.len()) {
+        (true, _) => &["375", "380", "39", "44", "7"],
+        (false, 12) => &["375", "380"],
+        (false, 11) => &["80", "8", "7"],
+        _ => &[],
+    };
+    let rest = codes.iter().find_map(|c| bare.strip_prefix(c)).unwrap_or(bare);
+    let rest = rest.strip_prefix('0').unwrap_or(rest);
+    if rest.len() < 8 { all } else { rest.to_string() }
 }
 
 fn digits(text: &str) -> String {
@@ -93,13 +121,61 @@ fn respell(mock: &str, cyrillic: bool) -> String {
 impl Twins {
     /// The mock for `original`: `own`, unless the same number already has one.
     pub fn fit(&mut self, kind: Kind, original: &str, own: String) -> String {
-        if !has_numbers(kind, original) || digits(&own).len() != digits(original).len() {
+        if digits(&own).len() != digits(original).len() {
             return own;
         }
-        let mock = if kind == Kind::Address { self.by_groups(original, &own) } else { self.whole(original, &own) };
+        let own = if kind == Kind::Address { self.same_house(original, own) } else { own };
+        if !has_numbers(kind, original) {
+            return own;
+        }
+        let mock = match kind {
+            Kind::Address => self.by_groups(original, &own),
+            Kind::Phone => self.whole(original, &own).or_else(|| self.phone(original, &own)),
+            _ => self.whole(original, &own),
+        };
         let mock = mock.filter(|m| m != original).unwrap_or(own);
         self.remember(kind, original, &mock);
         mock
+    }
+
+    /// «вул. Качана, д. 18» and «ул. Качана, д. 18» are one house: its number changes in the same way beside the same
+    /// street or town.
+    fn same_house(&mut self, original: &str, own: String) -> String {
+        let (from, new) = (numbers(original), numbers(&own));
+        let words: Vec<String> =
+            letters(&own).into_iter().filter(|w| w.chars().count() > 3 && w.starts_with(char::is_uppercase)).collect();
+        if from.len() != new.len() {
+            return own;
+        }
+        let known = |real: &String| {
+            let same = |(word, number, _): &&(String, String, String)| {
+                // A number alone in its cell belongs to a street of another cell.
+                number == real && (words.is_empty() || words.iter().any(|w| w == word || akin(w, word)))
+            };
+            self.houses.iter().find(same).map(|(.., mock)| mock.clone())
+        };
+        let fitted: Vec<String> = from.iter().zip(&new).map(|(real, own)| known(real).unwrap_or(own.clone())).collect();
+        // Two numbers of one address stay two numbers.
+        let clash = (0..from.len()).any(|i| (0..i).any(|k| (from[i] == from[k]) != (fitted[i] == fitted[k])));
+        let fitted = if clash { new } else { fitted };
+        for (real, mock) in from.iter().zip(&fitted).filter(|(real, _)| real.len() <= LEAST) {
+            self.houses.extend(words.iter().map(|w| (w.clone(), real.clone(), mock.clone())));
+        }
+        let mut next = fitted.into_iter();
+        runs(&own).into_iter().map(|r| if is_number(&r) { next.next().unwrap_or(r) } else { r }).collect()
+    }
+
+    /// The same phone dialled from the country and from abroad: one number after the code, and the code of this spelling.
+    fn phone(&self, original: &str, own: &str) -> Option<String> {
+        let same = national(original);
+        let known =
+            self.whole.values().flatten().find(|(o, _)| national(o) == same && !o.contains(char::is_alphabetic));
+        let mock = digits(&known?.1);
+        let (all, tail) = (digits(original), mock.get(mock.len().checked_sub(same.len())?..)?);
+        // «8 0» tells nothing, a country does.
+        let code = if original.trim_start().starts_with('+') { digits(own) } else { all.clone() };
+        let mut new = code.get(..all.len().checked_sub(same.len())?)?.chars().chain(tail.chars());
+        Some(original.chars().map(|c| if c.is_ascii_digit() { new.next().unwrap_or(c) } else { c }).collect())
     }
 
     fn whole(&self, original: &str, own: &str) -> Option<String> {

@@ -5,6 +5,7 @@
 
 pub mod ask;
 mod judge;
+mod labels;
 
 use crate::comb::View;
 use crate::docx::Paragraph;
@@ -12,6 +13,7 @@ use crate::lang::{self, Lang, distance};
 use crate::mock;
 use crate::rules::{self, Finding, Kind, overlaps};
 use judge::{Lower, Verdict, is_common, is_dictionary, is_name_like, is_person_shape, is_rubbish, judge};
+use labels::{Label, Labels};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -268,8 +270,9 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
     }
     maybe.extend(number_parts(ps, &mut d.findings));
     maybe.extend(hide_repeats(ps, &mut d.findings, &lower));
-    maybe.extend(lone_capitals(ps, &d.findings, &lower));
-    d.doubts = doubts(ps, &d.findings, &lower);
+    let labels = Labels::new(ps);
+    maybe.extend(lone_capitals(ps, &d.findings, &lower, &labels));
+    d.doubts = doubts(ps, &d.findings, &lower, &labels);
     for (i, r) in maybe {
         d.ask(i, r);
     }
@@ -457,7 +460,12 @@ fn number_parts(ps: &[Paragraph], findings: &mut [Vec<Finding>]) -> Vec<(usize, 
 /// A town or a street in capitals alone in its cell, with nothing around that says so, and the postcode of the same
 /// row. Not the heads: a row where nothing is hidden and no digit stands is one. No dictionary of ordinary English
 /// words is at hand, so in an English document the head of the column or an address in the row must speak for it.
-fn lone_capitals(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(usize, Range<usize>)> {
+fn lone_capitals(
+    ps: &[Paragraph],
+    findings: &[Vec<Finding>],
+    lower: &Lower,
+    labels: &Labels,
+) -> Vec<(usize, Range<usize>)> {
     let mut rows: BTreeMap<(&str, usize, usize), Vec<usize>> = BTreeMap::new();
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, p) in ps.iter().enumerate() {
@@ -472,14 +480,14 @@ fn lone_capitals(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> 
         )
         .expect("valid rule")
     });
-    // The head of a column stands above its cells.
+    // The head of a column stands above its cells: «Город назначения», "Town of the holder".
     let mut heads: BTreeMap<(&str, usize, usize), usize> = BTreeMap::new();
     for p in ps.iter().filter(|p| words(&p.text).len() <= 4 && !p.text.contains(|c: char| c.is_ascii_digit())) {
         if let Some(c) = p.cell.filter(|_| HEAD.is_match(&p.text)) {
             heads.entry((&p.part, c.table, c.column)).or_insert(c.row);
         }
     }
-    let headed = |i: usize| {
+    let below = |i: usize| {
         let row = |c: crate::docx::Cell| heads.get(&(ps[i].part.as_str(), c.table, c.column)).copied();
         ps[i].cell.is_some_and(|c| row(c).is_some_and(|head| head < c.row))
     };
@@ -514,7 +522,16 @@ fn lone_capitals(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> 
                     && !rules::public(text).iter().any(|x| overlaps(&x.range, w))
             };
             // Under «Улица» the whole cell is a place, whatever its words mean.
-            if headed(*i) && is_shouting(text) && !all.is_empty() && !shut(*i) && seen[text.trim()] < 3 {
+            let of = labels.of(*i);
+            // A label is never a question, nor is what stands under «ДОЛЖНОСТЬ» or «ОТМЕТКА».
+            if labels.is_label(*i) || of == Some(Label::Neutral) {
+                continue;
+            }
+            let headed = match of {
+                None => below(*i),
+                Some(l) => matches!(l, Label::Town | Label::Street | Label::Postcode | Label::Place),
+            };
+            if headed && is_shouting(text) && !all.is_empty() && !shut(*i) && seen[text.trim()] < 3 {
                 let start = text.len() - text.trim_start().len();
                 out.push((*i, start..text.trim_end().len()));
                 place = true;
@@ -691,9 +708,95 @@ fn shape(text: &str) -> String {
     text.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect()
 }
 
+/// «УЛИЦА | ЛЕСНАЯ», «ДОМ | 26», "CAP | 10034": the label tells what stands there, whatever its words mean. A house is
+/// hidden together with its street only: a number alone says nothing.
+fn labelled_places(ps: &[Paragraph]) -> Vec<(usize, Finding)> {
+    static HOUSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\d{1,4}(?:[ \u{a0}]?[/-][ \u{a0}]?\d{1,4})?[ \u{a0}/-]?\p{L}?$").expect("valid rule")
+    });
+    static CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:\d{5,6}|[A-Z]{1,2}\d[A-Z\d]?[ ]?\d[A-Z]{2})$").expect("valid rule"));
+    let labels = Labels::new(ps);
+    let table = |i: usize| ps[i].cell.map(|c| (ps[i].part.as_str(), c.table));
+    // "VIA", "CAP" and "N." are other words too: one more label of a place stands in the same table.
+    let mut places: BTreeMap<(&str, usize), BTreeSet<u8>> = BTreeMap::new();
+    for i in 0..ps.len() {
+        if let (Some(t), Some(l @ (Label::Town | Label::Street | Label::House | Label::Postcode))) =
+            (table(i), labels.of(i))
+        {
+            places.entry(t).or_default().insert(l as u8);
+        }
+    }
+    // The street of the same record: in the row, or anywhere in a form with one address.
+    let street = |i: usize| {
+        let near = |j: &usize| {
+            table(*j) == table(i) && labels.of(*j) == Some(Label::Street) && ps[*j].text.contains(char::is_alphabetic)
+        };
+        // «N.» in the first column counts the rows.
+        let counts = labels.source(i).is_some_and(|l| ps[l].text.trim().to_lowercase().starts_with("n"));
+        let row = |j: usize| ps[j].cell.map_or(0, |c| c.row);
+        let close = |j: &usize| row(*j) == row(i) || *j < i && row(i) - row(*j) <= 3;
+        let from = i.saturating_sub(60);
+        let to = if counts { i } else { ps.len().min(i + 60) };
+        let all: Vec<usize> = (from..to).filter(near).collect();
+        all.iter().any(close) || all.len() == 1
+    };
+    let mut out = Vec::new();
+    for (i, p) in ps.iter().enumerate() {
+        let text = p.text.trim();
+        let start = p.text.len() - p.text.trim_start().len();
+        let whole = |kind| Finding::new(start..start + text.len(), kind);
+        let all = words(text);
+        let named = (1..=5).contains(&all.len()) && text.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit());
+        let ordinary = all.iter().all(|w| is_ordinary(&text[w.clone()]));
+        // "CAP" is a limit in an English contract.
+        let cap = labels.source(i).is_some_and(|l| ps[l].text.trim() == "CAP");
+        let several = table(i).and_then(|t| places.get(&t)).is_some_and(|l| l.len() > 1);
+        match labels.of(i) {
+            Some(Label::Town) if named && !ordinary => out.push((i, whole(Kind::City))),
+            Some(Label::Street) if named && several && !is_none(text) => out.push((i, whole(Kind::Address))),
+            Some(Label::House) if HOUSE.is_match(text) && street(i) => out.push((i, whole(Kind::Address))),
+            Some(Label::Postcode) if CODE.is_match(text) && (several || !cap) => out.push((i, whole(Kind::Address))),
+            _ => {}
+        }
+        // «ул. Лесная | 4» without any head.
+        let left = i.checked_sub(1).filter(|j| labels.of(i).is_none() && !labels.is_label(*j) && beside(ps, *j, i));
+        if let Some(j) = left.filter(|_| HOUSE.is_match(text)) {
+            let before = ps[j].text.trim();
+            let covered = rules::addresses(before).iter().any(|r| r.start == 0 && r.end == before.len());
+            if covered && !before.contains(|c: char| c.is_ascii_digit()) && !headed(ps, i) {
+                out.push((i, whole(Kind::Address)));
+            }
+        }
+    }
+    out
+}
+
+/// Two cells of one row, one right after the other.
+fn beside(ps: &[Paragraph], a: usize, b: usize) -> bool {
+    ps[a].part == ps[b].part
+        && ps[a].cell.zip(ps[b].cell).is_some_and(|(a, b)| (a.table, a.row, a.column + 1) == (b.table, b.row, b.column))
+}
+
+/// The first row of the table has words over this column: «Дней», «Кол-во».
+fn headed(ps: &[Paragraph], i: usize) -> bool {
+    let Some(c) = ps[i].cell else { return false };
+    let first = |p: &&Paragraph| {
+        p.part == ps[i].part && p.cell.is_some_and(|x| (x.table, x.row, x.column) == (c.table, 1, c.column))
+    };
+    c.row > 1 && ps[..i].iter().rev().take(4000).any(|p| first(&p) && p.text.contains(char::is_alphabetic))
+}
+
+/// «нет», "none": nothing is written there.
+fn is_none(text: &str) -> bool {
+    let words = ["нет", "нету", "няма", "немає", "none", "no", "n/a", "unknown", "nessuno", "nessuna"];
+    words.contains(&text.to_lowercase().as_str())
+}
+
 /// A cell or a short line with the label and the next one with the value: "Cognome" | "Tessarolo", «Код подразделения» | «692-001».
 fn forms(ps: &[Paragraph]) -> Vec<(usize, Finding)> {
     let mut out: Vec<(usize, Finding)> = under_heads(ps);
+    out.extend(labelled_places(ps));
     // «Исп. Лось О.В.» and the number under it or in the next column.
     for i in (0..ps.len()).filter(|i| rules::is_town_phone(&ps[*i].text)) {
         let full = |j: &usize| !ps[*j].text.trim().is_empty();
@@ -975,7 +1078,7 @@ fn ask_twice(
     lower: &Lower,
 ) -> Result<(Vec<(Kind, String)>, bool), FindError> {
     let mut items = ask(finder, text, 2)?;
-    let unnamed = doubts(page, sure, lower);
+    let unnamed = doubts(page, sure, lower, &Labels::new(page));
     if silence(page, &unnamed, &items) == 0 {
         return Ok((items, true));
     }
@@ -1701,7 +1804,7 @@ fn is_shouting(text: &str) -> bool {
 
 /// Capitalised words that nobody marked and that look like a name: by their form, two in a row, or after a label. The
 /// rest is not worth a question: an ordinary word is never one.
-fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(usize, Range<usize>)> {
+fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower, labels: &Labels) -> Vec<(usize, Range<usize>)> {
     let mut out = Vec::new();
     for (i, p) in ps.iter().enumerate() {
         let text = p.text.as_str();
@@ -1709,6 +1812,12 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(us
         let public = rules::public(text);
         let shouting = is_shouting(text);
         let hidden = |w: &Range<usize>| findings[i].iter().any(|f| f.kind.hidden_by_default() && overlaps(&f.range, w));
+        // A form in capitals: its labels and heads, and the answers that name nobody.
+        let known = match labels.of(i) {
+            None => labels.is_label(i) || labels::label(text).is_some(),
+            Some(l) => l == Label::Neutral || labels.is_label(i),
+        };
+        let settled = shouting && known;
         let all = words(text);
         let open = |w: &Range<usize>| {
             let word = &text[w.clone()];
@@ -1718,6 +1827,7 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(us
             let abbreviation = !shouting && word.chars().all(char::is_uppercase) && word.chars().count() <= 6;
             !short
                 && !abbreviation
+                && !settled
                 && is_name_like(word, lower)
                 && !hidden(w)
                 && !laws.iter().any(|l| overlaps(l, w))
@@ -1740,7 +1850,8 @@ fn doubts(ps: &[Paragraph], findings: &[Vec<Finding>], lower: &Lower) -> Vec<(us
                 // In a sentence a capital letter is a name; English and Italian forms use capitals freely.
                 _ => shaped || pair || is_cyrillic(word) && !labelled && !judge::is_quality(word),
             };
-            if ask {
+            let capitals = !word.contains(char::is_lowercase);
+            if ask && !(capitals && labels::is_label_word(word)) {
                 out.push((i, w.clone()));
             }
         }
@@ -2625,6 +2736,62 @@ mod tests {
             let (_, asked) = looked(&cells(rows));
             assert!(asked.is_empty(), "{rows:?}: {asked:?}");
         }
+    }
+
+    #[test]
+    fn labels_of_a_form_in_capitals_are_not_questions() {
+        let forms: [(&[&str], &[&str]); 4] = [
+            (
+                &[
+                    "НАСЕЛЁННЫЙ ПУНКТ | ВИЛЕЙКА",
+                    "УЛИЦА | ВАТУТИНА",
+                    "ДОМ | 37",
+                    "ТЕЛЕФОН | +375 44 718 20 93",
+                    "ОТДЕЛ | ШВЕЙНЫЙ ЦЕХ",
+                    "ДОЛЖНОСТЬ | УЧЕНИЦА",
+                ],
+                &["ВИЛЕЙКА", "ВАТУТИНА", "37"],
+            ),
+            (
+                &["МІСТО | БУЧАЧ", "ВУЛИЦЯ | ЛІСОВА", "БУДИНОК | 12-А", "ТЕЛЕФОН | 067 418 20 95"],
+                &["БУЧАЧ", "ЛІСОВА", "12-А"],
+            ),
+            (
+                &["STREET | HARBOUR LANE", "HOUSE NO. | 8", "TOWN | WEXCOMBE", "POSTCODE | TQ4 7ZN", "TELEPHONE | "],
+                &["HARBOUR LANE", "|8|", "WEXCOMBE", "TQ4 7ZN"],
+            ),
+            (
+                &["COMUNE | BRANDIZZO", "VIA | DEI MULINI", "N. | 14", "CAP | 10032", "TELEFONO | "],
+                &["BRANDIZZO", "DEI MULINI", "|14|", "10032"],
+            ),
+        ];
+        for (rows, secret) in forms {
+            let (shown, asked) = looked(&cells(rows));
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(secret.iter().all(|s| !shown.contains(s)), "{shown}");
+        }
+        let (_, asked) = looked(&cells(&["ДАТА | ОТДЕЛ | ОТМЕТКА", "03.02.2020 | ЦЕХ РАСКРОЯ | ИСПОЛЬЗОВАН"]));
+        assert!(asked.is_empty(), "{asked:?}");
+        // Not a word of a form: still a question or hidden.
+        let (shown, asked) = looked(&[para("VIA CHIVASSO")]);
+        assert!(!shown.contains("CHIVASSO") || asked.iter().any(|a| a.contains("CHIVASSO")), "{shown} {asked:?}");
+    }
+
+    #[test]
+    fn a_house_in_a_cell_of_its_own_is_hidden_with_its_street_only() {
+        let shown = |rows: &[&str]| looked(&cells(rows)).0;
+        assert_eq!(shown(&["ул. Ватутина | 37", "ул. Лесная | 4а"]), "#|#|#|#");
+        assert_eq!(shown(&["Улица | Дом | Кв.", "Ватутина | 37 | 5"]), "Улица|Дом|Кв.|#|#|#");
+        // A number of things, of rows and of days.
+        for (rows, kept) in [
+            (&["Адрес | Кол-во", "ул. Ватутина | 37"][..], "|37"),
+            (&["N. | VIA | COMUNE", "12 | DEI MULINI | BRANDIZZO"], "|12|"),
+            (&["ВИД | ДНЕЙ", "ТРУДОВОЙ | 24"], "|24"),
+            (&["ДОМ | 37", "САД | 4"], "|37|"),
+        ] {
+            assert!(shown(rows).contains(kept), "{}", shown(rows));
+        }
+        assert!(shown(&["CAP | 25000", "TERM | 24"]).contains("25000"));
     }
 
     #[test]

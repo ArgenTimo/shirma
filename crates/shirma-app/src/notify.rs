@@ -48,11 +48,12 @@ pub fn after(app: &AppHandle, command: &str, answer: &Result<Value, String>) {
     // The core shows the work as begun before it answers, so an earlier result is never taken for this one.
     let begun = match (command, answer) {
         ("open" | "translated" | "pasted" | "compared" | "turn", Ok(_)) => true,
-        ("resume", Ok(v)) => v["step"] == "reading" || v["step"] == "matching",
+        ("resume" | "rework_take", Ok(v)) => v["step"] == "reading" || v["step"] == "matching",
         _ => false,
     };
     match (command, answer) {
-        ("compared" | "turn" | "open", Ok(_)) => TRANSLATION.store(false, Ordering::Relaxed),
+        ("rework_take", Ok(v)) if v["step"] == "compare" => say(app, texts::REWORK_TAKEN),
+        ("compared" | "turn" | "open" | "rework_take", Ok(_)) => TRANSLATION.store(false, Ordering::Relaxed),
         ("translated" | "pasted", Ok(_)) => TRANSLATION.store(true, Ordering::Relaxed),
         ("resume", Ok(v)) => TRANSLATION.store(v["step"] == "matching", Ordering::Relaxed),
         ("save", Ok(v)) if v["path"].is_string() => say(app, texts::MASKED_READY),

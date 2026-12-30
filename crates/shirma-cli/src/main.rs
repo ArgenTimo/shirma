@@ -166,7 +166,7 @@ fn restore_file(input: &str, output: &str) -> Result<()> {
     let sent = Package::read(&std::fs::read(input)?)?;
     let mut best: Option<(f32, String, Case, Package, Vec<Paragraph>)> = None;
     for (id, case) in vault.list()? {
-        let package = Package { apart: !case.combs, ..Package::read(&vault.document(&id)?)? };
+        let package = Package { apart: !case.combs, ..Package::read(&vault.document(&id, &case)?)? };
         let paragraphs = package.paragraphs()?;
         let source = restore::Source {
             package: &package,

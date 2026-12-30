@@ -22,6 +22,7 @@ mod orphan;
 pub mod pdf;
 mod places;
 pub mod restore;
+mod rework;
 pub mod rules;
 pub mod sanitize;
 pub mod scan;

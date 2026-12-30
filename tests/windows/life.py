@@ -190,6 +190,53 @@ with sync_playwright() as p:
         return "the document and the last mark are there"
     w.check("killing during review keeps the document", survive)
 
+    def changed_in_word():
+        """Word itself is not on the test computer: the file is held and saved the way Word does it."""
+        global g
+        w.read(g, word)
+        w.button(g, "rework").first.click()
+        g.locator("#notice").get_by_role("button", name=g.evaluate("T.rework"), exact=True).click()
+        # Without Word a sentence says so, and the person may try all the same.
+        g.wait_for_selector(".how, #notice:not([hidden])", timeout=30000)
+        none = w.button(g, "reworkTry").count() == 1
+        if none:
+            w.button(g, "reworkTry").click()
+        g.wait_for_selector(".how", timeout=30000)
+        copies = list((w.data / "cases").glob("*/word/*.docx"))
+        assert len(copies) == 1 and "настоящие данные" in copies[0].name, copies
+        copy = copies[0]
+        time.sleep(2)
+        # Whatever Windows has opened for a file without a program is not part of this check.
+        if g.locator("#notice:not([hidden])").count():
+            w.button(g, "close").click()
+        d = w.Document(str(copy))
+        d.add_paragraph("Дописал в Word Савельев Тимофей Ильич")
+        fresh = copy.with_name("fresh.tmp")
+        d.save(str(fresh))
+        os.replace(fresh, copy)
+        h = win32file.CreateFile(str(copy), win32con.GENERIC_READ | win32con.GENERIC_WRITE, win32con.FILE_SHARE_READ, None, win32con.OPEN_EXISTING, 0, None)
+        try:
+            time.sleep(4)
+            assert g.locator(".how").count(), "taken while the file was still open"
+            # The step survives a restart.
+            kill()
+            w.until(lambda: not w.running(), 20)
+            g = w.launch(p)
+            w.button(g, "goOn").first.click()
+            g.wait_for_selector(".how", timeout=30000)
+            time.sleep(3)
+            assert g.locator(".how").count() and copy.exists(), "taken while the file was still open"
+        finally:
+            h.Close()
+        g.wait_for_selector(".sheet", timeout=600000)
+        assert "Савельев" in g.locator(".sheet").inner_text(), "the changes are not in the document"
+        assert w.until(lambda: not copy.parent.exists(), 10), "a readable copy is left"
+        out = w.text(w.save(g))
+        assert "Дописал" in out and "Савельев" not in out, out[-200:]
+        refresh(g)
+        return "no program for Word files" if none else "some program opens Word files"
+    w.check("a document changed in Word", changed_in_word)
+
     def moved(where, make):
         global g
         w.close(); w.stop()

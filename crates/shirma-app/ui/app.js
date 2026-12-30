@@ -76,13 +76,13 @@ let atStart = false;
 async function home() {
   const mine = screen;
   const { cases, last, full } = await core("home");
-  const state = c => T.state[c.agreed ? "agreed" : ["reading", "compare", "returned"].includes(c.state) || c.masked ? c.state : "review"];
+  const state = c => T.state[c.agreed ? "agreed" : ["reading", "compare", "returned", "rework"].includes(c.state) || c.masked ? c.state : "review"];
   const about = c => c.light ? T.light : c.state === "reading" && c.pages ? T.readPages(c.page, c.pages) : `${state(c)}, ${new Date(c.created * 1000).toLocaleDateString("ru")}`;
   const stage = c => c.agreed ? "agreed" : c.state;
   const list = cases.map(c => el("li", {},
     el("span", { className: "name", textContent: c.title }),
     el("span", { className: "state", textContent: about(c) }),
-    c.light ? button(T.openDone, "plain", () => send("open_file", { path: c.finished })) : button(["reading", "compare"].includes(c.state) ? T.goOn : T.openCase, "plain", () => goOn(c)),
+    c.light ? button(T.openDone, "plain", () => send("open_file", { path: c.finished })) : button(["reading", "compare", "rework"].includes(c.state) ? T.goOn : T.openCase, "plain", () => goOn(c)),
     c.paper ? button(T.choiceWord, "link", () => word(c.id, c.state === "compare")) : null,
     button(T.remove, "link", () => notice(T.removeAsk, [T.no, "big", () => {}], [T.removeYes, "plain", async () => {
       const r = await core("delete", { id: c.id });
@@ -135,7 +135,7 @@ async function update() {
 async function goOn(c) {
   if (c.state === "reading") { await core("resume", { id: c.id }); return progress(0, review, home); }
   if (c.state === "returned") { await core("resume", { id: c.id }); return progress(3, spellings, home); }
-  return c.masked ? saved(c) : review(c.id);
+  return c.masked && c.state !== "rework" ? saved(c) : review(c.id);
 }
 
 const megabytes = n => Math.round(n / 1048576);
@@ -318,7 +318,7 @@ async function compare(id) {
   let drawn;
   try { drawn = Sheets.lay(c.parts, under); } catch { /* seen below */ } finally { under.remove(); }
   // A document that cannot be drawn must not stand in the way: the search and the review work without the picture.
-  if (!drawn) { await core("compare_agreed", { id }); return choice(id); }
+  if (!drawn) { await core("compare_agreed", { id }); return choice(id, c.own, true); }
   const page = Math.min(Math.max(1, c.page), c.pages), good = new Set(c.good), sheetOf = i => Math.min(...drawn.where.get(key(c.lines[i])) || [Infinity]);
   /* The sheets that hold a page of the original. As a rule there are as many sheets as pages. */
   const sheets = n => {
@@ -350,13 +350,14 @@ async function showPage(n) {
   const say = text => notes.append(el("p", { textContent: text }));
   if (c.poor.includes(n)) say(T.poorPage);
   if (nums.length > 1) say(T.manySheets(nums.length));
+  if (c.own) notes.append(el("p", {}, `${T.reworkedPages} `, reworkBack(id)));
   const next = async () => {
     await core("compare_page", { id, page: n, good: true });
     good.add(n);
     if (mine + 1 !== screen) return;
     await (n < c.pages ? showPage(n + 1) : begin());
   };
-  const begin = async () => { await core("compare_agreed", { id }); if (here === screen) choice(id); };
+  const begin = async () => { await core("compare_agreed", { id }); if (here === screen) choice(id, c.own); };
   const rest = async () => {
     const unseen = c.pages - new Set([...good, n]).size;
     if (!unseen) return begin();
@@ -364,7 +365,7 @@ async function showPage(n) {
   };
   const turn = by => async () => { await core("turn", { id, page: n, by }); await progress(0, review, () => review(id)); };
   const wrong = () => notice(T.wrongAsk, [T.wrongText, "big", () => fixPage(n)],
-    ...c.seen.includes(n) ? [[T.wrongTurn, "plain", () => notice(T.turnAsk, [T.turnRight, "plain", turn(1)], [T.turnOver, "plain", turn(2)], [T.turnLeft, "plain", turn(3)], [T.wrongBack, "plain", () => {}])]] : [],
+    ...c.seen.includes(n) && !c.own ? [[T.wrongTurn, "plain", () => notice(T.turnAsk, [T.turnRight, "plain", turn(1)], [T.turnOver, "plain", turn(2)], [T.turnLeft, "plain", turn(3)], [T.wrongBack, "plain", () => {}])]] : [],
     [T.wrongKeep, "plain", next], [T.wrongBack, "plain", () => {}]);
   const yes = button(T.allGood, "big", next);
   const all = c.pages > 1 ? button(T.allGoodRest, "plain", rest) : null;
@@ -372,7 +373,7 @@ async function showPage(n) {
     el("div", { className: "bar-top" }, el("div", {}, el("h1", { textContent: T.compareTitle }), el("p", { className: "soft", textContent: T.compareHelp })),
       el("div", { className: "row" }, go(T.compareBack, n - 1), el("b", { className: "count", "aria-live": "polite" }, T.comparePage(n, c.pages), good.has(n) ? el("span", { textContent: `✓ ${T.pageGood}` }) : null), go(T.compareNext, n + 1), smaller, larger)),
     el("section", { className: "side-one" }, el("h2", { textContent: T.yours }), left), el("section", { className: "side-two" }, el("h2", { textContent: T.inWord }), right),
-    notes, el("div", { className: "row stick" }, yes, button(T.notGood, "plain", wrong), all)));
+    notes, el("div", { className: "row stick" }, yes, button(T.notGood, "plain", wrong), button(T.rework, "plain", () => rework(id)), all)));
   dropped = null;
   const here = screen;
 
@@ -439,15 +440,76 @@ async function showPage(n) {
 
 /* The pages are approved: a file for translation, or simply the Word document. */
 const hideData = id => async () => { await core("compared", { id }); await progress(0, review, home); };
-function choice(id) {
+/* `own`: the document has been changed in Word. `blind`: its pages could not be shown. */
+function choice(id, own, blind) {
   show(1, el("div", { className: "page" },
-    el("h1", { textContent: T.choiceTitle }),
+    el("h1", { textContent: blind ? T.choiceBlind : T.choiceTitle }), blind ? el("p", { textContent: T.choiceBlindText }) : null,
     el("div", { className: "two" },
       el("section", { className: "card" }, el("h2", { textContent: T.choiceHideTitle }), el("p", { textContent: T.choiceHideText }), button(T.choiceHide, "big", hideData(id))),
       el("section", { className: "card" }, el("h2", { textContent: T.choiceWordTitle }), el("p", {}, T.choiceWordText, el("br"), el("b", { textContent: T.realData })), button(T.choiceWord, "plain", () => word(id, true)))),
-    button(T.choiceBack, "link", async () => { const { page } = await core("compare", { id }); await core("compare_page", { id, page }); await compare(id); })));
+    el("p", {}, `${T.reworkHint} `, button(T.rework, "link", () => rework(id)), own ? " · " : null, own ? reworkBack(id) : null),
+    blind ? null : button(T.choiceBack, "link", async () => { const { page } = await core("compare", { id }); await core("compare_page", { id, page }); await compare(id); })));
   dropped = null;
 }
+
+// ---------------------------------------------------------------- changing the document in Word
+
+/* Gives a copy of the document to Word. Everything the person does there comes back when they save and close it. */
+async function rework(id) {
+  const there = await send("word_there"), mine = screen;
+  const go = async () => {
+    const r = await busy(T.reworkOpening, () => core("rework", { id }));
+    if (mine !== screen) return;
+    reworking(r, there);
+    await openCopy(r);
+  };
+  if (there === "none") return notice(T.reworkNone, [T.close, "big", () => {}], [T.reworkTry, "plain", go]);
+  await go();
+}
+const openCopy = r => send("open_file", { path: r.path }).catch(() => { throw T.reworkNotOpened; });
+function reworking(r, there) {
+  const { id } = r, line = el("p", { className: "now", "aria-live": "polite", textContent: T.reworkState.open });
+  // A file that was refused once is not tried again by itself until it changes.
+  let taking = false, refused = false;
+  const take = async () => {
+    taking = refused = true;
+    try {
+      const { step } = await busy(T.reworkTaking, () => core("rework_take", { id }));
+      if (mine === screen) await (step === "reading" ? progress(0, review, home) : review(id));
+    } finally { taking = false; }
+  };
+  const cancel = async () => { await core("rework_cancel", { id }); if (mine === screen) await review(id); };
+  const again = async () => {
+    const fresh = await core("rework", { id });
+    refused = false;
+    await openCopy(fresh);
+  };
+  show(1, el("div", { className: "page" },
+    el("h1", { textContent: T.reworkTitle }), el("p", { className: "name", textContent: r.title }),
+    el("ol", { className: "how" }, ...T.reworkSteps.map(textContent => el("li", { textContent }))),
+    r.searched ? el("p", { textContent: T.reworkSearched }) : null,
+    there === "other" ? el("div", { className: "box" }, el("p", { textContent: T.reworkOther })) : null,
+    line,
+    el("div", { className: "row" }, button(T.reworkTake, "big", take), button(T.reworkAgain, "plain", again), button(T.reworkCancel, "plain", () => notice(T.reworkCancelAsk, [T.reworkCancelNo, "big", () => {}], [T.reworkCancelYes, "plain", cancel]))),
+    el("p", { className: "soft", textContent: T.reworkPrivate })));
+  dropped = null;
+  const mine = screen;
+  (async () => {
+    while (mine === screen) {
+      const { state } = taking ? {} : await core("reworked", { id }).catch(() => ({}));
+      if (mine !== screen) return;
+      if (state && !taking) {
+        if (line.textContent !== T.reworkState[state]) line.textContent = T.reworkState[state];
+        if (state !== "ready") refused = false;
+        // A question on the screen is answered first.
+        else if (!refused && $("notice").hidden) await run(take);
+      }
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  })();
+}
+const reworkBack = id => button(T.reworkBack, "link", () => notice(T.reworkBackAsk, [T.reworkBackNo, "big", () => {}], [T.reworkBackYes, "plain", async () => { await core("rework_back", { id }); await review(id); }]));
+
 /* Saves the document as Word. `early`: its data has not been searched yet, and that can follow. */
 async function word(id, early) {
   const mine = screen, { path } = await busy(T.saving, () => core("word", { id }));
@@ -512,7 +574,8 @@ async function review(id) {
   leaks = new Set(); place = -1; handled = editing = null;
   const mine = screen, r = await core("review", { id });
   if (mine !== screen) return;
-  if (r.compare) return r.agreed ? choice(id) : compare(id);
+  if (r.rework) return reworking(r, await send("word_there"));
+  if (r.compare) return r.agreed ? choice(id, r.own) : compare(id);
   drawReview(r, true);
   await returnTo(id);
 }
@@ -681,10 +744,18 @@ function page(sheet) {
   paper.addEventListener("mousemove", e => { const line = e.target.closest(".sheet > p"); if (line) movePen(line); });
   sheet.addEventListener("focusin", e => { const line = e.target.closest(".sheet > p"); if (line) movePen(line); });
   sheet.addEventListener("keydown", sheetKeys);
-  const doc = el("div", { className: "doc" }, el("h1", { textContent: T.reviewTitle }), el("p", { textContent: T.reviewHelp }), paper);
+  const doc = el("div", { className: "doc" }, el("h1", { textContent: T.reviewTitle }), el("p", { textContent: T.reviewHelp }), el("p", { className: "soft" }, `${T.reworkHint} `, button(T.rework, "link", reworkSearched)), paper);
   let later = 0;
   doc.addEventListener("scroll", () => { clearTimeout(later); later = setTimeout(rememberPlace, 400); });
   return doc;
+}
+/* The words being corrected at this moment belong to the document too. */
+async function reworkSearched() {
+  closeBubble();
+  await queue;
+  await storeText();
+  const { id } = current;
+  notice(T.reworkAsk, [T.rework, "big", () => rework(id)], [T.reworkNo, "plain", () => {}]);
 }
 function movePen(line) {
   const pen = $("pen");

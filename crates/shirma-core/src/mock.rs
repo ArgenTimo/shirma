@@ -361,25 +361,25 @@ fn pool(class: Class, lang: Lang) -> Vec<String> {
             "садов лугов цветочн солнечн берегов рябинов кленов полев озёрн речн тенист ольхов яблонев каштанов сиренев",
         ),
         (Class::TownSk, Lang::Be) => {
-            words("азёрск зеленагорск лясногорск прыморск дубраўск светлагорск краснагорск каменск сасноўск рачынск")
+            words("азёрск зеленагорск лясногорск прыморск дубраўск светлагорск краснагорск каменск сасноўск лугаўск")
         }
         (Class::TownSk, Lang::Uk) => {
             words("озерськ зеленогірськ лісогірськ приморськ дубровськ світлогірськ сосновськ каменськ борівськ")
         }
         (Class::TownSk, _) => {
-            words("озерск зеленогорск лесногорск приморск дубровск светлогорск красногорск каменск сосновск речинск")
+            words("озерск зеленогорск лесногорск приморск дубровск светлогорск красногорск каменск сосновск луговск")
         }
         (Class::TownHard, Lang::Be) => words("зеленаград святлаград краснабор вышгарад міргарад наваград старабор"),
         (Class::TownHard, Lang::Uk) => words("зеленоград світлоград краснобор вишгород миргород новоград старобор"),
         (Class::TownHard, _) => words("зеленоград светлоград краснобор вышгород миргород новоград старобор"),
         (Class::TownSoft, Lang::Be) => words("соснапал златапал краснапал азёрнапал ліпапал вышгапал"),
         (Class::TownSoft, _) => words("соснопол златопол краснопол озернопол липопол вышгопол"),
-        (Class::TownA, Lang::Be) => words("сасноўк дубраўк альхоўк бярозаўк малінаўк каменк калінаўк вішнёўк"),
+        (Class::TownA, Lang::Be) => words("сасноўк дубраўк альхоўк грабаўк малінаўк каменк калінаўк вішнёўк"),
         (Class::TownA, Lang::Uk) => words("соснівк дубравк вільхівк березівк малинівк каменк калинівк вишнівк"),
-        (Class::TownA, _) => words("сосновк дубравк ольховк березовк малиновк каменк калиновк вишневк"),
-        (Class::TownPlural, Lang::Be) => words("дубровіч ліпавіч ясяніч альшаніч гаравіч берастовіч"),
+        (Class::TownA, _) => words("сосновк дубравк ольховк грабовк малиновк каменк калиновк вишневк"),
+        (Class::TownPlural, Lang::Be) => words("дубровіч ліпавіч ясяніч альшаніч гаравіч журавіч"),
         (Class::TownPlural, Lang::Uk) => words("дубрович липович ясенич вільшанич горович берестович"),
-        (Class::TownPlural, _) => words("дубрович липович ясенич ольшанич горович берестович"),
+        (Class::TownPlural, _) => words("дубрович липович ясенич ольшанич горович журович"),
         (Class::TownO, Lang::Uk) => words("соснове вільхове вишневе лісове каштанове березове"),
         (Class::TownO, _) => words("сосново ольхово вишнево лесково березино марьино"),
         (Class::LatinTown, Lang::It) => words(
@@ -748,9 +748,14 @@ impl Mocker {
     /// they become «Семянюк» and «Семенюк».
     fn twin(&self, stem: &str, class: Class) -> Option<String> {
         let other = |k: &&String| self.tongues.get(*k).is_some_and(|l| *l != self.lang) && sound::akin(k, stem);
-        let mock = &self.stems[self.stems.keys().find(other)?];
+        Some(self.spelled_here(&self.stems[self.stems.keys().find(other)?], class))
+    }
+
+    /// The mock of a stem as this language writes it. It must sound like the first one, or a translation could not tell
+    /// that both are one; without such a word the first spelling stays.
+    fn spelled_here(&self, mock: &str, class: Class) -> String {
         let own = pool(class, self.lang).into_iter().find(|w| sound::akin(w, mock));
-        Some(own.unwrap_or_else(|| mock.clone()))
+        own.unwrap_or_else(|| mock.to_string())
     }
 
     /// Puts the digits and letters that the same number got elsewhere: «1-ГР № 0527318» and «I-ГР № 0527318».
@@ -1109,7 +1114,12 @@ impl Mocker {
             self.stems.insert(stem.clone(), m);
             self.tongues.insert(stem.clone(), self.lang);
         }
-        let mock_stem = self.stems[&stem].clone();
+        let mut mock_stem = self.stems[&stem].clone();
+        // «вул. Качана» and «ул. Качана»: the name is the same, its mock may be spelled in two ways.
+        let here = self.tongues.get(&stem).is_none_or(|l| *l == self.lang);
+        if !here && matches!(sort, Sort::Town | Sort::Street) {
+            mock_stem = self.spelled_here(&mock_stem, class);
+        }
         let sample = if short_u { stem.trim_end_matches('в').to_string() + "ў" } else { stem };
         like_case(word, &join(&mock_stem, &ending, &sample, self.lang))
     }
@@ -1660,6 +1670,18 @@ mod tests {
         let mut m = Mocker::new(lang, 7, document);
         m.learn(&known.iter().map(|(k, s)| (*k, s.to_string())).collect::<Vec<_>>());
         m
+    }
+
+    /// Both halves of a Belarusian and Russian paper show one invented town, each in its own spelling.
+    #[test]
+    fn every_invented_town_has_a_twin_that_sounds_like_it() {
+        for class in [Class::TownSk, Class::TownHard, Class::TownSoft, Class::TownA, Class::TownPlural] {
+            let (be, ru) = (pool(class, Lang::Be), pool(class, Lang::Ru));
+            for (a, b) in [(&be, &ru), (&ru, &be)] {
+                let alone: Vec<&String> = a.iter().filter(|x| !b.iter().any(|y| sound::akin(x, y))).collect();
+                assert!(alone.is_empty(), "{alone:?}");
+            }
+        }
     }
 
     #[test]

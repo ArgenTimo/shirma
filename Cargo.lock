@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-app"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "serde_json",
  "shirma-core",
@@ -3420,11 +3420,12 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-winrt-notification",
+ "winreg",
 ]
 
 [[package]]
 name = "shirma-cli"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -3433,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.4",
@@ -3452,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-update"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",

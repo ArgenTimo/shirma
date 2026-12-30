@@ -49,6 +49,16 @@ pub const REVIEW_CHANGED: &str =
 /// Stands in the document where the page had a picture.
 pub const PICTURE: &str = "[изображение]";
 pub const NOT_READ: &str = "Этот документ ещё не прочитан до конца. Вернитесь в начало и нажмите «Продолжить».";
+pub const REWORK: &str =
+    "Этот документ сейчас меняется в Word. Сначала нажмите «Готово, взять мои изменения» или «Отменить изменения».";
+pub const REWORK_OPEN: &str =
+    "Документ ещё открыт в Word. Сохраните его там (клавиши Ctrl + S), закройте Word и нажмите кнопку ещё раз.";
+pub const REWORK_SAME: &str = "В сохранённом файле пока ничего не изменилось. Если вы что-то меняли, нажмите «Открыть в Word ещё раз» и сохраните документ клавишами Ctrl + S. Если менять ничего не нужно, нажмите «Отменить изменения».";
+pub const REWORK_GONE: &str = "Файл с правкой не нашёлся. Возможно, он сохранён под другим именем. Нажмите «Открыть в Word ещё раз»: откроется документ без ваших изменений.";
+pub const REWORK_BROKEN: &str = "Изменённый файл не читается, поэтому программа его не взяла. Прежний документ цел. Нажмите «Открыть в Word ещё раз» и сохраните его снова, не меняя имени и вида файла.";
+pub const REWORK_EMPTY: &str = "В изменённом файле не осталось текста, поэтому программа его не взяла. Прежний документ цел. Верните текст в Word или нажмите «Отменить изменения».";
+pub const REWORK_PASSWORD: &str = "На изменённый файл поставлен пароль, поэтому программа не может его прочитать. Откройте его в Word ещё раз, уберите пароль и сохраните.";
+pub const REWORK_TURN: &str = "Документ изменён в Word, поэтому страницу нельзя прочитать заново: ваши изменения пропали бы. Сначала верните документ, каким он был до Word.";
 pub const EMPTIED: &str = "Этот документ закончен давно, и его текст убран из программы, чтобы не занимать место на диске. Готовый перевод остался на компьютере. Чтобы работать с документом снова, откройте исходный файл заново.";
 pub const LINES_CHANGED: &str = "Не получилось исправить: в этом абзаце есть переносы строк или отступы. Оставьте их на месте и меняйте только слова.";
 pub const NOT_EDITED: &str = "Эту строку исправить здесь нельзя. Исправьте её в готовом файле Word.";
@@ -63,6 +73,7 @@ pub const VAULT_UNREADABLE: &str = "файл повреждён или созд�
 pub const APP: &str = "Ширма";
 // Notifications. They stay in the list of the system, so they never name a document.
 pub const DOCUMENT_READ: &str = "Документ прочитан. Вернитесь в «Ширму» и проверьте его.";
+pub const REWORK_TAKEN: &str = "Ваши изменения из Word на месте. Вернитесь в «Ширму» и посмотрите страницы.";
 pub const TRANSLATION_READ: &str = "Перевод прочитан. Проверьте, как написаны имена.";
 pub const MASKED_READY: &str = "Документ для перевода сохранён.";
 pub const ANSWER_NEEDED: &str = "Документ ещё не сохранён: нужен ваш ответ.";
@@ -119,6 +130,12 @@ pub fn translated_name(base: &str) -> String {
 pub fn word_name(base: &str) -> String {
     let short: String = base.chars().take(80).collect();
     format!("{} — Word, настоящие данные", short.trim_end())
+}
+
+/// The working copy that is changed in Word. It is open there for a while, so its name warns as well.
+pub fn rework_name(base: &str) -> String {
+    let short: String = base.chars().take(60).collect();
+    format!("{} — правка, настоящие данные", short.trim_end())
 }
 
 /// Pages that could not be read, by number.

@@ -18,6 +18,8 @@ The content of documents and the "mock → original" table.
 | Malicious DOCX or PDF | Size limits, external links are not opened, macros are not executed or carried over, scripts in a PDF are not run |
 | Content in logs | The program writes no logs; the model's log is discarded; error types carry no document text |
 
+While a document is being changed in Word, its working copy lies unencrypted in the folder of the case; it is removed as soon as the changes are taken or cancelled. Word may keep the name in its list of recent files and its own recovery copy: the program does not touch these.
+
 The document with mocks that the program produces is not encrypted: it is meant for sending. The finished translation contains real data and lies where the person saved it. The program does not remind about this yet.
 
 ## Where files lie and what deletion removes

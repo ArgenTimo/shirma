@@ -17,14 +17,15 @@ use crate::ocr::{self, Eyes};
 use crate::orphan;
 use crate::pdf::{self, PdfError, Quality};
 use crate::restore::{self, Mode, Phrases, Source};
+use crate::rework::{self, Places};
 use crate::rules::{self, Finding, Kind, overlaps};
 use crate::scan::{self, ImageError};
 use crate::settings::Settings;
 use crate::speed::{self, Speed};
 use crate::texts;
 use crate::vault::{
-    Case, Compare, DOCUMENT, LOOK, Made, PIECE, Patch, Review, SOURCE, TRANSLATION, Unread, Vault, VaultError,
-    create_private_dir, private,
+    Case, Compare, DOCUMENT, First, LOOK, Made, OWN, PIECE, Patch, Review, Rework, SOURCE, TRANSLATION, Unread, Vault,
+    VaultError, create_private_dir, private,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -125,6 +126,14 @@ struct Shared {
     finished: AtomicUsize,
     battery: Battery,
     card: Card,
+    /// How the working copy looked at the last question. A file still being written looks different every time.
+    reworked: Mutex<Option<Reworked>>,
+}
+
+struct Reworked {
+    path: PathBuf,
+    stamp: rework::Stamp,
+    changed: bool,
 }
 
 struct Battery {
@@ -328,9 +337,17 @@ impl Desk {
         let number = |k: &str| args[k].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
         // Until the search is over nothing can be marked or saved: only the pages themselves are looked at.
         let pages = ["review", "resume", "delete", "edit", "undo", "look", "sheet", "crop", "turn", "word"];
-        if args["id"].is_string() && !pages.contains(&command) && !command.starts_with("compare") {
-            let case = self.case(&text("id"));
-            if case.is_ok_and(|c| c.unread.is_some_and(|u| u.compare.is_some())) {
+        let to_rework = command.starts_with("rework");
+        if args["id"].is_string()
+            && !to_rework
+            && let Ok(case) = self.case(&text("id"))
+        {
+            // The copy in Word must not part from the document it was made of.
+            if case.rework.is_some() && !["review", "resume", "delete"].contains(&command) {
+                return Err(texts::REWORK.into());
+            }
+            let compared = case.unread.is_some_and(|u| u.compare.is_some());
+            if compared && !pages.contains(&command) && !command.starts_with("compare") {
                 return Err(texts::NOT_READ.into());
             }
         }
@@ -389,6 +406,11 @@ impl Desk {
             "compare_agreed" => self.agreed(&text("id")),
             "word" => self.word(&text("id")),
             "compared" => self.compared(&text("id")),
+            "rework" => self.rework(&text("id")),
+            "reworked" => self.reworked(&text("id")),
+            "rework_take" => self.rework_take(&text("id")),
+            "rework_cancel" => self.rework_cancel(&text("id")),
+            "rework_back" => self.rework_back(&text("id")),
             "edit" => self.correct(&text("id"), number("paragraph"), &text("text")),
             "picture" => self.picture(&text("id"), number("paragraph"), number("index")),
             "look" => self.look(&text("id"), number("page")),
@@ -471,6 +493,7 @@ impl Desk {
             .map(|(id, c)| {
                 // Without the file with mocks there is nothing to translate: the marks were changed after saving.
                 let state = match (&c.finished, &c.masked) {
+                    _ if c.rework.is_some() => "rework",
                     _ if c.unread.as_ref().is_some_and(|u| u.compare.is_some()) => "compare",
                     _ if c.unread.is_some() => "reading",
                     _ if c.returned => "returned",
@@ -485,7 +508,7 @@ impl Desk {
                 json!({
                     "id": id, "title": c.title, "created": c.created, "touched": self.vault.touched(&id), "state": state,
                     "page": page, "pages": pages, "light": c.light, "agreed": agreed(&c),
-                    "paper": is_paper(&c.title) && !c.light && c.unread.as_ref().is_none_or(|u| u.compare.is_some()),
+                    "paper": c.rework.is_none() && is_paper(&c.title) && !c.light && c.unread.as_ref().is_none_or(|u| u.compare.is_some()),
                     "from": c.lang.code(), "masked": c.masked, "finished": c.finished,
                 })
             })
@@ -524,6 +547,9 @@ impl Desk {
     /// Goes on from where a document stopped. The answer tells which work has begun.
     fn resume(&self, id: &str) -> Answer {
         let case = self.case(id)?;
+        if case.rework.is_some() {
+            return Ok(json!({"step": "rework"}));
+        }
         if case.unread.as_ref().is_some_and(|u| u.compare.is_some()) {
             return Ok(json!({"step": "compare"}));
         }
@@ -554,9 +580,12 @@ impl Desk {
 
     fn review(&self, id: &str) -> Answer {
         let case = self.case(id)?;
+        if let Some(w) = &case.rework {
+            return self.reworking(id, &case, w);
+        }
         if case.unread.as_ref().is_some_and(|u| u.compare.is_some()) {
             // Not searched yet: the pages come first.
-            return Ok(json!({"id": id, "compare": true, "agreed": agreed(&case)}));
+            return Ok(json!({"id": id, "compare": true, "agreed": agreed(&case), "own": case.own.is_some()}));
         }
         let (package, ps) = self.document(id, &case)?;
         Ok(self.view(id, &case, &package, &ps))
@@ -570,7 +599,10 @@ impl Desk {
         let c = case.unread.as_ref().and_then(|u| u.compare.as_ref()).ok_or(texts::GONE)?;
         let (package, ps) = self.document(id, &case)?;
         let mut parts = serde_json::Map::new();
-        for name in package.entries.iter().map(|e| e.name.as_str()).filter(|n| is_page_part(n)) {
+        for name in package.entries.iter().map(|e| e.name.as_str()).filter(|n| {
+            // What Word saves relies on its styles and lists; what the program makes says everything in its place.
+            is_page_part(n) || case.own.is_some() && ["word/styles.xml", "word/numbering.xml"].contains(n)
+        }) {
             parts.insert(name.to_string(), json!(package.part_str(name).map_err(|_| texts::GONE.to_string())?));
         }
         let mut lines = Vec::new();
@@ -584,7 +616,7 @@ impl Desk {
         let undo = lock(&self.shared.history).iter().any(|(h, _)| h == id);
         Ok(json!({
             "id": id, "title": case.title, "page": c.page, "pages": c.starts.len(), "good": c.good, "poor": c.poor,
-            "seen": c.seen, "starts": c.starts, "parts": parts, "lines": lines, "undo": undo,
+            "own": case.own.is_some(), "seen": c.seen, "starts": c.starts, "parts": parts, "lines": lines, "undo": undo,
             "unclear": case.review.unchecked.iter().map(|u| [u.start, u.end]).collect::<Vec<_>>(),
         }))
     }
@@ -631,6 +663,9 @@ impl Desk {
     fn turn(&self, id: &str, page: usize, by: usize) -> Answer {
         let case = self.case(id)?;
         let c = case.unread.as_ref().and_then(|u| u.compare.as_ref()).ok_or(texts::GONE)?;
+        if case.own.is_some() {
+            return Err(texts::REWORK_TURN.into());
+        }
         if !c.seen.contains(&page) || !(1..=3).contains(&by) {
             return Err(texts::GONE.into());
         }
@@ -680,12 +715,199 @@ impl Desk {
             // Without a finished document there is nothing to agree to, and the source is still needed.
             let unread = case.unread.as_mut().filter(|u| u.converted).ok_or(texts::GONE)?;
             unread.compare = None;
+            // From here on the document is the one that was approved.
+            case.first = None;
             self.update(id, &case)?;
             // An undo from before the search would take its findings away.
             lock(&self.shared.history).retain(|(h, _)| h != id);
             let _ = self.vault.drop_parts(id, |n| n == SOURCE || n.starts_with(PIECE));
+            clear_out(&self.vault, id, &case);
         }
         self.start("reading", Job::Resume(id.to_string()))
+    }
+
+    // ------------------------------------------------------------ changing the document in Word
+
+    /// Puts a working copy into the folder of the case, for Word. Called again it gives the same copy.
+    fn rework(&self, id: &str) -> Answer {
+        let _guard = lock(&self.shared.edit);
+        // A page may be read anew at this moment.
+        if lock(&self.shared.progress).live.is_some() {
+            return Err(texts::BUSY.into());
+        }
+        let mut case = self.case(id)?;
+        let folder = self.vault.outside(id).map_err(|_| texts::GONE.to_string())?;
+        if let Some(w) = &case.rework
+            && folder.join(&w.file).is_file()
+        {
+            return self.reworking(id, &case, w);
+        }
+        let data = self.package(id, &case, &case.patches)?.write().map_err(|_| texts::NOT_SAVED.to_string())?;
+        // Nothing here is known to the case, so nobody would miss it.
+        let _ = std::fs::remove_dir_all(&folder);
+        let base = case.title.rsplit_once('.').map_or(case.title.as_str(), |(b, _)| b);
+        let path = place(&folder, &texts::rework_name(base), &data).map_err(|e| unsaved(&VaultError::Io(e)))?;
+        let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let w = Rework { file, print: print(&data) };
+        case.rework = Some(w.clone());
+        if let Err(message) = self.update(id, &case) {
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(message);
+        }
+        self.reworking(id, &case, &w)
+    }
+
+    fn reworking(&self, id: &str, case: &Case, w: &Rework) -> Answer {
+        let path = self.vault.outside(id).map_err(|_| texts::GONE.to_string())?.join(&w.file);
+        // After the search the document is searched again, and the window says so.
+        Ok(json!({"id": id, "rework": true, "title": case.title, "path": path, "searched": case.unread.is_none()}))
+    }
+
+    /// The case with its working copy.
+    fn copy(&self, id: &str) -> Result<(Case, Rework, PathBuf), String> {
+        let case = self.case(id)?;
+        let w = case.rework.clone().ok_or(texts::GONE)?;
+        let path = self.vault.outside(id).map_err(|_| texts::GONE.to_string())?.join(&w.file);
+        Ok((case, w, path))
+    }
+
+    /// What the person is doing with the copy: `open` in Word, `ready` to be taken, still the `same`, or `gone`.
+    /// Word replaces the file in several steps, so `ready` needs a closed file that has stayed as it is for a while.
+    fn reworked(&self, id: &str) -> Answer {
+        let (_, w, path) = self.copy(id)?;
+        let mut known = lock(&self.shared.reworked);
+        let Some(stamp) = rework::stamp(&path) else {
+            *known = None;
+            return Ok(json!({"state": "gone"}));
+        };
+        if rework::guarded(&path) || !free(&path) {
+            *known = None;
+            return Ok(json!({"state": "open"}));
+        }
+        let state = match known.as_ref().filter(|k| k.path == path && k.stamp == stamp) {
+            Some(k) if k.changed => "ready",
+            Some(_) => "same",
+            None => {
+                let changed = source(&path).is_ok_and(|data| print(&data) != w.print);
+                *known = Some(Reworked { path, stamp, changed });
+                if changed { "open" } else { "same" }
+            }
+        };
+        Ok(json!({ "state": state }))
+    }
+
+    /// The changed file becomes the document. Whatever is wrong with it, the document from before stays as it is.
+    fn rework_take(&self, id: &str) -> Answer {
+        let guard = lock(&self.shared.edit);
+        if lock(&self.shared.progress).live.is_some() {
+            return Err(texts::BUSY.into());
+        }
+        let (mut case, w, path) = self.copy(id)?;
+        let before = rework::stamp(&path).ok_or(texts::REWORK_GONE)?;
+        if !free(&path) {
+            return Err(texts::REWORK_OPEN.into());
+        }
+        let data = source(&path)?;
+        if rework::stamp(&path) != Some(before) {
+            return Err(texts::REWORK_OPEN.into());
+        }
+        if print(&data) == w.print {
+            return Err(texts::REWORK_SAME.into());
+        }
+        // Reading a package takes macros away, and what is stored is the package as it was read.
+        let read = Package::read(&data).and_then(|p| Ok((p.paragraphs()?, p.write()?)));
+        let (now, data) = read.map_err(|e| {
+            if matches!(e, DocxError::Encrypted) { texts::REWORK_PASSWORD } else { texts::REWORK_BROKEN }.to_string()
+        })?;
+        if now.iter().all(|p| p.text.trim().is_empty()) {
+            return Err(texts::REWORK_EMPTY.into());
+        }
+        let (_, old) = self.document(id, &case)?;
+        let texts_of = |ps: &'_ [Paragraph]| -> Vec<String> { ps.iter().map(|p| p.text.clone()).collect() };
+        let (old, new) = (texts_of(&old), texts_of(&now));
+        let (old, new): (Vec<&str>, Vec<&str>) =
+            (old.iter().map(String::as_str).collect(), new.iter().map(String::as_str).collect());
+        let places = Places::new(&old, &new);
+        guard::disk(&self.data, data.len()).map_err(|_| texts::NO_DISK.to_string())?;
+        let part = format!("{OWN}{}", print(&data));
+        self.vault.put(id, &part, &data).map_err(|e| unsaved(&e))?;
+
+        let unchecked = places.doubts(&case.review.unchecked, &old, &new);
+        let looks = case.looks.iter().map(|(page, at)| (*page, places.place(*at).min(new.len() - 1))).collect();
+        let searched = case.unread.is_none();
+        if let Some(c) = case.unread.as_mut().and_then(|u| u.compare.as_mut()) {
+            if case.own.is_none() {
+                case.first = Some(Box::new(First {
+                    patches: case.patches.clone(),
+                    review: case.review.clone(),
+                    reading: case.reading.clone(),
+                    looks: case.looks.clone(),
+                    compare: c.clone(),
+                    combs: case.combs,
+                }));
+            }
+            // Every page may look different now.
+            c.good.clear();
+            c.agreed = false;
+            c.starts.iter_mut().for_each(|s| *s = places.place(*s));
+        } else {
+            // What was saved for translation was made of the old text.
+            self.unsave(id, &mut case);
+            (case.earlier, case.frozen, case.base) = (vec![], vec![], None);
+            // Without `print`: the file it came from is not this document any more. `costly` keeps it when stopped early.
+            case.unread = Some(Unread { converted: true, costly: true, ..Unread::default() });
+        }
+        case.review = Review {
+            findings: vec![vec![]; new.len()],
+            unchecked,
+            // What the person has hidden by hand is hidden again after the new search.
+            by_hand: std::mem::take(&mut case.review.by_hand),
+            ..Review::default()
+        };
+        (case.looks, case.own, case.rework) = (looks, Some(part), None);
+        case.patches.clear();
+        case.combs = true;
+        case.reading = reading(&now);
+        self.update(id, &case)?;
+        lock(&self.shared.history).retain(|(h, _)| h != id);
+        clear_out(&self.vault, id, &case);
+        drop(guard);
+        if searched {
+            self.start("reading", Job::Resume(id.to_string()))?;
+            return Ok(json!({"step": "reading"}));
+        }
+        Ok(json!({"step": "compare"}))
+    }
+
+    /// Forgets the working copy. The document is the same as before it was opened in Word.
+    fn rework_cancel(&self, id: &str) -> Answer {
+        let _guard = lock(&self.shared.edit);
+        let (mut case, _, path) = self.copy(id)?;
+        if path.is_file() && !free(&path) {
+            return Err(texts::REWORK_OPEN.into());
+        }
+        case.rework = None;
+        self.update(id, &case)?;
+        clear_out(&self.vault, id, &case);
+        Ok(Value::Null)
+    }
+
+    /// Brings back the document as it was read from paper, with the corrections made before Word.
+    fn rework_back(&self, id: &str) -> Answer {
+        let _guard = lock(&self.shared.edit);
+        let mut case = self.case(id)?;
+        if case.rework.is_some() {
+            return Err(texts::REWORK.into());
+        }
+        let first = *case.first.take().ok_or(texts::GONE)?;
+        let compare = case.unread.as_mut().and_then(|u| u.compare.as_mut()).ok_or(texts::GONE)?;
+        *compare = Compare { agreed: false, page: compare.page, ..first.compare };
+        (case.patches, case.review, case.reading) = (first.patches, first.review, first.reading);
+        (case.looks, case.combs, case.own) = (first.looks, first.combs, None);
+        self.update(id, &case)?;
+        lock(&self.shared.history).retain(|(h, _)| h != id);
+        clear_out(&self.vault, id, &case);
+        Ok(Value::Null)
     }
 
     fn view(&self, id: &str, case: &Case, package: &Package, ps: &[Paragraph]) -> Value {
@@ -967,7 +1189,10 @@ impl Desk {
         // A file from an earlier folder is still ours: its path is in the case.
         self.ours(path)
             || self.vault.list().is_ok_and(|cases| {
-                cases.iter().any(|(_, c)| [&c.masked, &c.finished].into_iter().flatten().any(|p| p == path))
+                cases.iter().any(|(id, c)| {
+                    let copy = c.rework.as_ref().and_then(|w| Some(self.vault.outside(id).ok()?.join(&w.file)));
+                    [&c.masked, &c.finished, &copy].into_iter().flatten().any(|p| p == path)
+                })
             })
     }
 
@@ -991,7 +1216,8 @@ impl Desk {
                 && (f.print.is_empty() || std::fs::read(&f.path).map_or(true, |data| f.print == print(&data)))
         });
         // Check all of them first, so that nothing is deleted half-way.
-        if own.iter().any(|f| !free(&f.path)) {
+        let copy = self.copy(id).ok().map(|(_, _, path)| path).filter(|p| p.is_file());
+        if own.iter().map(|f| &f.path).chain(&copy).any(|p| !free(p)) {
             return Err(texts::MADE_LOCKED.into());
         }
         for f in &own {
@@ -1111,7 +1337,7 @@ fn corrected(vault: &Vault, id: &str, case: &Case, patches: &[Patch]) -> Result<
     if case.light {
         return Err(texts::EMPTIED.into());
     }
-    let data = vault.document(id).map_err(|_| texts::GONE.to_string())?;
+    let data = vault.document(id, case).map_err(|_| texts::GONE.to_string())?;
     let mut package = patched(&data, patches)?;
     package.apart = !case.combs;
     Ok(package)
@@ -1164,6 +1390,7 @@ fn tidy(vault: &Vault, shared: &Shared, limit: u64) {
     let Ok(cases) = vault.list() else { return };
     let mut finished = Vec::new();
     for (id, mut case) in cases {
+        clear_out(vault, &id, &case);
         if case.unread.is_some() {
             continue;
         }
@@ -1191,6 +1418,20 @@ fn tidy(vault: &Vault, shared: &Shared, limit: u64) {
             }
         }
     }
+}
+
+/// Removes what changes in Word have left behind: the working copy when nobody works on it, and texts the case has turned
+/// away from. A copy that is still held by another program goes at the next start.
+fn clear_out(vault: &Vault, id: &str, case: &Case) {
+    if case.rework.is_none()
+        && let Ok(folder) = vault.outside(id)
+    {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    let own = case.own.as_deref();
+    let _ = vault.drop_parts(id, |n| {
+        n.starts_with(OWN) && Some(n) != own || n == DOCUMENT && own.is_some() && case.first.is_none()
+    });
 }
 
 /// The case first: it must never promise a file that is gone.
@@ -1631,6 +1872,41 @@ fn mark(ps: &[Paragraph], r: &mut Review, paragraph: usize, from: usize, to: usi
         }
     }
     r.doubts.sort_by_key(|(i, d)| (*i, d.start));
+}
+
+/// Not a piece of a longer word.
+fn alone(text: &str, p: &Range<usize>) -> bool {
+    let solid = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let inside = &text[p.clone()];
+    !inside.is_empty()
+        && !(solid(text[..p.start].chars().next_back()) && solid(inside.chars().next()))
+        && !(solid(inside.chars().next_back()) && solid(text[p.end..].chars().next()))
+}
+
+/// Hides what the person had hidden by hand before the document was searched anew. `value` is in lower case.
+fn hide_again(ps: &[Paragraph], r: &mut Review, value: &str) {
+    for i in 0..ps.len() {
+        let text = &ps[i].text;
+        // Lower case may take another number of bytes, so the letters are compared one by one.
+        let end = |from: usize| {
+            let mut left = value;
+            for (n, c) in text[from..].char_indices() {
+                if left.is_empty() {
+                    return Some(from + n);
+                }
+                left = c.to_lowercase().try_fold(left, |left, c| left.strip_prefix(c))?;
+            }
+            left.is_empty().then_some(text.len())
+        };
+        let places: Vec<Range<usize>> =
+            text.char_indices().filter_map(|(from, _)| Some(from..end(from)?)).filter(|p| alone(text, p)).collect();
+        for p in places {
+            let hidden = r.findings[i].iter().any(|f| f.range.start <= p.start && p.end <= f.range.end);
+            if !hidden || r.findings[i].iter().any(|f| overlaps(&f.range, &p) && r.open.contains(&f.kind)) {
+                mark(ps, r, i, utf16(text, p.start), utf16(text, p.end));
+            }
+        }
+    }
 }
 
 /// Hides every place in doubt. Hiding a word may raise doubts about its other forms: they are hidden too.
@@ -2075,7 +2351,7 @@ impl Worker {
             // The person looks at the pages first. The source stays: a page may have to be read again.
             return Ok(());
         }
-        let data = self.vault.document(id).map_err(|_| later(texts::GONE))?;
+        let data = self.vault.document(id, &case).map_err(|_| later(texts::GONE))?;
         // The marks are made anew; only corrections made in an earlier version still count its paragraphs.
         case.combs |= case.patches.is_empty();
         let mut package = patched(&data, &case.patches).map_err(Stop::Later)?;
@@ -2106,6 +2382,7 @@ impl Worker {
             self.mind = None;
         }
         case.lang = Lang::detect(&ps.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n"));
+        let by_hand = std::mem::take(&mut case.review.by_hand);
         case.review = Review {
             findings: d.findings,
             doubts: d.doubts,
@@ -2113,6 +2390,9 @@ impl Worker {
             open: self.shared.open_kinds(),
             ..Review::default()
         };
+        for value in &by_hand {
+            hide_again(&ps, &mut case.review, value);
+        }
         case.reading = reading(&ps);
         case.unread = None;
         self.vault.update(id, &case).map_err(|_| later(texts::NOT_SAVED))?;
@@ -2150,7 +2430,7 @@ impl Worker {
             }
         })?;
         let _guard = lock(&self.shared.edit);
-        let old = self.vault.document(id).map_err(|_| gone())?;
+        let old = self.vault.document(id, &case).map_err(|_| gone())?;
         let fixed = patched(&old, &case.patches)?;
         let old = Package::read(&old).map_err(not_word)?;
         let patches = repeat(&old, &fixed, &made.file).unwrap_or_default();
@@ -3825,6 +4105,209 @@ mod tests {
         assert_eq!(t.desk.document(&id, &t.desk.case(&id).unwrap()).unwrap().1[1].text, fixed);
         t.ok("delete", json!({ "id": id }));
         assert!(!Path::new(later.as_str().unwrap()).exists(), "deleted with its document");
+    }
+
+    /// As it stands after a PDF of three pages has been read; the second one is in doubt.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn paper(t: &Table, texts: &[&str]) -> String {
+        let mut case = Case::new("скан.pdf".into(), Lang::Ru);
+        let compare = Compare { page: 1, starts: vec![0, 1, 2], seen: BTreeSet::from([2]), ..Compare::default() };
+        case.unread = Some(Unread { converted: true, costly: true, compare: Some(compare), ..Unread::default() });
+        case.review = Review { findings: vec![vec![]; texts.len()], unchecked: [1..2].into(), ..Review::default() };
+        case.looks = vec![(2, 1)];
+        let id = t.desk.vault.add(&case, b"%PDF-").unwrap();
+        t.desk.vault.put(&id, DOCUMENT, &Package::plain(texts).write().unwrap()).unwrap();
+        id
+    }
+
+    /// What Word does with the copy, and the window until the core says that the file can be taken.
+    fn in_word(t: &Table, id: &str, change: impl FnOnce(&Path)) -> Vec<Value> {
+        let path = PathBuf::from(t.ok("rework", json!({ "id": id }))["path"].as_str().unwrap());
+        change(&path);
+        (0..3).map(|_| t.ok("reworked", json!({ "id": id }))["state"].clone()).collect()
+    }
+
+    #[test]
+    fn pages_are_changed_in_word_before_the_search() {
+        let mut t = table("rework");
+        let id = &paper(&t, &["Первая страница", "Город Минск, Зуев Игорь Павлвич", "Третья страница"]);
+        let args = json!({ "id": id });
+        let fixed = "Город Минск, Зуев Игорь Павлович";
+        t.ok("edit", json!({"id": id, "paragraph": 1, "text": fixed}));
+        assert!(t.desk.call("reworked", &args).is_err() && t.desk.call("rework_take", &args).is_err(), "not begun");
+        let refused = |t: &Table, why: &str| {
+            assert_eq!(t.desk.call("rework_take", &args), Err(why.to_string()));
+            let case = t.desk.case(id).unwrap();
+            assert!(
+                case.own.is_none() && case.rework.is_some() && case.patches.len() == 1,
+                "nothing has changed: {why}"
+            );
+        };
+
+        let begun = t.ok("rework", args.clone());
+        let path = PathBuf::from(begun["path"].as_str().unwrap());
+        assert_eq!(path.file_stem().unwrap().to_str().unwrap(), texts::rework_name("скан"));
+        assert!(path.starts_with(t.dir.join("data")) && t.desk.saved(&path), "private, and the window may open it");
+        assert_eq!(begun["searched"], false);
+        assert_eq!(lines(&begun["path"])[1], fixed, "corrections made here are in the copy");
+        assert_eq!(t.ok("rework", args.clone()), begun, "pressed twice, one copy");
+        refused(&t, texts::REWORK_SAME);
+        // Meanwhile nothing else happens to the document.
+        for command in ["compared", "word", "edit", "turn", "undo", "save", "compare"] {
+            assert_eq!(t.desk.call(command, &args), Err(texts::REWORK.to_string()), "{command}");
+        }
+        // Damaged, half-written, emptied, gone.
+        let good = std::fs::read(&path).unwrap();
+        for (data, why) in [
+            (b"PK".to_vec(), texts::REWORK_BROKEN),
+            (good[..good.len() / 2].to_vec(), texts::REWORK_BROKEN),
+            (vec![], texts::REWORK_BROKEN),
+            (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1".to_vec(), texts::REWORK_PASSWORD),
+            (Package::plain(&["", " "]).write().unwrap(), texts::REWORK_EMPTY),
+        ] {
+            std::fs::write(&path, data).unwrap();
+            refused(&t, why);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(t.ok("reworked", args.clone())["state"], "gone");
+        refused(&t, texts::REWORK_GONE);
+        assert_eq!(lines(&t.ok("rework", args.clone())["path"])[1], fixed, "a new copy of the good document");
+
+        // The step goes on after a restart.
+        t.desk = desk(&t.dir, &[t.dir.join("out")], Box::new(|_, _| Ok(Box::new(Fake))));
+        assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "rework");
+        assert_eq!(t.ok("resume", args.clone())["step"], "rework");
+        assert_eq!(t.ok("review", args.clone())["path"], begun["path"]);
+
+        // Cancelled: as if nothing had been opened.
+        in_word(&t, id, |p| write_doc(p, &["Чужое"]));
+        t.ok("rework_cancel", args.clone());
+        assert!(!path.exists() && t.ok("review", args.clone())["compare"] == true);
+        assert_eq!(t.ok("compare", args.clone())["lines"][1]["text"], fixed);
+
+        // Saved in Word: a line above, a macro, and the file is taken only when Word has let it go.
+        t.ok("compare_agreed", args.clone());
+        let changed = ["Первая страница", "Новая строка", fixed, "Третья страница. Ромашкин Олег Ильич"];
+        let lock = path.with_file_name(format!(
+            "~${}",
+            path.file_name().unwrap().to_str().unwrap().chars().skip(2).collect::<String>()
+        ));
+        let states = in_word(&t, id, |p| {
+            let mut package = Package::plain(&changed);
+            package.add("word/vbaProject.bin", b"macro".to_vec());
+            std::fs::write(p, package.write().unwrap()).unwrap();
+            std::fs::write(&lock, b"owner").unwrap();
+        });
+        assert_eq!(states, ["open", "open", "open"]);
+        std::fs::remove_file(&lock).unwrap();
+        let states: Vec<Value> = (0..3).map(|_| t.ok("reworked", args.clone())["state"].clone()).collect();
+        assert_eq!(states, ["open", "ready", "ready"], "seen twice without a change");
+        assert_eq!(t.ok("rework_take", args.clone())["step"], "compare");
+        assert!(!path.parent().unwrap().exists(), "no readable copy is left");
+        let view = t.ok("compare", args.clone());
+        assert_eq!((&view["own"], &view["starts"], &view["pages"]), (&json!(true), &json!([0, 2, 3]), &json!(3)));
+        assert_eq!(view["unclear"], json!([[2, 3]]), "the doubt moved with its paragraph");
+        assert_eq!(t.ok("review", args.clone())["agreed"], false, "the pages are looked at again");
+        assert_eq!(t.desk.case(id).unwrap().looks, [(2, 2)]);
+        assert_eq!(t.desk.call("turn", &json!({"id": id, "page": 2, "by": 1})), Err(texts::REWORK_TURN.to_string()));
+        let word = t.ok("word", args.clone())["path"].clone();
+        assert_eq!(lines(&word), changed, "the file for the person is the changed one");
+        assert!(!String::from_utf8_lossy(&std::fs::read(word.as_str().unwrap()).unwrap()).contains("vbaProject"));
+
+        // Word on Windows keeps an open document to itself, whatever other files say.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let path = PathBuf::from(t.ok("rework", args.clone())["path"].as_str().unwrap());
+            write_doc(&path, &["Открыто"]);
+            let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(1).open(&path).unwrap();
+            assert_eq!(t.ok("reworked", args.clone())["state"], "open");
+            for command in ["rework_take", "rework_cancel"] {
+                assert_eq!(t.desk.call(command, &args), Err(texts::REWORK_OPEN.to_string()), "{command}");
+            }
+            assert_eq!(t.desk.call("delete", &args), Err(texts::MADE_LOCKED.to_string()));
+            drop(held);
+            t.ok("rework_cancel", args.clone());
+        }
+
+        // Changed once more, then all the way back to what was read from the paper.
+        in_word(&t, id, |p| write_doc(p, &["Совсем другое"]));
+        t.ok("rework_take", args.clone());
+        assert_eq!(t.ok("compare", args.clone())["starts"], json!([0, 1, 1]));
+        t.ok("rework_back", args.clone());
+        let view = t.ok("compare", args.clone());
+        assert_eq!((&view["own"], &view["starts"]), (&json!(false), &json!([0, 1, 2])));
+        assert_eq!((&view["lines"][1]["text"], &view["unclear"]), (&json!(fixed), &json!([[1, 2]])));
+        assert!(t.desk.call("rework_back", &args).is_err());
+        assert_eq!(t.desk.vault.parts(id).unwrap().len(), 3, "the case, the document and the source");
+
+        // The search and everything after it work on the changed file.
+        in_word(&t, id, |p| write_doc(p, &changed));
+        t.ok("rework_take", args.clone());
+        t.ok("compared", args.clone());
+        assert_eq!(t.wait()["id"], json!(id));
+        assert!(t.desk.call("rework_back", &args).is_err(), "approved");
+        assert_eq!(t.desk.vault.parts(id).unwrap().len(), 2, "one document");
+        let review = t.ok("review", args.clone());
+        assert!(pieces(&review, "Person").iter().any(|(i, _, text)| *i == 3 && text.contains("Ромашкин")), "{review}");
+        assert_eq!(review["unchecked"], true);
+        t.ok("checked", args.clone());
+        t.ok("hide_all", args.clone());
+        let saved = lines(&t.ok("save", args.clone())["path"]);
+        assert_eq!(saved[1], changed[1]);
+        assert!(saved.len() == 4 && !saved.concat().contains("Ромашкин"), "{saved:?}");
+    }
+
+    #[test]
+    fn a_searched_document_is_changed_in_word_and_searched_anew() {
+        let mut t = table("rework-word");
+        let id = &t.open(&["Город Минск", "Кодовое слово василёк", "Василёк у дома", "Конец"]);
+        let args = json!({ "id": id });
+        t.ok("hide", json!({"id": id, "paragraph": 1, "from": 14, "to": 21, "end": 1}));
+        let hidden = |t: &Table| pieces(&t.ok("review", args.clone()), "Other").len();
+        assert!(hidden(&t) >= 1, "{}", t.ok("review", args.clone()));
+        t.ok("hide_all", args.clone());
+        t.ok("save", args.clone());
+        let begun = t.ok("rework", args.clone());
+        assert_eq!(begun["searched"], true);
+        t.ok("rework_cancel", args.clone());
+        assert_eq!(t.ok("home", json!({}))["cases"][0]["state"], "waiting", "nothing has changed");
+
+        let changed = ["Новое начало", "Город Минск", "Кодовое слово василёк", "Конец"];
+        in_word(&t, id, |p| write_doc(p, &changed));
+        assert_eq!(t.ok("rework_take", args.clone())["step"], "reading");
+        assert_eq!(t.wait()["id"], json!(id));
+        assert!(hidden(&t) >= 1, "hidden by hand stays hidden: {}", t.ok("review", args.clone()));
+        let case = t.desk.case(id).unwrap();
+        assert!(case.masked.is_none() && case.replacements.is_empty() && case.earlier.is_empty());
+        t.ok("hide_all", args.clone());
+        let saved = lines(&t.ok("save", args.clone())["path"]);
+        assert!(!saved.concat().contains("василёк") && !saved.concat().contains("Минск"), "{saved:?}");
+
+        // Stopped before the first page was searched: the changes stay, the search goes on after a restart.
+        in_word(&t, id, |p| write_doc(p, &["Другой город Минск", "Конец"]));
+        let mut case = t.desk.case(id).unwrap();
+        t.ok("rework_take", args.clone());
+        t.wait();
+        case = Case { own: t.desk.case(id).unwrap().own, rework: None, reading: String::new(), ..case };
+        case.review = Review::default();
+        (case.replacements, case.earlier, case.masked) = (vec![], vec![], None);
+        case.unread = Some(Unread { converted: true, costly: true, ..Unread::default() });
+        t.desk.vault.update(id, &case).unwrap();
+        // A copy that nobody works on any more is removed at the start.
+        let stray = t.desk.vault.outside(id).unwrap();
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("x.docx"), b"x").unwrap();
+        t.desk = desk(&t.dir, &[t.dir.join("out")], Box::new(|_, _| Ok(Box::new(Fake))));
+        assert_eq!(t.ok("resume", args.clone())["step"], "reading");
+        assert_eq!(t.wait()["id"], json!(id));
+        assert!(!stray.exists());
+        assert_eq!(t.ok("review", args.clone())["paragraphs"].as_array().unwrap().len(), 2);
+
+        // Deleting takes the copy along.
+        let path = PathBuf::from(t.ok("rework", args.clone())["path"].as_str().unwrap());
+        t.ok("delete", args.clone());
+        assert!(!path.exists());
     }
 
     #[test]

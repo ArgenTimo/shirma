@@ -1,6 +1,8 @@
 "use strict";
 /* Draws a Word document made by this program the way Word will show it: sheet by sheet, with tables, pictures and headers.
-   It knows exactly what `blocks.rs` writes and nothing more. Lines and pages are broken by the browser itself: the text
+   It draws what `blocks.rs` writes. A document that a person has saved in Word says the same in many more ways: `plainly`
+   puts it into those words first, so there is one way of drawing. What it leaves out is only missing in this picture,
+   never in the document. Lines and pages are broken by the browser itself: the text
    of a section stands in columns as large as the text area of its sheet, and one column is one sheet.
    Text goes in only through textContent. */
 
@@ -19,11 +21,13 @@ const Sheets = (() => {
   /* Line height of the fonts for size 1. */
   const LINE = { "Courier New": 1.133, "Calibri": 1.221, "Cambria": 1.172, "Verdana": 1.215, "Tahoma": 1.207, "Georgia": 1.136, "Consolas": 1.17 };
 
+  const marker = v => ({ green: "lime", darkYellow: "olive", none: "" })[v] ?? v ?? "";
   function look(rPr) {
     const raise = val(rPr, "vertAlign");
     return {
       font: at(kid(rPr, "rFonts"), "ascii") || "Times New Roman", size: (+val(rPr, "sz") || 22) / 2, bold: !!kid(rPr, "b"), italic: !!kid(rPr, "i"),
-      strike: !!kid(rPr, "strike"), under: !!kid(rPr, "u"), color: color(val(rPr, "color")), back: color(at(kid(rPr, "shd"), "fill")),
+      strike: !!kid(rPr, "strike"), under: !!kid(rPr, "u"), color: color(val(rPr, "color")), back: color(at(kid(rPr, "shd"), "fill")) || marker(val(rPr, "highlight")),
+      caps: !!kid(rPr, "caps"), small: !!kid(rPr, "smallCaps"),
       spacing: twips(val(rPr, "spacing")), stretch: (+val(rPr, "w") || 100) / 100, raise,
     };
   }
@@ -33,14 +37,14 @@ const Sheets = (() => {
     pen.font = `${l.italic ? "italic " : ""}${l.bold ? "bold " : ""}${size * U}px "${l.font}"`;
     pen.fontKerning = "none";
     pen.textRendering = "geometricPrecision";
-    const n = [...text].length || 1, own = pen.measureText(text).width / U;
+    const n = [...text].length || 1, own = pen.measureText(l.caps ? text.toUpperCase() : text).width / U;
     const gap = l.spacing + own * (l.stretch - 1) / n;
     return { gap, width: own + gap * n };
   }
   function style(l, gap) {
     return {
       fontFamily: `"${l.font}"`, fontSize: px(l.size * (l.raise ? .65 : 1)), fontWeight: l.bold ? 700 : 400, fontStyle: l.italic ? "italic" : "normal",
-      textDecoration: [l.under && "underline", l.strike && "line-through"].filter(Boolean).join(" ") || "none", color: l.color || "#000", backgroundColor: l.back,
+      textDecoration: [l.under && "underline", l.strike && "line-through"].filter(Boolean).join(" ") || "none", color: l.color || "#000", backgroundColor: l.back, textTransform: l.caps ? "uppercase" : "", fontVariantCaps: l.small ? "small-caps" : "",
       letterSpacing: px(gap), verticalAlign: l.raise === "superscript" ? "super" : l.raise === "subscript" ? "sub" : "",
     };
   }
@@ -58,15 +62,19 @@ const Sheets = (() => {
     for (const [side, name] of [["top", "borderTop"], ["bottom", "borderBottom"]]) out.style[name] = border(kid(kid(pPr, "pBdr"), side));
     // Pieces of the text in order: words, tabs, ends of lines and pictures.
     const list = [];
-    let field = false;
+    let field = "", told = false;
     for (const r of kids(p, "r")) {
       const l = look(kid(r, "rPr"));
       for (const c of r.children) {
-        if (c.localName === "fldChar") field = at(c, "fldCharType") === "begin";
-        else if (c.localName === "instrText" && field) list.push({ l, field: c.textContent.trim(), text: "0" });
+        // Word keeps the last value of a field beside it: the number of the page is counted here, any other value is shown.
+        if (c.localName === "fldChar") { field = at(c, "fldCharType"); if (field === "begin") told = false; }
+        else if (c.localName === "instrText") { const code = c.textContent.trim().split(/\s/)[0]; if (/^(PAGE|NUMPAGES)$/.test(code)) { told = true; list.push({ l, field: code, text: "0" }); } }
+        else if (told && field === "separate") continue;
         else if (c.localName === "t") list.push({ l, text: c.textContent });
         else if (c.localName === "tab") list.push({ l, tab: true });
-        else if (c.localName === "br") list.push({ l, end: true });
+        else if (c.localName === "br") list.push({ l, end: true, page: at(c, "type") === "page" });
+        else if (c.localName === "cr") list.push({ l, end: true });
+        else if (c.localName === "noBreakHyphen") list.push({ l, text: "\u2011" });
         else if (c.localName === "drawing") list.push({ l, drawing: c.firstElementChild });
       }
     }
@@ -76,7 +84,7 @@ const Sheets = (() => {
     Object.assign(out.style, { fontFamily: `"${(written[0] || { l: mark }).l.font}"`, fontSize: px(least), lineHeight: exact || rule === "atLeast" ? px(twips(line)) : times ? times * (LINE[mark.font] || 1.15) : "normal" });
     out.style.textUnderlineOffset = ".12em";
     const inner = exact ? "0" : l => times ? String(times * (LINE[l.font] || 1.15)) : "normal";
-    const stops = kids(kid(pPr, "tabs"), "tab").map(t => ({ at: twips(at(t, "pos")), kind: at(t, "val"), leader: at(t, "leader") })).sort((a, b) => a.at - b.at);
+    const stops = kids(kid(pPr, "tabs"), "tab").map(t => ({ at: twips(at(t, "pos")), kind: at(t, "val"), leader: (l => l === "none" ? "" : l)(at(t, "leader")) })).sort((a, b) => a.at - b.at);
     const room = make.width - right;
     const wide = [];
     let x = left + first, fits = true;
@@ -90,7 +98,7 @@ const Sheets = (() => {
         x += sizes[i].width;
       } else if (it.end) {
         fits &&= x <= room;
-        out.append(node("br"));
+        out.append(it.page ? node("span", { display: "block", breakAfter: "column" }) : node("br"));
         x = left;
       } else if (it.tab) {
         const stop = stops.find(t => t.at > x + .5) || (first < 0 && left > x + .5 ? { at: left } : { at: (Math.floor(x / 36 + .02) + 1) * 36 });
@@ -124,15 +132,15 @@ const Sheets = (() => {
   function drawing(d, out, make) {
     const size = kid(d, "extent"), w = emu(size.getAttribute("cx")), h = emu(size.getAttribute("cy"));
     const link = d.getElementsByTagNameNS("*", "blip")[0]?.getAttributeNS(R, "embed");
-    const img = node("img", { width: px(w), height: px(h) });
-    img.alt = "";
-    Object.assign(img.dataset, { part: make.part, link });
+    // A frame with text, or a shape: only its place is shown and what is written there.
+    const img = node(link ? "img" : "div", { width: px(w), height: px(h) }, ...link ? [] : blocks(d.getElementsByTagNameNS(W, "txbxContent")[0] || node("i"), { ...make, width: w }));
+    if (link) { img.alt = ""; Object.assign(img.dataset, { part: make.part, link }); } else Object.assign(img.style, { display: "inline-block", textIndent: 0, outline: "1px solid #999" });
     if (d.localName === "inline") { out.append(img); return w; }
-    const place = name => emu(kid(kid(d, name), "posOffset")?.textContent);
+    const place = name => emu(kid(kid(d, name), "posOffset")?.textContent), from = name => [kid(d, name)?.getAttribute("relativeFrom"), kid(kid(d, name), "align")?.textContent];
     const mark = node("i");
     out.append(mark);
     Object.assign(img.style, { position: "absolute", left: px(place("positionH")), top: px(place("positionV")) });
-    make.loose.push({ mark, what: img, behind: d.getAttribute("behindDoc") === "1" });
+    make.loose.push({ mark, what: img, behind: d.getAttribute("behindDoc") === "1", across: from("positionH"), down: from("positionV"), size: [w, h] });
     return 0;
   }
   function table(t, make) {
@@ -143,7 +151,8 @@ const Sheets = (() => {
     const head = node("thead"), body = node("tbody"), merged = new Map();
     for (const r of kids(t, "tr")) {
       const trPr = kid(r, "trPr"), height = twips(val(trPr, "trHeight")), row = node("tr", { height: height ? px(height) : "" });
-      let col = 0;
+      let col = +val(trPr, "gridBefore") || 0;
+      if (col) { row.append(node("td")); row.firstChild.colSpan = col; }
       for (const c of kids(r, "tc")) {
         const cPr = kid(c, "tcPr"), span = +val(cPr, "gridSpan") || 1, merge = kid(cPr, "vMerge"), from = col, sides = kid(cPr, "tcBorders");
         col += span;
@@ -171,17 +180,155 @@ const Sheets = (() => {
     if (!place) return out;
     const mark = node("div");
     Object.assign(out.style, { position: "absolute", marginLeft: 0, left: px(twips(at(place, "tblpX"))), top: px(twips(at(place, "tblpY"))) });
-    make.loose.push({ mark, what: out, next: true });
+    make.loose.push({ mark, what: out, next: true, across: [at(place, "horzAnchor") || "text", at(place, "tblpXSpec")], down: [at(place, "vertAnchor") || "text", at(place, "tblpYSpec")], size: [widths.reduce((a, b) => a + b, 0), 0] });
     return mark;
   }
+  /* A picture or a table that was moved in Word counts its place from the margins, from its paragraph or from the page. */
+  function settle(x, area, y) {
+    const one = (side, [from, align], size, start, room, whole, own) => {
+      const base = from === "page" || !from ? 0 : own ?? start, wide = from === "page" ? whole : room;
+      const part = { center: .5, right: 1, bottom: 1, left: 0, top: 0 }[align];
+      if (part !== undefined) x.what.style[side] = px((from === "page" ? 0 : start) + (wide - size) * part);
+      else if (base) x.what.style[side] = px(parseFloat(x.what.style[side]) / U + base);
+    };
+    one("left", x.across, x.size[0], area.left, area.room, area.width);
+    one("top", x.down, x.size[1], area.top, area.high, area.height, x.down[0] === "margin" ? undefined : y);
+  }
   const blocks = (from, make) => [...from.children].flatMap(b => b.localName === "p" ? [paragraph(b, make)] : b.localName === "tbl" ? [table(b, make)] : []);
+
+  // ---- a document saved in Word
+
+  const OFF = ["0", "false", "off", "none"], JOINED = ["ind", "spacing", "rFonts"], NESTED = ["pBdr", "tblBorders", "tblCellMar"];
+  const SWITCHES = ["b", "i", "strike", "u", "caps", "smallCaps", "vanish", "pageBreakBefore", "tblHeader"];
+  /* Properties `over` on top of `under`. Neither is changed. */
+  function merge(under, over) {
+    if (!under || !over) return (over || under)?.cloneNode(true) || null;
+    const out = under.cloneNode(true);
+    for (const c of over.children) {
+      const old = kid(out, c.localName);
+      if (!old) out.append(c.cloneNode(true));
+      else if (c.localName === "tabs") {
+        for (const t of c.children) { kids(old, "tab").find(o => at(o, "pos") === at(t, "pos"))?.remove(); if (val({ children: [t] }, "tab") !== "clear") old.append(t.cloneNode(true)); }
+      } else if (JOINED.includes(c.localName)) {
+        for (const a of c.attributes) {
+          // One indent of the first line takes the place of the other.
+          const other = { firstLine: "hanging", hanging: "firstLine" }[a.localName];
+          if (other) old.removeAttributeNS(W, other);
+          old.setAttributeNS(a.namespaceURI, a.name, a.value);
+        }
+      } else old.replaceWith(NESTED.includes(c.localName) ? merge(old, c) : c.cloneNode(true));
+    }
+    return out;
+  }
+  const roman = n => [[1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"]].reduce((s, [v, t]) => { while (n >= v) { s += t; n -= v; } return s; }, "");
+  const letter = (n, all) => all[(n - 1) % all.length].repeat(Math.ceil(n / all.length)), LATIN = "abcdefghijklmnopqrstuvwxyz", CYRILLIC = String.fromCharCode(...Array.from({ length: 32 }, (_, i) => 1072 + i).filter(c => ![1081, 1098, 1099, 1100].includes(c)));
+  const count = (n, kind) => ({ lowerLetter: () => letter(n, LATIN), upperLetter: () => letter(n, LATIN).toUpperCase(), lowerRoman: () => roman(n), upperRoman: () => roman(n).toUpperCase(),
+    russianLower: () => letter(n, CYRILLIC), russianUpper: () => letter(n, CYRILLIC).toUpperCase(), decimalZero: () => String(n).padStart(2, "0"), none: () => "" }[kind] || (() => String(n)))();
+
+  function plainly(parts) {
+    const xml = name => parts[name] ? new DOMParser().parseFromString(parts[name], "application/xml").documentElement : null;
+    const sheet = xml("word/styles.xml"), lists = xml("word/numbering.xml");
+    if (!sheet) return () => {};
+    const styles = new Map(kids(sheet, "style").map(s => [at(s, "styleId"), s])), usual = type => kids(sheet, "style").find(s => at(s, "type") === type && at(s, "default") === "1");
+    const known = new Map();
+    /* All properties of a kind that a style has by itself and from the styles under it. */
+    const style = (id, type, props) => {
+      const key = `${id} ${type} ${props}`;
+      if (known.has(key)) return known.get(key);
+      const chain = [];
+      for (let s = styles.get(id) || (type === "character" ? null : usual(type)); s && !chain.includes(s); s = styles.get(val(s, "basedOn"))) chain.unshift(s);
+      const all = chain.reduce((sum, s) => merge(sum, kid(s, props)), null);
+      known.set(key, all);
+      return all;
+    };
+    const defaults = kid(sheet, "docDefaults"), base = { pPr: kid(kid(defaults, "pPrDefault"), "pPr"), rPr: kid(kid(defaults, "rPrDefault"), "rPr") };
+    const levels = new Map(), counts = new Map(), begun = new Set();
+    for (const n of kids(lists, "num")) {
+      const kind = val(n, "abstractNumId"), own = kids(n, "lvlOverride");
+      for (const l of kids(kids(lists, "abstractNum").find(a => at(a, "abstractNumId") === kind), "lvl")) {
+        const i = at(l, "ilvl"), over = own.find(o => at(o, "ilvl") === i);
+        levels.set(`${at(n, "numId")} ${i}`, { l: kid(over, "lvl") || l, kind, again: val(over, "startOverride") });
+      }
+    }
+    /* The number or the sign before a paragraph of a list. */
+    const label = (id, i) => {
+      const level = levels.get(`${id} ${i}`);
+      if (!level) return null;
+      const now = counts.get(level.kind) || [], first = +(level.again ?? val(level.l, "start") ?? 1);
+      counts.set(level.kind, now);
+      if (level.again && !begun.has(`${id} ${i}`)) now[i] = undefined;
+      begun.add(`${id} ${i}`);
+      now[i] = (now[i] ?? first - 1) + 1;
+      now.length = i + 1;
+      if (val(level.l, "numFmt") === "bullet") return { level, text: (val(level.l, "lvlText") || "").replace(/[\ue000-\uf8ff]/g, "\u2022") };
+      return { level, text: (val(level.l, "lvlText") || "").replace(/%(\d)/g, (_, k) => { const l = levels.get(`${id} ${k - 1}`)?.l; return count(now[k - 1] ?? +(val(l, "start") ?? 1), val(l, "numFmt")); }) };
+    };
+    const make = (doc, name, ...inside) => { const e = doc.createElementNS(W, `w:${name}`); e.append(...inside); return e; };
+    const put = (e, name, props) => { kid(e, name)?.remove(); if (!props) return; for (const s of SWITCHES) if (OFF.includes(val(props, s))) kid(props, s).remove(); e.prepend(props); };
+    return root => {
+      const all = (...names) => names.flatMap(n => [...root.getElementsByTagNameNS("*", n)]);
+      for (const e of all("AlternateContent")) { const [one, other] = ["Choice", "Fallback"].map(n => kid(e, n)); e.replaceWith(...(one?.getElementsByTagNameNS(W, "drawing").length ? one : other || one || e).childNodes); }
+      for (const e of all("del", "moveFrom", "rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "tcPrChange", "trPrChange", "tblGridChange")) if (e.namespaceURI === W) e.remove();
+      for (const e of all("ins", "moveTo", "hyperlink", "smartTag", "customXml", "fldSimple", "sdt", "dir", "bdo")) if (e.namespaceURI === W && e.parentNode) e.replaceWith(...(e.localName === "sdt" ? kid(e, "sdtContent")?.childNodes || [] : e.childNodes));
+      for (const t of all("tbl")) {
+        const props = merge(style(val(kid(t, "tblPr"), "tblStyle"), "table", "tblPr"), kid(t, "tblPr")), sides = kid(props, "tblBorders"), rows = kids(t, "tr");
+        put(t, "tblPr", props);
+        if (sides) rows.forEach((r, y) => kids(r, "tc").forEach((c, x, row) => {
+          const edge = { top: y ? "insideH" : "top", bottom: y < rows.length - 1 ? "insideH" : "bottom", left: x ? "insideV" : "left", right: x < row.length - 1 ? "insideV" : "right" };
+          const lines = make(root.ownerDocument, "tcBorders");
+          for (const [side, from] of Object.entries(edge)) {
+            const b = kid(sides, from), line = b && make(root.ownerDocument, side);
+            if (line) { for (const a of b.attributes) line.setAttributeNS(a.namespaceURI, a.name, a.value); lines.append(line); }
+          }
+          const pr = kid(c, "tcPr") || make(root.ownerDocument, "tcPr"), own = kid(pr, "tcBorders");
+          for (const o of own ? own.children : []) { kid(lines, o.localName)?.remove(); lines.append(o.cloneNode(true)); }
+          own?.remove();
+          pr.append(lines);
+          if (!pr.parentNode) c.prepend(pr);
+        }));
+      }
+      for (const p of all("p")) {
+        if (p.namespaceURI !== W) continue;
+        const own = kid(p, "pPr"), id = val(own, "pStyle"), table = p.closest("tbl"), inTable = props => table && style(val(kid(table, "tblPr"), "tblStyle"), "table", props);
+        const under = props => merge(merge(base[props], inTable(props)), style(id, "paragraph", props));
+        let props = under("pPr");
+        const text = under("rPr"), num = kid(merge(props, own), "numPr"), item = num && val(num, "numId") !== "0" && label(val(num, "numId"), +val(num, "ilvl") || 0);
+        if (item) props = merge(props, kid(item.level.l, "pPr"));
+        // The mark of the paragraph gives an empty line its height.
+        const mark = merge(text, kid(own, "rPr"));
+        props = merge(props, own);
+        if (mark) { props ??= make(root.ownerDocument, "pPr"); kid(props, "rPr")?.remove(); const m = make(root.ownerDocument, "rPr"); m.append(...mark.childNodes); put(props, "rPr", m); }
+        put(p, "pPr", props);
+        for (const r of kids(p, "r")) {
+          const direct = kid(r, "rPr");
+          put(r, "rPr", merge(merge(text, style(val(direct, "rStyle"), "character", "rPr")), direct));
+          if (kid(kid(r, "rPr"), "vanish")) r.remove();
+        }
+        if (item?.text) {
+          const t = make(root.ownerDocument, "t"), run = make(root.ownerDocument, "r", t);
+          t.textContent = item.text + (val(item.level.l, "suff") === "space" ? " " : "");
+          if (!["space", "nothing"].includes(val(item.level.l, "suff"))) run.append(make(root.ownerDocument, "tab"));
+          const face = merge(mark, kid(item.level.l, "rPr"));
+          // The signs of Symbol and Wingdings are shown as a plain dot, in the font of the text.
+          if (face && val(item.level.l, "numFmt") === "bullet") kid(face, "rFonts")?.remove();
+          put(run, "rPr", face);
+          (kid(p, "pPr") || p).after?.(run);
+        }
+      }
+    };
+  }
 
   /* `under` is a hidden place in the window: sizes are known only for what stands in it.
      Returns the sheets; `open(n)` gives a sheet to show, `where` tells on which sheets a paragraph stands. */
   function lay(parts, under) {
-    const read = name => { const d = new DOMParser().parseFromString(parts[name], "application/xml"); return { root: d.documentElement, numbers: new Map([...d.getElementsByTagNameNS(W, "p")].map((p, i) => [p, i])) }; };
+    const say = plainly(parts);
+    const read = name => {
+      const d = new DOMParser().parseFromString(parts[name], "application/xml"), numbers = new Map([...d.getElementsByTagNameNS(W, "p")].map((p, i) => [p, i]));
+      say(d.documentElement);
+      return { root: d.documentElement, numbers };
+    };
     const main = read("word/document.xml"), body = kid(main.root, "body"), targets = {};
-    for (const l of new DOMParser().parseFromString(parts["word/_rels/document.xml.rels"] || "<a/>", "application/xml").documentElement.children) targets[l.getAttribute("Id")] = `word/${l.getAttribute("Target")}`;
+    for (const l of new DOMParser().parseFromString(parts["word/_rels/document.xml.rels"] || "<a/>", "application/xml").documentElement.children) targets[l.getAttribute("Id")] = l.getAttribute("Target").replace(/^(?!\/)/, "word/").replace(/^\//, "");
     const sections = [];
     let some = [];
     for (const b of body.children) {
@@ -190,15 +337,20 @@ const Sheets = (() => {
       const pr = kid(kid(b, "pPr"), "sectPr");
       if (pr) { sections.push({ pr, some }); some = []; }
     }
+    // The last text without a section of its own stands on an ordinary sheet.
+    if (main.root.localName === "document" && some.length && !sections.some(s => s.some === some)) sections.push({ pr: null, some });
+    // A section that goes on in the middle of a sheet is drawn with the one before it.
+    for (let i = sections.length - 1; i > 0; i--) if (val(sections[i].pr, "type") === "continuous") { sections[i - 1].some.push(...sections[i].some); sections.splice(i, 1); }
     const sheets = [], where = new Map(), holder = node("div", { position: "absolute", left: 0, top: 0, visibility: "hidden" });
     holder.className = "leaf";
     under.append(holder);
     const note = (p, n) => { const k = `${p.dataset.part} ${p.dataset.n}`; if (!where.has(k)) where.set(k, new Set()); where.get(k).add(n); };
-    let number = 0;
+    let number = 0, before = {};
     for (const { pr, some } of sections) {
       const size = kid(pr, "pgSz"), mar = kid(pr, "pgMar"), of = k => twips(at(mar, k));
-      const width = twips(at(size, "w")), height = twips(at(size, "h")), room = width - of("left") - of("right");
-      const edges = {};
+      const width = twips(at(size, "w")) || 595, height = twips(at(size, "h")) || 842, room = width - of("left") - of("right");
+      // A section without its own headers has those of the section before.
+      const edges = { ...before };
       for (const kind of ["header", "footer"]) for (const ref of kids(pr, `${kind}Reference`)) {
         const name = targets[ref.getAttributeNS(R, "id")];
         if (!parts[name]) continue;
@@ -207,8 +359,10 @@ const Sheets = (() => {
         box.style.display = "flow-root";
         holder.append(box);
         edges[kind + at(ref, "type")] = { box, loose, high: box.offsetHeight / U };
+        for (const x of loose) settle(x, { left: of("left"), room, width, top: of("top"), high: height - of("top") - of("bottom"), height }, kind === "header" ? of(kind) : height - of(kind) - box.offsetHeight / U);
         box.remove();
       }
+      if (parts["word/styles.xml"]) before = edges;
       const high = kind => Math.max(0, ...["default", "first"].map(t => edges[kind + t]?.high || 0));
       // A tall header moves the text down, as in Word.
       const top = Math.max(of("top"), high("header") > 2 ? of("header") + high("header") : 0), bottom = Math.max(of("bottom"), high("footer") > 2 ? of("footer") + high("footer") : 0);
@@ -226,6 +380,7 @@ const Sheets = (() => {
       for (const p of flow.querySelectorAll("p")) for (const r of p.getClientRects()) note(p, last(r));
       for (const x of loose) {
         const mark = x.next ? x.mark.nextElementSibling || x.mark : x.mark, r = mark.getClientRects()[0], n = r ? last(r) : base;
+        settle(x, { left: of("left"), room, width, top, high: height - top - bottom, height }, r ? top + (r.top - flow.getBoundingClientRect().top) / U : top);
         sheets[n][x.behind ? "behind" : "over"].push(x.what);
         for (const p of x.what.querySelectorAll("p")) note(p, n);
       }

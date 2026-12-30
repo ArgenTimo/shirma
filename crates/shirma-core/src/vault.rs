@@ -25,6 +25,8 @@ pub const SOURCE: &str = "source";
 pub const TRANSLATION: &str = "translation";
 /// Finished pieces of an unfinished reading.
 pub const PIECE: &str = "piece-";
+/// A document changed in Word; the rest of the name tells one change from another.
+pub const OWN: &str = "word-";
 /// A small picture of a scanned page.
 pub const LOOK: &str = "look-";
 
@@ -108,6 +110,26 @@ pub struct Compare {
     pub agreed: bool,
 }
 
+/// The document is open in Word: the person changes it there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rework {
+    /// The name of the working copy in the folder [`Vault::outside`].
+    pub file: String,
+    /// The copy as it was given: shows whether anything has been changed.
+    pub print: String,
+}
+
+/// A document read from paper as it was before the first change in Word. Its file stays under [`DOCUMENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct First {
+    pub patches: Vec<Patch>,
+    pub review: Review,
+    pub reading: String,
+    pub looks: Vec<(usize, usize)>,
+    pub compare: Compare,
+    pub combs: bool,
+}
+
 /// A correction of the text: which letters of a part gave way to which. The original on the disk stays as it was, so
 /// the case is the only file that changes and a sudden stop leaves either the old text or the new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +195,14 @@ pub struct Case {
     /// Finished long ago: the text and pictures were removed to free the disk, only the list entry is left.
     #[serde(default)]
     pub light: bool,
+    #[serde(default)]
+    pub rework: Option<Rework>,
+    /// The part that holds the document since it was changed in Word. Every change gets a part of its own, so the
+    /// case turns to the new text in one write.
+    #[serde(default)]
+    pub own: Option<String>,
+    #[serde(default)]
+    pub first: Option<Box<First>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +236,9 @@ impl Case {
             looks: vec![],
             returned: false,
             light: false,
+            rework: None,
+            own: None,
+            first: None,
         }
     }
 
@@ -325,8 +358,14 @@ impl Vault {
         Ok(case)
     }
 
-    pub fn document(&self, id: &str) -> Result<Vec<u8>, VaultError> {
-        self.open_sealed(id, DOCUMENT)
+    pub fn document(&self, id: &str, case: &Case) -> Result<Vec<u8>, VaultError> {
+        self.open_sealed(id, case.own.as_deref().unwrap_or(DOCUMENT))
+    }
+
+    /// Where the working copy for Word lies. It is not encrypted, so it is there only while the person works on it;
+    /// the folder of the case is private and goes away together with the case.
+    pub fn outside(&self, id: &str) -> Result<PathBuf, VaultError> {
+        Ok(self.folder(id)?.join("word"))
     }
 
     /// Stores something that belongs to the case, encrypted like the rest. It replaces what had this name.
@@ -340,7 +379,7 @@ impl Vault {
 
     /// Names and sizes of everything stored for the case.
     pub fn parts(&self, id: &str) -> Result<Vec<(String, u64)>, VaultError> {
-        let files = std::fs::read_dir(self.folder(id)?)?.flatten();
+        let files = std::fs::read_dir(self.folder(id)?)?.flatten().filter(|f| f.path().is_file());
         let named = files.map(|f| (f.file_name().to_string_lossy().into_owned(), f.metadata().map_or(0, |m| m.len())));
         Ok(named.collect())
     }
@@ -610,7 +649,7 @@ mod tests {
         let v = Vault::open(&dir).unwrap();
         let newer = v.add(&case(2), b"x").unwrap();
         assert_eq!(v.case(&id).unwrap(), case(1));
-        assert_eq!(v.document(&id).unwrap(), "оригинал Зуев".as_bytes());
+        assert_eq!(v.get(&id, DOCUMENT).unwrap(), "оригинал Зуев".as_bytes());
         assert_eq!(v.list().unwrap().iter().map(|(i, _)| i).collect::<Vec<_>>(), [&newer, &id]);
         for name in ["case", "document"] {
             let raw = std::fs::read(dir.join("cases").join(&id).join(name)).unwrap();
@@ -629,7 +668,7 @@ mod tests {
         let (a, b) = (v.add(&case(1), b"one").unwrap(), v.add(&case(2), b"two").unwrap());
         let path = |id: &str, n: &str| dir.join("cases").join(id).join(n);
         std::fs::copy(path(&a, "document"), path(&b, "document")).unwrap();
-        assert!(matches!(v.document(&b), Err(VaultError::Unreadable)));
+        assert!(matches!(v.get(&b, DOCUMENT), Err(VaultError::Unreadable)));
         let mut raw = std::fs::read(path(&a, "case")).unwrap();
         *raw.last_mut().unwrap() ^= 1;
         std::fs::write(path(&a, "case"), raw).unwrap();
@@ -654,7 +693,7 @@ mod tests {
         let v = Vault::open(&dir).unwrap();
         let unread = Case { unread: Some(Unread::default()), ..case(1) };
         let id = v.add(&unread, b"source").unwrap();
-        assert!(v.document(&id).is_err());
+        assert!(v.get(&id, DOCUMENT).is_err());
         assert_eq!(v.get(&id, SOURCE).unwrap(), b"source");
         for text in ["Зуев", "Зуев 2"] {
             v.put(&id, "piece-1", text.as_bytes()).unwrap();

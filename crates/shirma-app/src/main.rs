@@ -168,6 +168,33 @@ fn open_file(app: tauri::AppHandle, office: State<'_, Office>, path: PathBuf) ->
     app.opener().open_path(path, None::<&str>).map_err(|_| texts::FILE_NOT_OPENED.to_string())
 }
 
+/// What opens Word documents here: `word`, some `other` program, or `none`.
+#[tauri::command(async)]
+fn word_there() -> &'static str {
+    #[cfg(windows)]
+    return opener(|root, path, name| {
+        let root = winreg::RegKey::predef(root);
+        root.open_subkey(path).and_then(|k| k.get_value(name)).ok()
+    });
+    // Elsewhere nobody can tell without asking the desktop, and the program is made for Windows.
+    #[cfg(not(windows))]
+    "word"
+}
+
+/// The choice of the person comes before the choice of the last installer.
+#[cfg(windows)]
+fn opener(value: impl Fn(winreg::HKEY, &str, &str) -> Option<String>) -> &'static str {
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+    const CHOSEN: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.docx";
+    let chosen = |key: &str| value(HKEY_CURRENT_USER, &format!(r"{CHOSEN}\{key}"), "ProgId");
+    let id = chosen(r"UserChoiceLatest\ProgId").or_else(|| chosen("UserChoice"));
+    match id.or_else(|| value(HKEY_CLASSES_ROOT, ".docx", "")).filter(|id| !id.is_empty()) {
+        Some(id) if id.to_lowercase().starts_with("word.") => "word",
+        Some(_) => "other",
+        None => "none",
+    }
+}
+
 /// Why the window cannot open.
 enum Trouble {
     Message(String),
@@ -247,6 +274,7 @@ fn main() {
             pick,
             reveal,
             open_file,
+            word_there,
             version,
             update_check,
             update_progress,

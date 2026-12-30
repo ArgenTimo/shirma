@@ -92,9 +92,12 @@ pub(crate) fn ordinary_document(pkg: &mut Package) -> Result<(), DocxError> {
     ];
     let types = "[Content_Types].xml";
     let src = pkg.part_str(types)?;
-    let Some(other) = OTHER.iter().find(|t| src.contains(**t)) else { return Ok(()) };
-    let new = src.replace(other, "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
-    pkg.set(types, new.into_bytes());
+    if let Some(other) = OTHER.iter().find(|t| src.contains(**t)) {
+        let new =
+            src.replace(other, "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+        pkg.set(types, new.into_bytes());
+    }
+    // Whatever the document calls itself.
     drop_parts(pkg, |n| n.starts_with("word/vba") || n.starts_with("word/_rels/vba"))
 }
 

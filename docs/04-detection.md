@@ -79,6 +79,13 @@ Before saving there is one more search: hidden words and numbers that are still 
 
 A place in capitals alone in a cell of a table («БРАНДИЦЦО», with its postcode beside it) is a question. The heads of tables are not, nor is a word that stands in three cells or more. In an English document the head of the column or an address in the row must speak for it, since there is no dictionary of English nouns.
 
+Labels of forms and heads of tables in five languages are listed in `detect/labels.rs` («УЛИЦА», "POSTCODE", «ЦЕХ», «ДОЛЖНОСТЬ»). A label is never a question, whatever its letters look like. It also tells what stands beside or under it:
+
+- a town, a street and a postcode are hidden, whatever their words mean;
+- a house number alone in its cell is hidden when a street stands in the same record; «ДОМ | 37» without a street stays, and so do numbers under «Кол-во» or «ДНЕЙ»;
+- a trade, a mark or a level in capitals («ШВЕЙНЫЙ ЦЕХ», «ОПЛАЧЕН») is not asked about;
+- free words (a reason, a note, a title) are treated as before: they may name anybody.
+
 ## Measuring
 
 `shirma bench <file.json>` compares findings with documents marked up as `[[KIND|text]]`: recall and precision by kind, words hidden by mistake, doubts and repeats per page of 1800 characters. `SHIRMA_SERVER=none` measures the rules alone; `BENCH_CACHE=<folder>` keeps the answers of the model between runs. The invented documents are in `tests/fixtures/synthetic`.

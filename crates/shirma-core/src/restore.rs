@@ -681,6 +681,8 @@ struct Search<'a> {
     around: BTreeMap<String, usize>,
     /// Only a rough likeness is needed, nothing will be written.
     rough: bool,
+    /// Outside the paragraph of the value: a word that is only similar to the stand-in is a word of the text.
+    strict: bool,
     /// Left in the language of the original although the document was translated: the table of spellings is not for it.
     kept: bool,
     /// It holds nothing but stand-ins: what the person has written in the table is good for it in any case.
@@ -723,6 +725,7 @@ impl<'a> Search<'a> {
             expected: BTreeMap::new(),
             around: BTreeMap::new(),
             rough: false,
+            strict: false,
             kept: false,
             bare: false,
             fixed: vec![],
@@ -787,10 +790,32 @@ impl<'a> Search<'a> {
             self.edits.truncate(before);
             done = self.whole(r, None);
         }
+        // Whatever the rules say: a value with an invented letter left in it is not back, and the person hears of it.
+        done &= self.covers(r, before);
         if !done {
             self.edits.truncate(before);
         }
         done
+    }
+
+    /// Whether the edits made since `before` cover as many words, letters and numbers as were invented for this value.
+    fn covers(&self, r: &Replacement, before: usize) -> bool {
+        let by_words = matches!(r.kind, Kind::Person | Kind::City | Kind::Address | Kind::Other);
+        if !by_words || comb::is_loose(&r.mock) || is_key(&r.mock) {
+            return true;
+        }
+        let parts = |s: &str| -> Vec<String> {
+            let list = s.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'));
+            list.filter(|t| t.contains(char::is_alphanumeric)).map(str::to_lowercase).collect()
+        };
+        let (mock, original) = (parts(&r.mock), parts(&r.original));
+        let invented = if mock.len() == original.len() {
+            mock.iter().zip(&original).filter(|(a, b)| a != b).count()
+        } else {
+            mock.iter().filter(|w| !original.contains(w)).count()
+        };
+        let put = self.edits[before..].iter().map(|(at, _)| parts(&self.text[at.clone()]).len()).sum::<usize>();
+        put >= invented
     }
 
     /// The same with a note of where it was put, so that it can be taken back.
@@ -809,6 +834,18 @@ impl<'a> Search<'a> {
             placed.push(Placed { index, at, ranges });
         }
         done
+    }
+
+    /// A word with what stands around it in the finished text, so that a person finds the place.
+    fn surroundings(&self, at: &Range<usize>) -> String {
+        const MARK: char = '\u{1}';
+        let mut edits = self.edits.clone();
+        edits.push((at.clone(), format!("{MARK}{}", &self.text[at.clone()])));
+        let text = splice(self.text, edits);
+        let (before, after) = text.split_once(MARK).unwrap_or(("", &text));
+        let before: Vec<&str> = before.split_whitespace().rev().take(3).collect();
+        let after = after.split_whitespace().take(4);
+        before.into_iter().rev().chain(after).collect::<Vec<_>>().join(" ")
     }
 
     /// Words of this name and initials next to them, whether they were changed already or not.
@@ -994,17 +1031,27 @@ impl<'a> Search<'a> {
         if r.original.starts_with('(') && self.text[..at.start].ends_with('(') && self.free(&(at.start - 1..at.end)) {
             at.start -= 1;
         }
-        let latin = !self.to.is_slavic() && matches!(r.kind, Kind::DocNumber | Kind::Number);
+        let latin = self.in_latin(&at) && matches!(r.kind, Kind::DocNumber | Kind::Number);
         let new = if latin { to_latin(&r.original, self.from) } else { r.original.clone() };
         let new = if c_is_plus(self.text, at.start) { new } else { new.trim_start_matches('+').to_string() };
         self.put(at, new)
+    }
+
+    /// Whether a series here is written in Latin letters. The Russian half of a contract stays Russian whatever the
+    /// language of the whole file, and «КН» there is not "KN".
+    fn in_latin(&self, at: &Range<usize>) -> bool {
+        let around = [&self.text[..at.start], &self.text[at.end..]].concat();
+        let cyrillic = around.chars().filter(|c| is_cyrillic(*c)).count();
+        let latin = around.chars().filter(char::is_ascii_alphabetic).count();
+        let same = self.text[at.clone()].contains(is_cyrillic) && cyrillic > latin;
+        !self.to.is_slavic() && !same
     }
 
     /// «АВ № 343027» → "AV No. 343027": the letters and the digits change separately, the sign between them stays.
     /// A long number whose sign or letters were written another way: «I-ЕО № 0933232» is "I-EO No. 0933232".
     fn with_sign(&mut self, r: &Replacement) -> bool {
         let Some((at, sign)) = self.signed(&r.mock) else { return false };
-        let new = if self.to.is_slavic() { r.original.clone() } else { to_latin(&r.original, self.from) };
+        let new = if self.in_latin(&at) { to_latin(&r.original, self.from) } else { r.original.clone() };
         self.put(at, if sign.is_empty() { new } else { new.replace('№', &sign) })
     }
 
@@ -1035,7 +1082,7 @@ impl<'a> Search<'a> {
             (c["n"] == mock && same.contains(&plain(&c["s"])) && self.free(&(s.start..n.end))).then_some((s, n))
         });
         let Some((s, n)) = hit else { return false };
-        let letters = if self.to.is_slavic() { letters } else { to_latin(&letters, self.from) };
+        let letters = if self.in_latin(&s) { to_latin(&letters, self.from) } else { letters };
         self.put(s, letters) && self.put(n, number)
     }
 
@@ -1207,7 +1254,9 @@ impl<'a> Search<'a> {
         let mut all = true;
         for (i, mock) in mocks.iter().enumerate() {
             let one = mock.chars().count() == 1;
-            if *mock == originals[i] || keeps(mock) || is_capital(mock) && !one || one && dotted(mock) {
+            // One letter counts even if it is «г» or «д»: a stand-in for «р» is not the word «город».
+            let label = keeps(mock) && !one;
+            if *mock == originals[i] || label || is_capital(mock) && !one || one && dotted(mock) {
                 continue;
             }
             let gap_to = |at: &Range<usize>| near.iter().map(|n| gap(n, at)).min().unwrap_or(usize::MAX);
@@ -1327,7 +1376,11 @@ impl<'a> Search<'a> {
                 costs[id].get_or_insert_with(|| self.unlikeness(mock, &self.text[self.words[n].clone()], given, own));
             cost.map(|c| (n, c))
         };
-        self.names.iter().filter_map(cost).collect()
+        let sure = |(n, _): &(usize, usize)| {
+            let found = &self.text[self.words[*n].clone()];
+            !self.strict || self.written(mock, found, given) || same_stem(mock, found, given)
+        };
+        self.names.iter().filter_map(cost).filter(sure).collect()
     }
 
     /// How far a word of the translation is from a word of a mock; nothing when it is another word.
@@ -1335,8 +1388,7 @@ impl<'a> Search<'a> {
         if mock.to_lowercase() == found.to_lowercase() {
             return is_capital(found).then_some(0);
         }
-        let belarusian = (self.from, self.to) == (Lang::Ru, Lang::Be);
-        let written = sound::written(mock, found, given) || belarusian && belarus::written(mock, found, given);
+        let written = self.written(mock, found, given);
         if !written && !same_word(mock, found, given) {
             return None;
         }
@@ -1365,6 +1417,11 @@ impl<'a> Search<'a> {
             return None;
         }
         Some(1 + far + 3 * distance(&ours, &theirs))
+    }
+
+    fn written(&self, mock: &str, found: &str, given: bool) -> bool {
+        let belarusian = (self.from, self.to) == (Lang::Ru, Lang::Be);
+        sound::written(mock, found, given) || belarusian && belarus::written(mock, found, given)
     }
 
     /// Initials of the same number of letters right before or after a surname.
@@ -1680,6 +1737,19 @@ fn like_number(found: &str, mock: &str, original: &str) -> String {
 
 /// Whether this is one name in different cases and alphabets.
 fn same_word(mock: &str, found: &str, given: bool) -> bool {
+    if same_stem(mock, found, given) {
+        return true;
+    }
+    if !found.chars().next().is_some_and(char::is_uppercase) {
+        return false;
+    }
+    let stem = if mock.chars().any(is_cyrillic) { split(mock, given).1 } else { mock.to_lowercase() };
+    let (a, b) = (skeleton(&stem), skeleton(found));
+    a.chars().count() >= 4 && distance(&a, &b) <= 1 && a.chars().next() == b.chars().next()
+}
+
+/// The same name in another form or spelling. «Мешкає» is not «Москаль», although only one consonant differs.
+fn same_stem(mock: &str, found: &str, given: bool) -> bool {
     if !found.chars().next().is_some_and(char::is_uppercase) || found.chars().count() < 2 {
         return false;
     }
@@ -1718,7 +1788,6 @@ fn same_word(mock: &str, found: &str, given: bool) -> bool {
     let extra = b.chars().count().saturating_sub(a.chars().count());
     // Italian and English write «Лазарь» as Lazzaro and «Нестор» as Nestore: the skeleton is the same.
     b.starts_with(&a) && extra <= if size < 5 { 1 } else { 2 }
-        || a.chars().count() >= 4 && distance(&a, &b) <= 1 && a.chars().next() == b.chars().next()
 }
 
 /// The real name in the case in which the translator put the mock.
@@ -2039,24 +2108,32 @@ pub(crate) fn restore_with(
             (false, false) => 7,
         };
         let own = |t: &usize| place.get(&r.paragraph).is_some_and(|list| list.contains(t));
-        if !around
-            .into_iter()
-            .take(reach)
-            .filter(|t| !same[*t] || own(t))
-            .any(|t| searches[t].put_whole(r, spelling, i, t, &mut placed))
-        {
+        if !around.into_iter().take(reach).filter(|t| !same[*t] || own(t)).any(|t| {
+            searches[t].strict = !own(&t);
+            let done = searches[t].put_whole(r, spelling, i, t, &mut placed);
+            searches[t].strict = false;
+            done
+        }) {
             missing.push(i);
         }
     }
     // The translator may repeat a name or a number. The same mock always means the same original.
     let mut repeated = BTreeSet::new();
+    let mut doubtful: Vec<(usize, Range<usize>)> = Vec::new();
     for (i, r) in source.replacements.iter().enumerate().filter(|(_, r)| is_unique(r)) {
         tell(20 + 35 * i / all);
         if repeated.insert((r.kind, r.original.as_str())) {
             let spelling = spelled.get(&(r.kind, r.original.as_str())).copied();
             for (t, s) in searches.iter_mut().enumerate().filter(|(t, _)| !same[*t]) {
                 // Every success takes a place of the text, so this ends.
+                s.strict = true;
                 while s.put_whole(r, spelling, i, t, &mut placed) {}
+                s.strict = false;
+                // A word that is only similar is not changed, and the person hears of it.
+                let before = s.edits.len();
+                if s.apply(r, spelling) {
+                    doubtful.extend(s.edits.drain(before..).map(|(at, _)| (t, at)));
+                }
             }
         }
     }
@@ -2076,6 +2153,12 @@ pub(crate) fn restore_with(
             continue;
         }
         leftovers.extend(read().flat_map(|s| s.remains(r)));
+    }
+    for (t, at) in doubtful.into_iter().filter(|_| look) {
+        if searches[t].free(&at) {
+            leftovers.retain(|w| *w != searches[t].text[at.clone()]);
+            leftovers.push(searches[t].surroundings(&at));
+        }
     }
     leftovers.sort();
     leftovers.dedup();
@@ -2957,6 +3040,136 @@ mod tests {
                 assert!(r.missing.is_empty(), "{seed} {text}");
             }
         }
+    }
+
+    #[test]
+    fn a_visible_word_like_a_stand_in_stays() {
+        let list =
+            r#"[{"paragraph":1,"range":{"start":15,"end":23},"kind":"Other","original":"АЛМЬ","mock":"МОСКАЛЬ"}]"#;
+        let list: Vec<Replacement> = serde_json::from_str(list).unwrap();
+        let p = plain_package(&["Живёт в г. Минск".to_string(), "Больной АЛМЬ получил лечение".to_string()]);
+        let ps = p.paragraphs().unwrap();
+        let source = Source { package: &p, paragraphs: &ps, replacements: &list, lang: Lang::Ru };
+        let restored = |first: &str| {
+            let sent = plain_package(&[first.to_string(), "Хворий МОСКАЛЬ отримав лікування".to_string()]);
+            restore(&source, &sent, Lang::Uk, &[]).unwrap()
+        };
+        let r = restored("Мешкає в г. Минск");
+        assert_eq!(texts(&r.file), ["Мешкає в г. Минск", "Хворий АЛМЬ отримав лікування"]);
+        assert!(r.missing.is_empty() && r.leftovers == ["Мешкає в г. Минск"], "{:?}", r.leftovers);
+        // A repeat of the stand-in in another form is still found.
+        let r = restored("Москаля в г. Минск");
+        assert!(!texts(&r.file)[0].contains("Москал"), "{:?}", texts(&r.file));
+        assert!(r.leftovers.is_empty(), "{:?}", r.leftovers);
+    }
+
+    #[test]
+    fn a_letter_that_is_also_a_label_comes_back() {
+        let lines = [
+            "Больной [[Other|Рогаль Р]] поступил в отделение и получил лечение, г. Минск, д. 5, в палату м",
+            "Больной [[Person|Льтбф Р]] поступил в отделение и получил лечение, г. Минск, д. 5, в палату м",
+        ];
+        for line in lines {
+            let (p, ps, all) = marked(&[line]);
+            for seed in 0..50 {
+                let h = hide(&p, &ps, &all, seed).unwrap();
+                let uk = |t: &str| t.replace("Больной", "Хворий").replace("поступил в отделение", "надійшов");
+                for (to, sent) in
+                    [(Lang::Uk, uk(&texts(&h.file)[0])), (Lang::En, to_latin(&uk(&texts(&h.file)[0]), Lang::Ru))]
+                {
+                    let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang: h.lang };
+                    let list = spellings(&h.replacements, h.lang, to, &mut NoPhrases);
+                    let r = restore(&source, &plain_package(std::slice::from_ref(&sent)), to, &list).unwrap();
+                    let want = if to == Lang::En { to_latin(&uk(&ps[0].text), Lang::Ru) } else { uk(&ps[0].text) };
+                    // The table respells the name, the labels are those of the translator.
+                    let plain = |t: &str| t.replace(['і', 'ы'], "и");
+                    assert_eq!(plain(&texts(&r.file)[0]), plain(&want), "{seed} {sent}");
+                    assert!(r.missing.is_empty(), "{seed} {sent}");
+                }
+            }
+        }
+    }
+
+    /// What 0.4.4 has saved: the list of replacements and the table of spellings, as they lie in a case.
+    #[test]
+    fn a_case_saved_by_an_earlier_version_comes_back() {
+        let list = r#"[{"paragraph":0,"range":{"start":15,"end":32},"kind":"Other","original":"Льтбф-с. Р","mock":"Панасюк-с. Д"}]"#;
+        let list: Vec<Replacement> = serde_json::from_str(list).unwrap();
+        let table = r#"[{"kind":"Other","original":"Льтбф-с. Р","text":"Ltbf-s. R","check":true}]"#;
+        let table: Vec<Spelling> = serde_json::from_str(table).unwrap();
+        let p = plain_package(&["Больной Льтбф-с. Р получил лечение".to_string()]);
+        let ps = p.paragraphs().unwrap();
+        assert_eq!(&ps[0].text[list[0].range.clone()], list[0].original);
+        let source = Source { package: &p, paragraphs: &ps, replacements: &list, lang: Lang::Ru };
+        let sent = plain_package(&["The patient Panasiuk-s. D received treatment".to_string()]);
+        let r = restore(&source, &sent, Lang::En, &table).unwrap();
+        assert_eq!(texts(&r.file)[0], "The patient Ltbf-s. R received treatment");
+        assert!(r.missing.is_empty());
+    }
+
+    /// Values marked by hand, of words, letters and numbers in any order. If a piece of the stand-in is still in the
+    /// text, the value is in the list for the person; it does not matter why it stayed.
+    #[test]
+    fn an_invented_piece_that_stays_is_always_reported() {
+        let letters: Vec<char> = "абвгдезиклмнопрстух".chars().collect();
+        let (mut silent, mut told, mut all_values) = (vec![], 0, 0);
+        for document in 0..60_u64 {
+            let mut state = document + 1;
+            let mut dice = |n: usize| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) as usize % n
+            };
+            let mut value = || {
+                let parts = (0..2 + dice(3)).map(|_| {
+                    let word: String = (0..[1, 1, 5, 7][dice(4)]).map(|_| letters[dice(letters.len())]).collect();
+                    match dice(5) {
+                        0 => word,
+                        1 => (10 + dice(9_000)).to_string(),
+                        2 => word.to_uppercase(),
+                        _ => like_case("Аа", &word),
+                    }
+                });
+                parts.collect::<Vec<_>>().join([" ", ", ", "-"][document as usize % 3])
+            };
+            let lines: Vec<String> =
+                (0..6).map(|i| format!("Больной [[{}|{}]] получил", ["Other", "Person"][i % 2], value())).collect();
+            let (p, ps, all) = marked(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+            let h = hide(&p, &ps, &all, document).unwrap();
+            if !h.leaks.is_empty() {
+                continue;
+            }
+            let sent: Vec<String> = texts(&h.file)
+                .iter()
+                .map(|t| to_latin(&t.replace("Больной", "Patient").replace("получил", "received"), Lang::Ru))
+                .collect();
+            let (_, r) = returned(&p, &ps, &h, &sent);
+            let back = texts(&r.file);
+            let pieces = |t: &str| -> Vec<String> {
+                t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+            };
+            for (i, x) in h.replacements.iter().enumerate() {
+                all_values += 1;
+                if r.missing.contains(&i) || r.guessed.contains(&i) || r.real.contains(&i) {
+                    told += 1;
+                    continue;
+                }
+                let (got, mock) = (pieces(&back[x.paragraph]), pieces(&to_latin(&x.mock, Lang::Ru)));
+                let own = pieces(&to_latin(&x.original, Lang::Ru));
+                let one = h.replacements.iter().filter(|y| y.paragraph == x.paragraph).count() == 1;
+                if let Some(left) = mock.iter().find(|w| one && got.contains(w) && !own.contains(w)) {
+                    silent.push(format!(
+                        "{document}: «{left}» of {:?} for {:?} in {:?}, warned: {}",
+                        x.mock,
+                        x.original,
+                        back[x.paragraph],
+                        h.unsure.contains(&x.paragraph)
+                    ));
+                }
+            }
+        }
+        assert!(silent.is_empty(), "{} of {all_values}\n{}", silent.len(), silent[..silent.len().min(9)].join("\n"));
+        assert!(told * 10 < all_values, "{told} of {all_values} are reported");
+        println!("{all_values} values, {told} reported");
     }
 
     /// Whatever the translator does with a line, a value is either in the text or in the list for the person.

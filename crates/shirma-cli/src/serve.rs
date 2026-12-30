@@ -80,6 +80,7 @@ fn answer(mut stream: TcpStream, desk: &Desk, ui: &Path, home: &Path, host: &str
         "/update_check" => Ok(Value::Null),
         // Instead of a file dialog: the path is in the file "pick".
         "/pick" => Ok(std::fs::read_to_string(home.join("pick")).map_or(Value::Null, |p| json!(p.trim()))),
+        "/word_there" => Ok(json!("word")),
         "/reveal" | "/open_file" => Ok(Value::Null),
         _ => return reply(&mut stream, 404, "text/plain", b""),
     };
