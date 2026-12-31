@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-app"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "serde_json",
  "shirma-core",
@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-cli"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-core"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.4",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "shirma-update"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",

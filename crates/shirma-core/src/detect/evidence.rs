@@ -360,7 +360,10 @@ impl<'a> Look<'a> {
             let start = line.as_ptr() as usize - self.text.as_ptr() as usize + line.len() - line.trim_start().len();
             let list = self.run(start, 3);
             let (Some(first), Some(last)) = (list.first(), list.last()) else { continue };
-            let number = self.text[last.end..start + line.trim_start().len()].trim();
+            // An empty line has no words of its own: those that were found stand after it.
+            let Some(number) = self.text.get(last.end..start + line.trim_start().len()).map(str::trim) else {
+                continue;
+            };
             let phone = number.contains([' ', '\u{a0}', '-', '–']) && rules::is_town_phone(number);
             let word = self.text[first.clone()].to_lowercase();
             if first.start == start && phone && !SERVICES.contains(&format!(" {word} ")) && self.fit(first) == Fit::Good
@@ -761,8 +764,8 @@ mod tests {
             "жены В. Липень 12 марта 2024 г. № 27/б",
         ];
         for sign in [
-            '\u{2010}', '\u{2011}', '–', '—', '\u{a0}', '\u{202f}', '\u{200b}', '\u{ad}', '…', '№', '’', '\u{301}',
-            '𝐀', '😀',
+            "\u{2010}", "\u{2011}", "–", "—", "\u{a0}", "\u{202f}", "\u{200b}", "\u{ad}", "…", "№", "’", "\u{301}",
+            "𝐀", "😀", "\n", "\n\n", "\n \n", "\t", "\t\n",
         ] {
             let spoiled = |line: &str| {
                 let places = line.char_indices().map(|(i, _)| i).chain([line.len()]);
@@ -771,6 +774,16 @@ mod tests {
             let all: Vec<String> = lines.iter().flat_map(|l| spoiled(l)).collect();
             let all: Vec<&str> = all.iter().map(String::as_str).collect();
             assert_eq!(shown(&all).len(), all.len(), "{sign:?}");
+        }
+    }
+
+    /// Breaks inside a paragraph: a line or a page may begin with one, and two may follow each other.
+    #[test]
+    fn a_paragraph_may_begin_with_a_break_or_hold_an_empty_line() {
+        for text in
+            ["\nБухгалтер Ковалевич", "Договор\n\nКовалевич 17 203-45-67", "\n\nРогаль", "\n \n\tСтороны", "Да\n\n"]
+        {
+            assert_eq!(shown(&[text]).len(), 1, "{text:?}");
         }
     }
 
