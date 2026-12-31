@@ -7,7 +7,7 @@ The content of documents and the "mock → original" table.
 | Threat | Measure |
 |---|---|
 | Missed data goes to the cloud | Three search layers, human review with every doubt answered, a check before saving that shows the exact words left visible |
-| Data in invisible parts of the file | Search in all text parts, cleaning of properties and attributes, removal of unknown parts, picture replacement |
+| Data in invisible parts of the file | Search in all text parts, cleaning of properties and attributes, removal of unknown parts, picture replacement, removal of SVG copies of pictures (`svgBlip`) and of packed copies of shapes (`o:gfxdata`) |
 | A person can be recognised from the meaning of the text | The program does not solve this and does not warn about it yet |
 | Someone else's access to cases on disk | XChaCha20-Poly1305 encryption, key protected by DPAPI on Windows; on Linux a plain file with mode 0600: any program of the same user can read it. A system key store is an [open question](13-open-questions.md) |
 | Old cases pile up | A "Delete" button for each document. Page pictures of finished cases are removed after 30 days, more when the total passes 1 GiB, see [Architecture](03-architecture.md#steps-and-checks). The replacement table of a finished case stays until "Delete" |

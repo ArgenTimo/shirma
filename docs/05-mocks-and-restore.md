@@ -95,6 +95,16 @@ The finished document is the original with other text in it. Styles, tables, pic
 - **Only in the original, or returned in the old language:** the original text stays and is in the list `untranslated`. Old and new language can be told apart only when their alphabets differ.
 - **Too little in common** (half of the translation or four fifths of the original have no pair): the data is restored directly in the file received, with its own formatting, and the program says so. The grey dots in it become the original pictures again.
 
+### Text boxes
+
+Scripts of AIs do not see text boxes. In the file for the translator their paragraphs stand on the page, right after the paragraph that holds the box, in the order in which the program counts paragraphs, so every number stays (`sanitize::lift`). The empty shapes are left out; a picture grouped with a box stays, grey. The finished document has the boxes, because it is made from the original.
+
+- **A mark for every paragraph:** a hidden bookmark `_Box12` with the number of the paragraph. `align.rs` uses it as a hint, so a caption that was moved finds its box. A number or a name in the text says more than the mark. A file made anew has no marks; then order, numbers, names and length decide, as everywhere. Two captions of plain words that changed places in such a file cannot be told apart.
+- **Joined captions** are always cut, as the text of different cells is. The cut may be wrong when nothing shows the border.
+- **A new caption** is put on the page beside the paragraph that holds the box, not into the box, where it would be cut off, and is in the list `added`.
+- **A drawing written twice** (`mc:Fallback` for old versions of Word) is sent once; both copies get the translation. An empty line of the least height keeps the number of the copy.
+- A box deleted with tracked changes, or one that cannot be taken out without changing the numbers of paragraphs, stays where it is. Its data is hidden all the same.
+
 ### Formatting inside a paragraph
 
 Formatting follows the words, not their position. For every stretch between tabs, in this order:

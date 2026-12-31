@@ -7,6 +7,7 @@ pub mod ask;
 mod evidence;
 mod judge;
 mod labels;
+mod role;
 
 use crate::comb::View;
 use crate::docx::Paragraph;
@@ -79,6 +80,8 @@ struct Heard {
     quotes: BTreeMap<String, Kind>,
     /// Maybe names, maybe ordinary words: a person decides.
     soft: BTreeSet<String>,
+    /// Firms only by the word of the model. Their other forms are asked about too.
+    bare: BTreeSet<String>,
     /// Names that are not on the page in this form: the model distorted them.
     distorted: Vec<(Range<usize>, String)>,
 }
@@ -142,6 +145,9 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
             maybe.push((i, r));
         }
     }
+    for (i, p) in ps.iter().enumerate() {
+        maybe.extend(evidence::surnames_after_role(&p.text).into_iter().map(|r| (i, r)));
+    }
     let mut d = Detection { findings: vec![Vec::new(); ps.len()], ..Default::default() };
     let mut heard = Heard::default();
     // Names found by the rules are recognised in other forms too, and the model is not asked about them.
@@ -185,6 +191,12 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
     // Lower-case spellings and firm names that may be ordinary words: a person decides.
     for (i, p) in ps.iter().enumerate() {
         let mut found = sure[i].clone();
+        // After the model, so that it is asked the same as before.
+        for range in evidence::after_role(&p.text, |w| is_known_word(w) || lower.has(w)) {
+            if !found.iter().any(|f| f.kind.hidden_by_default() && overlaps(&f.range, &range)) {
+                found.push(Finding::new(range, Kind::Person));
+            }
+        }
         for (q, kind) in &heard.quotes {
             found.extend(locate(&p.text, q).into_iter().map(|range| Finding::new(range, *kind)));
         }
@@ -290,6 +302,7 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
     let labels = Labels::new(ps);
     maybe.extend(lone_capitals(ps, &d.findings, &lower, &labels));
     maybe.extend(lone_latin(ps, &d.findings, &lower, &labels));
+    maybe.extend(role::surnames(ps, &labels));
     d.doubts = doubts(ps, &d.findings, &lower, &labels);
     for (i, r) in maybe {
         d.ask(i, r);
@@ -319,6 +332,9 @@ fn detect_words(ps: &[Paragraph], finder: &mut dyn Finder, mut progress: impl Fn
             d.ask(i, r);
         }
     }
+    for (i, r) in forms_of(ps, &heard.bare) {
+        d.ask(i, r);
+    }
     d.doubts.sort_by_key(|(i, r)| (*i, r.start));
     // "0,00" gives nobody away, and reports have hundreds of such cells. Marked by hand, it is hidden like the rest.
     for (p, list) in ps.iter().zip(&mut d.findings) {
@@ -339,6 +355,13 @@ fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) 
         let again = crate::hide::exposed(ps, &on, &BTreeSet::new());
         let sure = |(i, r): &(usize, Range<usize>)| {
             let word = &ps[*i].text[r.clone()];
+            let own: Vec<&str> = words(word).into_iter().map(|w| &word[w]).collect();
+            if own.len() > 1 {
+                // The whole name or address in other letters. «its grace may be»: Grace May is not certain there.
+                let small = own.iter().any(|w| w.starts_with(char::is_lowercase) && !crate::mock::keeps(w));
+                let ordinary = own.iter().all(|w| is_ordinary(w) || crate::mock::keeps(w));
+                return word.contains(|c: char| c.is_ascii_digit()) || !small || !ordinary;
+            }
             word.contains(|c: char| c.is_uppercase() || !c.is_alphabetic())
                 // «Липеня» inside a sentence is Mr Липень, though «липень» is a word of the paper.
                 && match (is_common(word), is_cyrillic(word)) {
@@ -352,7 +375,10 @@ fn hide_repeats(ps: &[Paragraph], findings: &mut [Vec<Finding>], lower: &Lower) 
         if again.is_empty() {
             break;
         }
-        let start = |t: &str| t.to_lowercase().chars().take(4).collect::<String>();
+        let start = |t: &str| {
+            let first = words(t).first().map_or(t, |w| &t[w.clone()]);
+            first.to_lowercase().chars().take(4).collect::<String>()
+        };
         let kinds: BTreeMap<String, Kind> = (ps.iter().zip(&on))
             .flat_map(|(p, l)| l.iter().map(|f| (&p.text[f.range.clone()], f.kind)))
             .flat_map(|(t, kind)| words(t).into_iter().map(move |w| (start(&t[w]), kind)))
@@ -690,7 +716,14 @@ impl Heard {
         if !places.is_empty() {
             // At the start of a sentence and in a line of capitals every word has a capital letter.
             let alone = places.iter().all(|(t, r)| starts_sentence(t, r.start) || is_shouting(t));
-            self.accept(judge(kind, q, lower, alone), q);
+            let verdict = match judge(kind, q, lower, alone) {
+                Verdict::Hide(_) if kind == Kind::Org && places.iter().all(|(t, _)| is_bare_word(t, q)) => {
+                    self.bare.insert(q.to_string());
+                    Verdict::Ask(judge::one(0..q.len()))
+                }
+                other => other,
+            };
+            self.accept(verdict, q);
             return true;
         }
         // A name was broken over two lines and the model joined it.
@@ -1235,7 +1268,9 @@ fn ask(finder: &mut dyn Finder, text: &str, splits: u8) -> Result<Vec<(Kind, Str
     }
 }
 
-const ROLES: [&str; 141] = [
+const ROLES: [&str; 143] = [
+    "виробник",
+    "одержувач",
     "бакі",
     "сторони",
     "наймадавец",
@@ -1834,7 +1869,10 @@ fn first_names(text: &str, found: &[Finding], lower: &Lower) -> Vec<Range<usize>
     // "Siobhan" beside a hidden surname too, but English and Italian headings are full of capital letters.
     let named = |w: &Range<usize>| {
         let word = &text[w.clone()];
-        is_name_like(word, lower) && (is_cyrillic(word) || word.chars().count() >= 4 && !word.contains('\''))
+        // «АДВАКАТ РЭУТ»: the role is not a first name.
+        is_name_like(word, lower)
+            && !evidence::is_post(word)
+            && (is_cyrillic(word) || word.chars().count() >= 4 && !word.contains('\''))
     };
     // «Поручитель Цимбалюк»: at the start any word has a capital letter; after a label or with the form of a surname not.
     let ordinary = |w: &Range<usize>| {
@@ -1909,6 +1947,43 @@ fn starts_sentence(text: &str, start: usize) -> bool {
 
 fn is_shouting(text: &str) -> bool {
     !text.chars().any(char::is_lowercase)
+}
+
+/// Some list knows the word as an ordinary one, also if a few people are called so.
+fn is_known_word(word: &str) -> bool {
+    is_common(word)
+        || is_dictionary(word)
+        || is_rubbish(word)
+        || judge::is_quality(word)
+        || judge::is_code(word)
+        || labels::is_known(word)
+        || labels::is_english(word)
+        || labels::is_label_word(word)
+        || labels::is_surname(word)
+}
+
+/// Wherever these words stand in any form: what the check before saving would find if they were hidden. «ГВИНТ» is
+/// a question, so «ГВИНТІВ» may not stay in the open without one.
+fn forms_of(ps: &[Paragraph], asked: &BTreeSet<String>) -> Vec<(usize, Range<usize>)> {
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let place = |p: &Paragraph| {
+        let all = asked.iter().flat_map(|q| locate(&p.text, q)).map(|r| Finding::new(r, Kind::Org));
+        all.collect::<Vec<_>>()
+    };
+    crate::hide::exposed(ps, &ps.iter().map(place).collect::<Vec<_>>(), &BTreeSet::new())
+}
+
+/// «ДЛЯ ГВИНТІВ» on a stamp: the model says "a firm", but nothing else does. One word in a line of capitals, without a
+/// legal form, quotation marks or a name that is known, is a question.
+fn is_bare_word(line: &str, quote: &str) -> bool {
+    is_shouting(line)
+        && matches!(&words(quote)[..], [_])
+        && !quote.contains(|c: char| c.is_ascii_digit())
+        && !line.contains(['«', '»', '"', '“', '”', '„'])
+        && line.lines().all(|l| rules::legal_form(l).is_none())
+        && crate::mock::known_name(quote).is_none()
 }
 
 /// Capitalised words that nobody marked and that look like a name: by their form, two in a row, or after a label. The
@@ -2781,6 +2856,170 @@ mod tests {
     }
 
     #[test]
+    fn one_word_in_capitals_that_only_the_model_calls_a_firm_is_a_question() {
+        let run = |quote, lines: &[&str]| {
+            let ps: Vec<Paragraph> = lines.iter().map(|l| para(l)).collect();
+            let d = detect(&ps, &mut Fake(vec![(Kind::Org, quote)]), |_, _| {});
+            let asked: Vec<String> = d.doubts.iter().map(|(i, r)| ps[*i].text[r.clone()].to_string()).collect();
+            (masked(&ps, &d).join("|"), asked)
+        };
+        assert_eq!(run("ГВИНТІВ", &["* ДЛЯ ГВИНТІВ *"]).1, ["ГВИНТІВ"]);
+        assert_eq!(run("ГВИНТ", &["ГВИНТ\nВІДСУТНІЙ"]).1, ["ГВИНТ"]);
+        // The other forms of the word are asked about too: on the stamp, in a sentence, in the other alphabet.
+        assert_eq!(run("ГВИНТ", &["ГВИНТ\nВІДСУТНІЙ", "* ДЛЯ ГВИНТІВ *"]).1, ["ГВИНТ", "ГВИНТІВ"]);
+        let lines = ["РИБМАШЕКС", "Отримано від Рибмашексу учора", "Paid to Rybmasheks in full"];
+        assert_eq!(run("РИБМАШЕКС", &lines).1, ["РИБМАШЕКС", "Рибмашексу", "Rybmasheks"]);
+        // Whatever else says that it is a firm hides it as before.
+        for (quote, lines) in [
+            ("РИБМАШЕКС", &["ТОВ «РИБМАШЕКС»"][..]),
+            ("РИБМАШЕКС", &["ТОВ РИБМАШЕКС"]),
+            ("DUNWEXA MARLOCK", &["DUNWEXA MARLOCK"]),
+            ("Рибмашекс", &["Отримано від Рибмашекс учора"]),
+        ] {
+            let (shown, asked) = run(quote, lines);
+            assert!(asked.is_empty() && !shown.contains(quote), "{lines:?}: {shown} {asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_in_capitals_after_the_role_of_a_person_is_a_surname() {
+        // What the model calls a firm, and what it does not name at all.
+        let fate = |line: &str, word: &'static str, named: bool| {
+            let ps = [para(line)];
+            let quotes = if named { vec![(Kind::Org, word)] } else { vec![] };
+            let d = detect(&ps, &mut Fake(quotes), |_, _| {});
+            let at = line.rfind(word).unwrap();
+            let f = d.findings[0].iter().find(|f| f.range.contains(&at) && f.kind.hidden_by_default());
+            (f.map(|f| f.kind), d.doubts.iter().any(|(_, r)| r.contains(&at)))
+        };
+        for (line, word) in [
+            ("ПРАДСТАЎНІК АДКАЗЧЫКА: АДВАКАТ РЭУТ, ПАСВЕДЧАННЕ № 1187.", "РЭУТ"),
+            ("СУДДЗЯ РЭУТ", "РЭУТ"),
+            ("ДИРЕКТОР ПОЛОЗ", "ПОЛОЗ"),
+            ("Директор ____________ ПОЛОЗ", "ПОЛОЗ"),
+            ("СУДЬЯ: ЖДАНОВ", "ЖДАНОВ"),
+            ("НОТАРІУС ГОРОБЕЦЬ", "ГОРОБЕЦЬ"),
+            ("СЕКРЕТАР ЗАСІДАННЯ КОВАЛЕНКО", "КОВАЛЕНКО"),
+            ("ЛІКАР ЛИСЕНКО", "ЛИСЕНКО"),
+            ("JUDGE MARLOCK", "MARLOCK"),
+            ("COMPANY SECRETARY DUNWEXA", "DUNWEXA"),
+            ("AVVOCATO BRANDIZZO", "BRANDIZZO"),
+            ("IL NOTAIO VALDORCINI", "VALDORCINI"),
+        ] {
+            for named in [true, false] {
+                assert_eq!(fate(line, word, named), (Some(Kind::Person), false), "{line}, by the model: {named}");
+            }
+        }
+        for (line, word) in [
+            ("СУДЬЯ РЕЕСТРА", "РЕЕСТРА"),
+            ("ДИРЕКТОР ШКОЛЫ", "ШКОЛЫ"),
+            ("ДИРЕКТОР ТЭЦ", "ТЭЦ"),
+            ("РЕКТОР БГУИР", "БГУИР"),
+            ("НОТАРИУС ГОРОДСКОГО ОКРУГА", "ГОРОДСКОГО"),
+            ("НОТАРИУС ГОРОДСКОГО ОКРУГА", "ОКРУГА"),
+            ("ДИРЕКТОР ТИПОГРАФИИ", "ТИПОГРАФИИ"),
+            ("СЕКРЕТАРЬ СУДЬЯ", "СУДЬЯ"),
+            ("ДЫРЭКТАР ДРУКАРНІ", "ДРУКАРНІ"),
+            ("ДИРЕКТОР ЛЕСХОЗ", "ЛЕСХОЗ"),
+            ("ІНЖЫНЕР ТЭХНОЛАГ", "ТЭХНОЛАГ"),
+            ("НАЧАЛЬНИК СКЛАДОВ", "СКЛАДОВ"),
+            ("ДИРЕКТОР УТВЕРЖДЕНО", "УТВЕРЖДЕНО"),
+            ("DIRECTOR GENERAL", "GENERAL"),
+            ("SECRETARY SIGNATURE", "SIGNATURE"),
+            ("NOTARY PUBLIC", "PUBLIC"),
+            ("DIRETTORE SANITARIO", "SANITARIO"),
+        ] {
+            assert_ne!(fate(line, word, false).0, Some(Kind::Person), "{line}");
+            assert_ne!(fate(line, word, true).0, Some(Kind::Person), "{line}, by the model");
+        }
+        // The role stays, and the surname is hidden elsewhere too.
+        let ps = [para("ПРАДСТАЎНІК АДКАЗЧЫКА: АДВАКАТ РЭУТ, ПАСВЕДЧАННЕ № 7."), para("РЭУТ")];
+        let d = detect(&ps, &mut Fake(vec![(Kind::Org, "РЭУТ")]), |_, _| {});
+        assert_eq!(
+            (masked(&ps, &d), d.doubts.len()),
+            (vec!["ПРАДСТАЎНІК АДКАЗЧЫКА: АДВАКАТ #, ПАСВЕДЧАННЕ № #.".into(), "#".into()], 0)
+        );
+        // The name of a firm in quotation marks or with its form is a firm.
+        assert_eq!(fate("ДИРЕКТОР ООО «ПОЛОЗ»", "ПОЛОЗ", true).0, Some(Kind::Org));
+    }
+
+    #[test]
+    fn a_known_surname_after_a_role_is_never_silent() {
+        // The model says nothing. `true`: at least a question.
+        let seen = |line: &str, word: &str| {
+            let ps = [para(line)];
+            let d = detect(&ps, &mut Fake(vec![]), |_, _| {});
+            let at = line.rfind(word).unwrap();
+            let hidden = d.findings[0].iter().any(|f| f.range.contains(&at) && f.kind.hidden_by_default());
+            hidden || d.doubts.iter().any(|(_, r)| r.contains(&at))
+        };
+        let mut silent = Vec::new();
+        for (role, names) in [
+            ("Директор", "Шульга Ким Шмидт Соловей Дуб Черных Толстой Белый Галушка Полоз Воробей Лисовская"),
+            ("Судья:", "Шульга Дуб Ким"),
+            ("Адвоката", "Полоза Шульги Кима Соловья Дуба Черных Белого"),
+            ("Судье", "Шульге Дубу Воробью"),
+            ("Суддзя", "Дуб Галушка Шульга"),
+            ("Нотаріуса", "Довгого Шульги"),
+            ("Judge", "Price Baker"),
+            ("Il giudice", "Conti Longo"),
+            ("Company Secretary", "Bell"),
+        ] {
+            for name in names.split(' ') {
+                let line = format!("{role} {name}");
+                let (upper, big) = (line.to_uppercase(), name.to_uppercase());
+                if !seen(&line, name) {
+                    silent.push(line);
+                }
+                if !seen(&upper, &big) {
+                    silent.push(upper);
+                }
+            }
+        }
+        assert!(silent.is_empty(), "{silent:?}");
+        for line in [
+            "ДИРЕКТОР ШКОЛЫ",
+            "Директор Школы",
+            "НАЧАЛЬНИК ЦЕХА",
+            "ДИРЕКТОР ШАХТЫ",
+            "ВРАЧ ПОЛИКЛИНИКИ",
+            "PROCURATORE SPECIALE",
+            "THE ATTORNEY MAY",
+            "DIRECTOR GENERAL",
+        ] {
+            assert!(!seen(line, line.split(' ').next_back().unwrap()), "{line}");
+        }
+    }
+
+    /// Countries that no list of public names has. The heading of a paper gives nobody away, a birthplace does.
+    #[test]
+    fn a_country_is_hidden_where_it_belongs_to_a_person() {
+        let run = |line: &str, quotes: Vec<(Kind, &'static str)>| {
+            let ps = [para(line)];
+            let d = detect(&ps, &mut Fake(quotes), |_, _| {});
+            (masked(&ps, &d).concat(), d.doubts.len())
+        };
+        assert_eq!(run("GEORGIA · საქართველო", vec![]), ("GEORGIA · საქართველო".into(), 0));
+        for (line, quotes) in [
+            ("Place of birth: Georgia", vec![(Kind::City, "Georgia")]),
+            ("PLACE OF BIRTH: GEORGIA", vec![(Kind::City, "GEORGIA")]),
+            ("Место рождения: Грузия", vec![(Kind::City, "Грузия")]),
+            ("Address: 5 Harbour Street, Batumi, Georgia", vec![(Kind::Address, "5 Harbour Street, Batumi, Georgia")]),
+        ] {
+            let (shown, _) = run(line, quotes);
+            assert!(!shown.to_lowercase().contains("georgia") && !shown.contains("Грузия"), "{shown}");
+        }
+        // The model says nothing: the label asks in capitals.
+        assert_eq!(run("PLACE OF BIRTH: GEORGIA", vec![]).1, 1);
+        assert_eq!(run("МЕСТО РОЖДЕНИЯ: ГРУЗИЯ", vec![]).1, 1);
+        // Public countries stay, as before.
+        assert_eq!(
+            run("Место рождения: Беларусь", vec![(Kind::City, "Беларусь")]),
+            ("Место рождения: Беларусь".into(), 0)
+        );
+    }
+
+    #[test]
     fn a_part_of_a_hidden_number_is_hidden_behind_a_label_and_asked_about_elsewhere() {
         let first = "Свидетельство ББ № 0417-бис";
         let (shown, asked) = looked(&[para(first), para("запись номер 0417 в книге")]);
@@ -2788,6 +3027,11 @@ mod tests {
         assert!(asked.is_empty(), "{asked:?}");
         let (_, asked) = looked(&[para(first), para("по записи 0417 выдано")]);
         assert_eq!(asked, ["0417"]);
+        // A certificate: the number of the form, and the same digits alone in cells and boxes for one group each.
+        let form = "Серия ББ № 0417-бис · бланк строгой отчётности · подделка бланка бессмысленна";
+        let (shown, asked) =
+            looked(&cells(&[form, "3000 | М2 | БИС | 0417 | 8438 | 50 | 0000", "Инв. № дубл. | 0417 | Взам. инв. №"]));
+        assert_eq!(asked, ["0417", "0417"], "{shown}");
         for text in ["тираж 0417 экз.", "стр. 417", "в 2019 году", "1 0417", "0417-88"] {
             let (_, asked) = looked(&[para(first), para("Договор № 2019-А"), para(text)]);
             assert!(asked.is_empty(), "{text}: {asked:?}");

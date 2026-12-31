@@ -133,6 +133,10 @@ textarea{width:100%;height:46vh;padding:14px;border:1px solid #8c9199;border-rad
 .count{white-space:nowrap;text-align:center;min-width:150px}.count span{display:block;font-size:14px;font-weight:400;color:var(--main);line-height:1.1}
 .compare section{display:flex;flex-direction:column;min-height:0;min-width:0}.compare section h2{margin:0 0 2px;font-size:14px;line-height:18px}
 .tools{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:6px 16px;min-height:46px;margin:0 0 4px;padding:2px 8px;background:var(--paper);border:1px solid var(--line);border-radius:8px}
+/* Room at the end of a short page, so that it can stay in its place when the bar above it grows. */
+.view::after{content:"";display:block;height:var(--more,0)}
+/* Lies over the page, so that nothing moves under the pointer when a stamp is chosen. */
+.tools{position:relative}.under-stamp{position:absolute;top:calc(100% + 3px);left:0;right:0;z-index:5;margin:0;padding:8px 12px;background:#fff6e0;border:1px solid #e2c27d;border-radius:8px;font-size:16px;line-height:1.3;pointer-events:none}
 .tools .row{gap:6px}.tools button{padding:7px 12px;font-size:16px;white-space:nowrap}.tools .soft{line-height:1.25}.tools .row+.row{flex-wrap:nowrap}.tools [aria-pressed=true]{background:var(--main);color:#fff}
 .forms{display:flex;gap:6px;flex:1;min-width:0;justify-content:center}.forms button{display:block;text-align:left;padding:3px 12px;border:2px solid var(--line);border-radius:8px;background:var(--paper);font-size:15px;line-height:1.2;white-space:nowrap}
 .forms span{display:block;font-size:13px;line-height:1.2}.forms [aria-checked=true]{border-color:var(--main);box-shadow:inset 5px 0 var(--main)}

@@ -446,7 +446,9 @@ fn own_numbers(hidden: &[(usize, &Replacement)], all: &[Replacement], flow: &mut
     let mut free: Vec<usize> = hidden.iter().map(|(i, _)| *i).collect();
     flow.spots.sort_by_key(|(r, _)| r.start);
     for (_, i) in &mut flow.spots {
-        let same = |j: &usize| all[*j].kind == all[*i].kind && all[*j].original == all[*i].original;
+        // An edit without a number belongs to no value.
+        let Some(r) = all.get(*i) else { continue };
+        let same = |j: &usize| all[*j].kind == r.kind && all[*j].original == r.original;
         let own = free.iter().position(|j| j == i).or_else(|| free.iter().position(same));
         if let Some(n) = own {
             *i = free.remove(n);

@@ -2,7 +2,7 @@
 //!
 //! Only fonts that come with Windows or Office are named: with any other name Word would pick a substitute itself.
 
-use crate::widths::WIDTHS;
+use crate::widths::{TIMES_ITALIC, WIDTHS};
 
 pub(crate) struct Face {
     pub name: &'static str,
@@ -119,6 +119,17 @@ pub(crate) fn width(name: &str, bold: bool, ch: char) -> Option<f32> {
     };
     let own = WIDTHS.iter().find(|w| w.0 == name)?;
     Some(f32::from(own.1[usize::from(bold)][place]) / 1000.0).filter(|w| *w > 0.0)
+}
+
+/// The same for slanted letters too.
+pub(crate) fn width_of(name: &str, [bold, italic]: [bool; 2], ch: char) -> Option<f32> {
+    let upright = width(name, bold, ch)?;
+    if !italic || name != "Times New Roman" {
+        return Some(upright);
+    }
+    let code = ch as usize;
+    let place = if code < 0x7F { code - 0x21 } else { code - 0x410 + 94 };
+    Some(f32::from(TIMES_ITALIC[usize::from(bold)][place]) / 1000.0).filter(|w| *w > 0.0)
 }
 
 /// Signs of the picture fonts: files keep them under codes that mean nothing outside the font.

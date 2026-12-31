@@ -3,7 +3,7 @@
 //! A row that was recognised stays whole: rows are put next to each other or one under another, their letters are never
 //! mixed. Every paragraph knows where its first line must stand, so a mistake of one line does not push the next.
 
-use crate::blocks::{Align, Block, Cell, Color, Edge, Para, Picture, Pitch, Run, Style, Tab, Table};
+use crate::blocks::{self, Align, Block, Cell, Color, Edge, Format, Para, Picture, Pitch, Run, Style, Tab, Table};
 use crate::ocr::CLEAR;
 use crate::pdf::Rect;
 use std::sync::OnceLock;
@@ -34,6 +34,8 @@ pub(crate) struct Row {
     /// Letters in it are uncertain or missing. The average of a page does not show one wrong digit, so the paragraph
     /// made of the row is shown to a person.
     pub doubt: bool,
+    /// What stays a picture at the height of the row, left and right: see `keep_room`.
+    pub written: Vec<(f32, f32)>,
 }
 
 /// A rule: thickness is zero in one direction.
@@ -228,6 +230,7 @@ pub(crate) fn for_text(seen: &Seen) -> Option<Seen> {
                 left = right + step;
             }
             let row = Row {
+                written: vec![],
                 words,
                 base: at.bottom - 0.25 * high,
                 size: (0.8 * high).clamp(7.0, 20.0),
@@ -379,8 +382,8 @@ pub(crate) fn spread(seen: &Seen) -> Option<(Vec<Block>, [f32; 4])> {
             ..*seen
         }
     };
-    let above = page(part(&|_, y| y < top)).0;
-    let below = page(part(&|_, y| y > bottom)).0;
+    let above = page(part(&|_, y| y < top), &|_| None).0;
+    let below = page(part(&|_, y| y > bottom), &|_| None).0;
     // Each half is a sheet of its own, so that a line in its middle is seen to be centred.
     let half = |right: bool| {
         let mut own = part(&|px, y| (px > x) == right && y >= top && y <= bottom);
@@ -394,7 +397,7 @@ pub(crate) fn spread(seen: &Seen) -> Option<(Vec<Block>, [f32; 4])> {
             .iter_mut()
             .for_each(|r| (r.left, r.right) = ((r.left - shift).max(0.0), (r.right - shift).min(own.width)));
         own.grids.iter_mut().for_each(|g| g.shift(-shift));
-        let mut blocks = page(own).0;
+        let mut blocks = page(own, &|_| None).0;
         moved(&mut blocks, shift, 0.0);
         Cell { span: 1, blocks, ..Cell::default() }
     };
@@ -405,7 +408,7 @@ pub(crate) fn spread(seen: &Seen) -> Option<(Vec<Block>, [f32; 4])> {
         ..Table::default()
     };
     // Pictures and margins are those of the whole sheet.
-    let (all, margins) = page(seen.clone());
+    let (all, margins) = page(seen.clone(), &|_| None);
     let mut out: Vec<Block> = all.into_iter().filter(|b| matches!(b, Block::Picture(_))).collect();
     out.extend(above);
     out.push(Block::Table(table));
@@ -413,8 +416,14 @@ pub(crate) fn spread(seen: &Seen) -> Option<(Vec<Block>, [f32; 4])> {
     Some((out, margins))
 }
 
+/// Cuts a part out of the sheet as it is, letters that were read included.
+pub(crate) type Sheet<'a> = &'a dyn Fn(&Rect) -> Option<Picture>;
+
 const SERIF: &str = "Times New Roman";
 const CLEAN: &str = "Arial";
+/// The letters of a typewriter: each takes 0.6 of the size.
+const TYPED: &str = "Courier New";
+const TYPED_WIDTH: f32 = 0.6;
 /// Where the letters stand in a line of an exact height, as Word does it.
 const FOOT: f32 = 0.8;
 
@@ -449,6 +458,10 @@ struct Look {
     italic: bool,
     /// Without serifs.
     clean: bool,
+    /// Typed: every letter takes the same place.
+    typed: bool,
+    /// Added after every letter.
+    spacing: f32,
     color: Option<Color>,
 }
 
@@ -464,6 +477,9 @@ fn face(bold: bool, italic: bool, clean: bool) -> usize {
 
 impl Look {
     fn width(&self, text: &str) -> f32 {
+        if self.typed {
+            return text.chars().count() as f32 * TYPED_WIDTH * self.size;
+        }
         let face = face(self.bold, self.italic, self.clean);
         text.chars().map(|c| shape(c)[face]).sum::<f32>() * self.size / 1000.0
     }
@@ -485,6 +501,8 @@ struct Line {
     size: f32,
     /// Rules of a form that belong to this line.
     fields: Vec<(f32, f32)>,
+    /// Handwriting or an unread word that belongs to this line and stays a picture.
+    written: Vec<(f32, f32)>,
     doubt: bool,
 }
 
@@ -513,7 +531,7 @@ impl Line {
         self.gaps().any(|g| self.wide(g))
     }
     fn plain(&self) -> bool {
-        self.fields.is_empty() && !self.split() && !self.pieces.is_empty()
+        self.fields.is_empty() && self.written.is_empty() && !self.split() && !self.pieces.is_empty()
     }
 }
 
@@ -628,7 +646,11 @@ fn looks(rows: &[Row]) -> Vec<Vec<Look>> {
             own[i..].fill(d < 0.0);
         }
         let size = if all { heavy } else { plain };
-        out.push(own.into_iter().map(|bold| Look { size, bold, italic: r.italic, clean, color: r.color }).collect());
+        out.push(
+            own.into_iter()
+                .map(|bold| Look { size, bold, italic: r.italic, clean, color: r.color, ..Look::default() })
+                .collect(),
+        );
     }
     even(rows, &mut out);
     out
@@ -772,6 +794,892 @@ fn even(rows: &[Row], looks: &mut [Vec<Look>]) {
     }
 }
 
+// ----------------------------------------------------------------- typewriter
+
+/// Pages from a typewriter or a matrix printer: every sign takes the same place, and tables are typed with `+---+` and
+/// `|`. The reader hardly knows these signs: most of them come as pictures, some as other letters. So the table is
+/// found by places: dashes in a row, crosses one under another, strokes between them.
+mod typed {
+    use super::{Format, Grid, Look, Picture, Rect, Row, Rule, Seen, Sheet, TYPED_WIDTH, Word, median};
+    use crate::blocks::Place as Spread;
+    use image::{ImageEncoder, RgbaImage};
+
+    fn count(w: &Word) -> f32 {
+        w.text.chars().count() as f32
+    }
+
+    fn middle(w: &Word) -> f32 {
+        w.left.midpoint(w.right)
+    }
+
+    /// Where the middle of the letters of a row is.
+    fn level(r: &Row, pace: f32) -> f32 {
+        r.base - 0.45 * pace
+    }
+
+    /// Whether the word is as wide as so many typed letters.
+    fn fits(w: &Word, pace: f32) -> bool {
+        count(w) < 2.0 || (w.right - w.left - (count(w) - 0.2) * pace).abs() < 0.5 * pace
+    }
+
+    /// The step of the letters when all of them are equally wide, and whether there is enough text to be sure.
+    fn pace(rows: &[Row]) -> Option<(f32, bool)> {
+        let own = |w: &Word| (w.right - w.left) / (count(w) - 0.2);
+        // Digits are equally wide in every font.
+        let alphabetic = |w: &Word| w.text.chars().filter(|c| c.is_alphabetic()).count() as f32 * 2.0 > count(w);
+        let long = || rows.iter().flat_map(|r| &r.words).filter(|w| count(w) >= 5.0 && alphabetic(w));
+        let rough = median(long().map(|w| (own(w), 1.0)).collect())?;
+        if long().count() < 4 || !(3.0..12.0).contains(&rough) {
+            return None;
+        }
+        // Words stand in the same steps as their letters.
+        let mut pairs = Vec::new();
+        for w in rows.iter().flat_map(|r| r.words.windows(2)) {
+            let (apart, letters) = (middle(&w[1]) - middle(&w[0]), count(&w[0]) + count(&w[1]));
+            let text = alphabetic(&w[0]) || alphabetic(&w[1]);
+            if text && count(&w[0]) > 1.0 && count(&w[1]) > 1.0 && apart < (letters / 2.0 + 4.0) * rough {
+                pairs.push((apart, letters / 2.0));
+            }
+        }
+        if pairs.len() < 4 {
+            return None;
+        }
+        let off = |pace: f32| {
+            let one = |p: &(f32, f32)| (p.0 / pace - p.1 - (p.0 / pace - p.1).round()).abs();
+            median(pairs.iter().map(|p| (one(p), 1.0)).collect()).unwrap_or(1.0)
+        };
+        let tries = (-25..=25).map(|i| rough * (1.0 + 0.002 * i as f32));
+        let (error, pace) = tries.map(|p| (off(p), p)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let uneven = median(long().map(|w| ((own(w) / pace - 1.0).abs(), 1.0)).collect())?;
+        // The same words again prove nothing.
+        let different = long().map(|w| &w.text).collect::<std::collections::HashSet<_>>().len();
+        let far = long().filter(|w| (own(w) / pace - 1.0).abs() > 0.1).count();
+        (error < 0.09 && uneven < 0.03 && far * 8 < long().count()).then_some((pace, different >= 12))
+    }
+
+    /// Puts typed rows in order and finds typed tables. Returns the step of the letters of a typed page.
+    pub(super) fn page(seen: &mut Seen, sheet: Sheet) -> Option<f32> {
+        let (pace, sure) = pace(&seen.rows)?;
+        let mut sheets: Vec<Option<RgbaImage>> = seen.cuts.iter().map(open).collect();
+        let mut spots = spots(seen, &sheets);
+        let found = tables(seen, &spots, pace);
+        if !sure && found.is_empty() {
+            return None;
+        }
+        for t in &found {
+            t.clean(seen, &mut spots, pace);
+        }
+        let borders = |r: &Row, from: f32, to: f32| {
+            let y = level(r, pace);
+            found.iter().any(|t| t.holds(y) && t.xs.iter().any(|x| *x > from && *x < to))
+        };
+        for r in &mut seen.rows {
+            let y = level(r, pace);
+            for t in found.iter().filter(|t| t.holds(y)) {
+                let borders = t.borders(y);
+                r.words.iter_mut().for_each(|w| trim(w, &borders, pace));
+            }
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        for row in one_row(std::mem::take(&mut seen.rows), pace) {
+            rows.push(respace(row, pace, &mut spots, &borders));
+        }
+        for t in &found {
+            rows = rows.into_iter().flat_map(|r| t.split(r, pace)).collect();
+        }
+        for r in &mut rows {
+            r.words.iter_mut().for_each(mend);
+        }
+        let mut whole = Vec::new();
+        for t in found {
+            let torn = t.torn(&mut rows, &mut spots, pace, sheet, &mut whole);
+            seen.grids.push(t.grid(&rows, &spots, torn, pace));
+        }
+        seen.grids.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        seen.rows = rows;
+        wipe(seen, &mut sheets, &spots);
+        seen.cuts.extend(whole);
+        Some(pace)
+    }
+
+    /// Typed words look alike: one font, one size, and the step of the machine.
+    pub(super) fn looks(rows: &[Row], pace: f32, looks: &mut [Vec<Look>]) {
+        let size = (pace / TYPED_WIDTH * 2.0).round() / 2.0;
+        let long = |r: &Row| r.words.iter().map(count).sum::<f32>();
+        let dense = |r: &Row| r.words.iter().map(|w| w.ink).sum::<f32>() / long(r).max(1.0);
+        let usual = median(rows.iter().map(|r| (dense(r), long(r))).collect()).unwrap_or(0.0);
+        for (r, looks) in rows.iter().zip(looks.iter_mut()) {
+            let good = r.words.iter().filter(|w| fits(w, pace) || spread(w, pace)).map(count).sum::<f32>();
+            if r.italic || good < 0.7 * long(r) {
+                continue;
+            }
+            // A worn ribbon makes one word darker than another; only a whole dark row was struck twice.
+            let bold = long(r) >= 8.0 && dense(r) > 1.4 * usual && looks.iter().all(|l| l.bold);
+            for (w, l) in r.words.iter().zip(looks) {
+                let step = if spread(w, pace) { 2.0 * pace } else { pace };
+                *l = Look {
+                    size,
+                    bold,
+                    typed: true,
+                    spacing: step - TYPED_WIDTH * size,
+                    color: r.color,
+                    ..Look::default()
+                };
+            }
+        }
+        notes(rows, size, looks);
+    }
+
+    /// What was written by hand beside a typed line must not push the line down.
+    fn notes(rows: &[Row], size: f32, looks: &mut [Vec<Look>]) {
+        let typed: Vec<f32> =
+            rows.iter().zip(looks.iter()).filter(|(_, l)| l.iter().any(|l| l.typed)).map(|(r, _)| r.base).collect();
+        for (r, looks) in rows.iter().zip(looks) {
+            if r.italic && typed.iter().any(|b| (b - r.base).abs() < 0.4 * size) {
+                looks.iter_mut().for_each(|l| (l.size, l.bold) = (l.size.min((1.2 * size).round()), false));
+            }
+        }
+    }
+
+    /// A word typed with a blank after every letter.
+    fn spread(w: &Word, pace: f32) -> bool {
+        count(w) >= 4.0 && (w.right - w.left - (2.0 * count(w) - 1.2) * pace).abs() < 0.6 * pace
+    }
+
+    /// The box of a word beside a border often takes in the border: such a word is wider than its letters.
+    fn trim(w: &mut Word, borders: &[f32], pace: f32) {
+        let wide = (count(w) - 0.2) * pace;
+        if w.right - w.left < wide + 0.5 * pace {
+            return;
+        }
+        let near = |x: f32| borders.iter().any(|b| (b - x).abs() < 0.8 * pace);
+        match (near(w.left), near(w.right)) {
+            (true, false) => w.left = w.right - wide,
+            (false, true) => w.right = w.left + wide,
+            _ => {}
+        }
+    }
+
+    /// Pieces of one typed line become one row.
+    fn one_row(mut rows: Vec<Row>, pace: f32) -> Vec<Row> {
+        rows.retain(|r| !r.words.is_empty());
+        rows.sort_by(|a, b| a.words[0].left.total_cmp(&b.words[0].left));
+        let long = |r: &Row| r.words.iter().map(count).sum::<f32>();
+        let mut out: Vec<Row> = Vec::new();
+        for r in rows {
+            let good = |r: &Row| !r.italic && r.words.iter().all(|w| fits(w, pace));
+            let mate = out.iter_mut().filter(|o| {
+                let gap = r.words[0].left - o.words[o.words.len() - 1].right;
+                // One letter does not tell well where its line stands.
+                let reach = if long(&r).min(long(o)) < 3.0 { 0.5 } else { 0.35 };
+                good(o)
+                    && good(&r)
+                    && o.color == r.color
+                    && (o.base - r.base).abs() < reach * pace
+                    && gap > -0.3 * pace
+                    && gap < 4.0 * pace
+            });
+            match mate.min_by(|a, b| (a.base - r.base).abs().total_cmp(&(b.base - r.base).abs())) {
+                Some(o) => {
+                    if long(&r) > long(o) {
+                        (o.base, o.size) = (r.base, r.size);
+                    }
+                    o.soiled |= r.soiled;
+                    o.words.extend(r.words);
+                }
+                None => out.push(r),
+            }
+        }
+        out
+    }
+
+    /// Between typed words there is at least one empty place: «каб .» is one word. A full stop that stands on the line
+    /// in the place after a word, but was left as a picture, comes back. `borders` tells what must stay apart.
+    fn respace(row: Row, pace: f32, spots: &mut [Spot], borders: &impl Fn(&Row, f32, f32) -> bool) -> Row {
+        let long = |good: bool| {
+            let own = row.words.iter().filter(|w| count(w) > 1.0 && fits(w, pace) == good);
+            own.map(count).sum::<f32>()
+        };
+        if row.italic || long(false) > long(true) {
+            return row;
+        }
+        let last = |w: &Word| middle(w) + (count(w) - 1.0) / 2.0 * pace;
+        let first = |w: &Word| middle(w) - (count(w) - 1.0) / 2.0 * pace;
+        let blank = |a: &Word, b: &Word| {
+            if b.text.starts_with('.') && count(b) > 1.0 {
+                // Dust before a word.
+                return 1.0;
+            }
+            // Where a word is measured badly nothing is put together.
+            if !fits(a, pace) || !fits(b, pace) {
+                return 1.0;
+            }
+            ((first(b) - last(a)) / pace).round() - 1.0
+        };
+        let glue = |a: &mut Word, b: Word| {
+            a.text.push_str(&b.text);
+            (a.right, a.ink) = (b.right, a.ink + b.ink);
+        };
+        let mut words: Vec<Word> = Vec::new();
+        for w in row.words.iter().cloned() {
+            match words.last_mut() {
+                Some(l) if blank(l, &w) < 1.0 && !borders(&row, middle(l), middle(&w)) => glue(l, w),
+                _ => words.push(w),
+            }
+        }
+        for i in 0..words.len() {
+            let w = &words[i];
+            if !fits(w, pace) || !w.text.ends_with(char::is_alphanumeric) {
+                continue;
+            }
+            let at = last(w) + pace;
+            let free = words.get(i + 1).is_none_or(|n| fits(n, pace) && blank(w, n) >= 1.0);
+            // A piece of a letter has the rest of the letter beside it.
+            let beside = |s: &Spot| {
+                let (from, to) = (at - 1.5 * pace, at + 1.5 * pace);
+                let level = s.area.bottom > row.base - 1.4 * pace && s.area.top < row.base + 0.4 * pace;
+                !s.sign && level && s.area.right > from && s.area.left < to
+            };
+            if spots.iter().filter(|s| beside(s)).count() != 1 {
+                continue;
+            }
+            let stop = |s: &&mut Spot| {
+                let (wide, high) = (s.area.right - s.area.left, s.area.bottom - s.area.top);
+                !s.sign
+                    && (0.12 * pace..0.5 * pace).contains(&wide)
+                    && (0.6..1.6).contains(&(high / wide))
+                    && (s.area.left.midpoint(s.area.right) - at).abs() < 0.35 * pace
+                    && (s.area.bottom - row.base).abs() < 0.22 * pace
+            };
+            if free && let Some(s) = spots.iter_mut().find(stop) {
+                s.sign = true;
+                words[i].text.push('.');
+                words[i].right = s.area.right;
+            }
+        }
+        // «12.» and «50» have no empty place between them any more.
+        let mut whole: Vec<Word> = Vec::new();
+        for w in words {
+            match whole.last_mut() {
+                Some(l) if l.text.ends_with('.') && blank(l, &w) < 1.0 && !borders(&row, middle(l), middle(&w)) => {
+                    glue(l, w)
+                }
+                _ => whole.push(w),
+            }
+        }
+        // «С П И С О К» is one word: neither a search nor a translator finds it in pieces.
+        let lone = |w: &Word| count(w) == 1.0 && w.text.contains(char::is_alphabetic);
+        let mut words: Vec<Word> = Vec::new();
+        for near in
+            whole.chunk_by(|a, b| lone(a) && lone(b) && blank(a, b) == 1.0 && !borders(&row, middle(a), middle(b)))
+        {
+            let mut one = near[0].clone();
+            if near.len() < 4 {
+                words.extend_from_slice(near);
+                continue;
+            }
+            near[1..].iter().cloned().for_each(|w| glue(&mut one, w));
+            words.push(one);
+        }
+        Row { words, ..row }
+    }
+
+    /// A capital inside a word that looks like its small letter, and a letter of the other alphabet.
+    fn mend(w: &mut Word) {
+        const SAME: &str = "ВЖЗИКМНОПСТФХЧШЭЮЯCOSVWXZ";
+        const TWINS: &str = "АаВЕеКМНОоРрСсТХхуіІAaBEeKMHOoPpCcTXxyiI";
+        let mut all: Vec<char> = w.text.chars().collect();
+        for i in 2..all.len().saturating_sub(1) {
+            let low = all[i - 2..i].iter().all(|c| c.is_lowercase()) && all[i + 1].is_lowercase();
+            if low && SAME.contains(all[i]) {
+                all[i] = all[i].to_lowercase().next().unwrap_or(all[i]);
+            }
+        }
+        let latin = all.iter().filter(|c| c.is_ascii_alphabetic()).count();
+        let other = all.iter().filter(|c| c.is_alphabetic()).count() - latin;
+        let twins: Vec<char> = TWINS.chars().collect();
+        let half = twins.len() / 2;
+        // Only letters: a code may well mix alphabets.
+        if all.len() > 3 && latin.min(other) == 1 && latin + other == all.len() {
+            for c in &mut all {
+                if c.is_ascii_alphabetic() != (latin > other)
+                    && let Some(i) = twins.iter().position(|t| t == c)
+                {
+                    *c = twins[(i + half) % twins.len()];
+                }
+            }
+        }
+        w.text = all.into_iter().collect();
+    }
+
+    // ------------------------------------------------------------- pictures
+
+    /// Connected ink that nobody read: a part of a picture cut out of the sheet.
+    #[derive(Debug)]
+    struct Spot {
+        cut: usize,
+        dots: Vec<(u32, u32)>,
+        area: Rect,
+        /// Belongs to a typed rule or was read after all: it goes from the picture.
+        sign: bool,
+    }
+
+    fn open(cut: &Picture) -> Option<RgbaImage> {
+        (cut.format == Format::Png).then(|| image::load_from_memory(&cut.bytes).ok()).flatten().map(|i| i.into_rgba8())
+    }
+
+    fn spots(seen: &Seen, sheets: &[Option<RgbaImage>]) -> Vec<Spot> {
+        const INK: u8 = 90;
+        let mut out = Vec::new();
+        for (cut, (picture, sheet)) in seen.cuts.iter().zip(sheets).enumerate() {
+            let (Some(sheet), Spread::OnPage { left, top, .. }) = (sheet, picture.place) else { continue };
+            let (w, h) = sheet.dimensions();
+            let scale = picture.width / w.max(1) as f32;
+            let mut free: Vec<bool> = sheet.pixels().map(|p| p[3] >= INK).collect();
+            for start in 0..free.len() {
+                if !std::mem::take(&mut free[start]) {
+                    continue;
+                }
+                let mut dots = vec![(start as u32 % w, start as u32 / w)];
+                let mut next = 0;
+                while next < dots.len() {
+                    let (x, y) = dots[next];
+                    next += 1;
+                    for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                            if std::mem::take(&mut free[(ny * w + nx) as usize]) {
+                                dots.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                let range = |f: fn(&(u32, u32)) -> u32| {
+                    let (a, b) = dots.iter().map(f).fold((u32::MAX, 0), |(a, b), v| (a.min(v), b.max(v)));
+                    (a as f32 * scale, (b + 1) as f32 * scale)
+                };
+                let ((x0, x1), (y0, y1)) = (range(|d| d.0), range(|d| d.1));
+                let area = Rect { left: left + x0, right: left + x1, top: top + y0, bottom: top + y1 };
+                out.push(Spot { cut, dots, area, sign: false });
+            }
+        }
+        out
+    }
+
+    /// Takes the signs out of the pictures; a picture of signs alone goes away.
+    fn wipe(seen: &mut Seen, sheets: &mut [Option<RgbaImage>], spots: &[Spot]) {
+        let mut keep = vec![true; seen.cuts.len()];
+        for (n, cut) in seen.cuts.iter_mut().enumerate() {
+            let own = || spots.iter().filter(move |s| s.cut == n);
+            let (Some(sheet), true) = (&mut sheets[n], own().any(|s| s.sign)) else { continue };
+            let (w, h) = sheet.dimensions();
+            // The pale rim of a sign goes with it, unless it is a rim of something else too.
+            let mut rest = RgbaImage::new(w, h);
+            let near = |d: &(u32, u32)| {
+                let (x, y) = *d;
+                (y.saturating_sub(2)..=(y + 2).min(h - 1))
+                    .flat_map(move |y| (x.saturating_sub(2)..=(x + 2).min(w - 1)).map(move |x| (x, y)))
+            };
+            let (mut from, mut to) = ((w, h), (0, 0));
+            for (x, y) in own().filter(|s| !s.sign).flat_map(|s| &s.dots).flat_map(near) {
+                rest.put_pixel(x, y, *sheet.get_pixel(x, y));
+                (from, to) = ((from.0.min(x), from.1.min(y)), (to.0.max(x + 1), to.1.max(y + 1)));
+            }
+            if to.0 == 0 {
+                keep[n] = false;
+                continue;
+            }
+            let part = image::imageops::crop_imm(&rest, from.0, from.1, to.0 - from.0, to.1 - from.1).to_image();
+            let mut bytes = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            if encoder.write_image(&part, part.width(), part.height(), image::ExtendedColorType::Rgba8).is_err() {
+                continue;
+            }
+            let scale = cut.width / w as f32;
+            if let Spread::OnPage { left, top, .. } = &mut cut.place {
+                *left += from.0 as f32 * scale;
+                *top += from.1 as f32 * scale;
+            }
+            (cut.width, cut.height) = (part.width() as f32 * scale, part.height() as f32 * scale);
+            cut.bytes = bytes;
+        }
+        let mut keep = keep.into_iter();
+        seen.cuts.retain(|_| keep.next().unwrap_or(true));
+    }
+
+    // --------------------------------------------------------------- tables
+
+    /// A piece of a typed rule: how far it goes, its height on the sheet, and the crosses in it.
+    struct Dash {
+        left: f32,
+        right: f32,
+        y: f32,
+        crosses: Vec<f32>,
+    }
+
+    /// A row of dashes.
+    struct Ruler {
+        y: f32,
+        dashes: Vec<Dash>,
+    }
+
+    impl Ruler {
+        fn left(&self) -> f32 {
+            self.dashes.iter().map(|d| d.left).fold(f32::MAX, f32::min)
+        }
+        fn right(&self) -> f32 {
+            self.dashes.iter().map(|d| d.right).fold(0.0, f32::max)
+        }
+        fn crossed(&self, x: f32, pace: f32) -> bool {
+            self.dashes.iter().flat_map(|d| &d.crosses).any(|c| (c - x).abs() < 0.6 * pace)
+        }
+        /// Which part of the way is covered with dashes.
+        fn share(&self, from: f32, to: f32, pace: f32) -> f32 {
+            let steps = ((to - from) / pace).round().max(1.0) as usize;
+            let at = |i: usize| from + (i as f32 + 0.5) * (to - from) / steps as f32;
+            let full = |x: f32| self.dashes.iter().any(|d| d.left - 0.4 * pace < x && d.right + 0.4 * pace > x);
+            (0..steps).filter(|i| full(at(*i))).count() as f32 / steps as f32
+        }
+    }
+
+    /// What a spot is as a part of a typed rule: flat pieces, and narrow high ones where a cross stands.
+    fn dash(s: &Spot, pace: f32, scale: f32) -> Option<Dash> {
+        let (x0, x1) = (s.dots.iter().map(|d| d.0).min()?, s.dots.iter().map(|d| d.0).max()?);
+        if s.area.bottom - s.area.top > 1.6 * pace || s.area.right - s.area.left < 0.25 * pace {
+            return None;
+        }
+        let mut columns = vec![(u32::MAX, 0); (x1 - x0 + 1) as usize];
+        for (x, y) in &s.dots {
+            let c = &mut columns[(x - x0) as usize];
+            *c = (c.0.min(*y), c.1.max(*y + 1));
+        }
+        let (mut crosses, mut flat, mut at) = (Vec::new(), Vec::new(), 0);
+        let tall = |c: &(u32, u32)| (c.1.saturating_sub(c.0)) as f32 * scale > 0.45 * pace;
+        for near in columns.chunk_by(|a, b| tall(a) == tall(b)) {
+            if tall(&near[0]) {
+                if near.len() as f32 * scale > 0.5 * pace {
+                    return None;
+                }
+                crosses.push(s.area.left + (at as f32 + near.len() as f32 / 2.0) * scale);
+            } else {
+                flat.extend(near.iter().map(|c| (c.0 + c.1) as f32 / 2.0));
+            }
+            at += near.len();
+        }
+        // A stroke without arms is a border, not a rule.
+        if flat.len() as f32 * scale < 0.2 * pace {
+            return None;
+        }
+        let top = s.dots.iter().map(|d| d.1).min()? as f32;
+        let y = s.area.top + (flat.iter().sum::<f32>() / flat.len() as f32 - top) * scale;
+        Some(Dash { left: s.area.left, right: s.area.right, y, crosses })
+    }
+
+    /// Dashes that were read as text: `+-----4----t`.
+    fn read_dashes(r: &Row, pace: f32) -> Vec<Dash> {
+        let own = |w: &Word| w.text.chars().filter(|c| "-–—_=~".contains(*c)).count();
+        let all = r.words.iter().map(count).sum::<f32>();
+        if (r.words.iter().map(own).sum::<usize>() as f32) < (0.6 * all).max(3.0) {
+            return vec![];
+        }
+        let one = |w: &Word| {
+            let step = (w.right - w.left) / count(w);
+            let sign = |(i, c): (usize, char)| "+4tт†".contains(c).then_some(w.left + (i as f32 + 0.5) * step);
+            Dash {
+                left: w.left,
+                right: w.right,
+                y: level(r, pace),
+                crosses: w.text.chars().enumerate().filter_map(sign).collect(),
+            }
+        };
+        r.words.iter().map(one).collect()
+    }
+
+    fn rulers(seen: &Seen, spots: &[Spot], pace: f32) -> Vec<Ruler> {
+        let scale = |s: &Spot| (s.area.bottom - s.area.top) / rows_of(s);
+        let mut all: Vec<Dash> = spots.iter().filter_map(|s| dash(s, pace, scale(s))).collect();
+        all.extend(seen.rows.iter().flat_map(|r| read_dashes(r, pace)));
+        // Dashes that touch each other were taken for a rule.
+        all.extend(seen.rules.iter().map(|r| Dash { left: r.left, right: r.right, y: r.top, crosses: vec![] }));
+        all.sort_by(|a, b| a.y.total_cmp(&b.y));
+        let mut lines: Vec<Vec<Dash>> = Vec::new();
+        for d in all {
+            let near = |l: &Vec<Dash>| (l.iter().map(|d| d.y).sum::<f32>() / l.len() as f32 - d.y).abs() < 0.4 * pace;
+            match lines.last_mut() {
+                Some(l) if near(l) => l.push(d),
+                _ => lines.push(vec![d]),
+            }
+        }
+        let mut out = Vec::new();
+        for mut line in lines {
+            line.sort_by(|a, b| a.left.total_cmp(&b.left));
+            // Dust far away at the same height does not make a rule longer.
+            let mut parts: Vec<Vec<Dash>> = Vec::new();
+            for d in line {
+                match parts.last_mut() {
+                    Some(p) if d.left - p.iter().map(|d| d.right).fold(0.0, f32::max) < 12.0 * pace => p.push(d),
+                    _ => parts.push(vec![d]),
+                }
+            }
+            for dashes in parts {
+                let y = median(dashes.iter().map(|d| (d.y, d.right - d.left)).collect()).unwrap_or(0.0);
+                let r = Ruler { y, dashes };
+                if r.right() - r.left() > 8.0 * pace && r.share(r.left(), r.right(), pace) > 0.5 {
+                    out.push(r);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.y.total_cmp(&b.y));
+        out
+    }
+
+    fn rows_of(s: &Spot) -> f32 {
+        let (a, b) = s.dots.iter().fold((u32::MAX, 0), |(a, b), d| (a.min(d.1), b.max(d.1)));
+        (b + 1 - a) as f32
+    }
+
+    /// A narrow high stroke: where it stands, from where to where.
+    fn strokes(seen: &Seen, spots: &[Spot], pace: f32) -> Vec<(f32, f32, f32)> {
+        let good = |s: &&Spot| s.area.right - s.area.left < 0.55 * pace && s.area.bottom - s.area.top > 0.8 * pace;
+        let drawn = spots.iter().filter(good).map(|s| (s.area.left.midpoint(s.area.right), s.area.top, s.area.bottom));
+        let mut out: Vec<(f32, f32, f32)> = drawn.collect();
+        for r in &seen.rows {
+            let y = level(r, pace);
+            for w in &r.words {
+                let step = (w.right - w.left) / count(w);
+                for (i, c) in w.text.chars().enumerate() {
+                    if BARS.contains(c) || count(w) == 1.0 && w.right - w.left < 0.45 * pace && c.is_alphanumeric() {
+                        out.push((w.left + (i as f32 + 0.5) * step, y - 0.5 * pace, y + 0.5 * pace));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What the reader makes of `|`.
+    const BARS: &str = "|¦Il1!iІі][/\\";
+
+    /// A typed table: its columns, its rules, and in which bands each border was seen.
+    struct Found {
+        xs: Vec<f32>,
+        rules: Vec<Ruler>,
+        /// For every band between two rules, for every place of `xs`: is there a border.
+        walls: Vec<Vec<bool>>,
+    }
+
+    fn tables(seen: &Seen, spots: &[Spot], pace: f32) -> Vec<Found> {
+        let strokes = strokes(seen, spots, pace);
+        let mut out: Vec<Found> = Vec::new();
+        let mut own: Vec<Ruler> = Vec::new();
+        let same = |a: &Ruler, b: &Ruler| {
+            let (l, r) = ((a.left() - b.left()).abs(), (a.right() - b.right()).abs());
+            l < 1.5 * pace && r < 1.5 * pace || l.min(r) < 1.5 * pace && l.max(r) < 6.0 * pace
+        };
+        let mut rest = rulers(seen, spots, pace).into_iter().peekable();
+        while let Some(r) = rest.next() {
+            own.push(r);
+            if rest.peek().is_none_or(|n| !same(n, &own[0])) {
+                out.extend(table(std::mem::take(&mut own), &strokes, seen, pace));
+            }
+        }
+        // Where rules were drawn there is a table already.
+        out.retain(|t| {
+            !seen
+                .grids
+                .iter()
+                .any(|g| g.top() < t.bottom() && g.bottom() > t.top() && g.xs[0] < t.right() && g.right() > t.xs[0])
+        });
+        out
+    }
+
+    fn table(rules: Vec<Ruler>, strokes: &[(f32, f32, f32)], seen: &Seen, pace: f32) -> Option<Found> {
+        let (top, bottom) = (rules.first()?.y, rules.last()?.y);
+        if rules.len() < 2 || rules.windows(2).any(|w| w[1].y - w[0].y < 1.5 * pace) {
+            return None;
+        }
+        // Crosses and strokes that stand one under another, each with its height.
+        let mut marks: Vec<(f32, f32, bool)> = Vec::new();
+        for r in &rules {
+            marks.extend(r.dashes.iter().flat_map(|d| &d.crosses).map(|x| (*x, r.y, true)));
+        }
+        let inside = |s: &&(f32, f32, f32)| s.1 > top - pace && s.2 < bottom + pace;
+        marks.extend(strokes.iter().filter(inside).map(|s| (s.0, s.1.midpoint(s.2), false)));
+        marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut groups: Vec<Vec<(f32, f32, bool)>> = Vec::new();
+        for m in marks {
+            match groups.last_mut() {
+                Some(g) if m.0 - g.iter().map(|m| m.0).sum::<f32>() / (g.len() as f32) < 0.6 * pace => g.push(m),
+                _ => groups.push(vec![m]),
+            }
+        }
+        // How many lines of text there are.
+        let mut levels: Vec<f32> =
+            seen.rows.iter().map(|r| level(r, pace)).filter(|y| *y > top && *y < bottom).collect();
+        levels.extend(strokes.iter().filter(inside).map(|s| s.1.midpoint(s.2)));
+        levels.retain(|y| rules.iter().all(|r| (r.y - y).abs() > 0.8 * pace));
+        let lines = steps(levels, 0.8 * pace).len();
+        let mut crossed = 0;
+        let mut xs = Vec::new();
+        for g in &groups {
+            let heights =
+                |cross: bool| steps(g.iter().filter(|m| m.2 == cross).map(|m| m.1).collect(), 0.8 * pace).len();
+            let (crosses, bars) = (heights(true), heights(false));
+            if crosses + bars >= 2 && crosses > 0 && (crosses * 2 >= rules.len() || bars * 2 >= lines) {
+                crossed += crosses;
+                xs.push(median(g.iter().map(|m| (m.0, if m.2 { 2.0 } else { 1.0 })).collect())?);
+            }
+        }
+        let left = rules.iter().map(Ruler::left).fold(f32::MAX, f32::min);
+        let right = rules.iter().map(Ruler::right).fold(0.0, f32::max);
+        // It must have columns, crosses at most of its corners, and borders at both ends.
+        let framed = xs.first()? - left < 1.2 * pace && right - xs.last()? < 1.2 * pace;
+        if xs.len() < 3
+            || !framed
+            || crossed * 10 < xs.len() * rules.len() * 6
+            || xs.windows(2).any(|w| w[1] - w[0] < 1.5 * pace)
+        {
+            return None;
+        }
+        // A word that goes on over a border without a stroke: cells are joined there.
+        let mut walls = Vec::new();
+        for w in rules.windows(2) {
+            let (from, to) = (w[0].y, w[1].y);
+            let own = |x: f32| {
+                if strokes.iter().any(|s| (s.0 - x).abs() < 0.6 * pace && s.1 > from - pace && s.2 < to + pace) {
+                    return true;
+                }
+                let row = |r: &&Row| level(r, pace) > from && level(r, pace) < to;
+                let over = |w: &Word| w.left < x - 0.7 * pace && w.right > x + 0.7 * pace;
+                let text = seen.rows.iter().filter(row).flat_map(|r| &r.words).any(over);
+                let open = w.iter().any(|r| !r.crossed(x, pace) && r.share(x - 0.5 * pace, x + 0.5 * pace, pace) > 0.0);
+                !(text || open)
+            };
+            let last = xs.len() - 1;
+            walls.push(xs.iter().enumerate().map(|(i, x)| i == 0 || i == last || own(*x)).collect());
+        }
+        Some(Found { xs, rules, walls })
+    }
+
+    /// The middles of groups of near values.
+    fn steps(mut values: Vec<f32>, reach: f32) -> Vec<f32> {
+        values.sort_by(f32::total_cmp);
+        let groups = values.chunk_by(|a, b| b - a < reach);
+        groups.map(|g| g.iter().sum::<f32>() / g.len() as f32).collect()
+    }
+
+    impl Found {
+        fn top(&self) -> f32 {
+            self.rules[0].y
+        }
+        fn bottom(&self) -> f32 {
+            self.rules[self.rules.len() - 1].y
+        }
+        fn right(&self) -> f32 {
+            self.xs[self.xs.len() - 1]
+        }
+        fn holds(&self, y: f32) -> bool {
+            y > self.top() && y < self.bottom()
+        }
+        fn band(&self, y: f32) -> usize {
+            self.rules[1..self.rules.len() - 1].iter().filter(|r| r.y <= y).count()
+        }
+        /// Borders at this height.
+        fn borders(&self, y: f32) -> Vec<f32> {
+            let walls = &self.walls[self.band(y)];
+            self.xs.iter().zip(walls).filter(|w| *w.1).map(|w| *w.0).collect()
+        }
+
+        /// Marks the ink of the rules and borders, and takes away rows of dashes that were read as letters.
+        fn clean(&self, seen: &mut Seen, spots: &mut [Spot], pace: f32) {
+            let (left, right) = (self.xs[0] - 1.2 * pace, self.right() + 1.2 * pace);
+            for s in spots.iter_mut().filter(|s| s.area.left > left && s.area.right < right) {
+                let y = s.area.top.midpoint(s.area.bottom);
+                let (wide, high) = (s.area.right - s.area.left, s.area.bottom - s.area.top);
+                let rule = |r: &Ruler| {
+                    (r.y - y).abs() < 0.45 * pace
+                        && high < 1.6 * pace
+                        && (high < 0.5 * pace || dash(s, pace, high / rows_of(s)).is_some())
+                };
+                let border = |x: &f32| (x - s.area.left.midpoint(s.area.right)).abs() < 0.45 * pace;
+                let stroke = wide < 0.6 * pace && y > self.top() - pace && y < self.bottom() + pace;
+                s.sign |= self.rules.iter().any(rule) || stroke && self.borders(y).iter().any(border);
+            }
+            let ruled =
+                |x: f32, y: f32| x > left && x < right && self.rules.iter().any(|r| (r.y - y).abs() < 0.5 * pace);
+            seen.rows.retain(|r| {
+                r.words.is_empty() || read_dashes(r, pace).is_empty() || !ruled(middle(&r.words[0]), level(r, pace))
+            });
+            seen.rules.retain(|r| !ruled(r.left.midpoint(r.right), r.top));
+        }
+
+        /// The row falls into cells; the borders that were read as letters go.
+        fn split(&self, row: Row, pace: f32) -> Vec<Row> {
+            let y = level(&row, pace);
+            let (left, right) = (self.xs[0] - pace, self.right() + pace);
+            if !self.holds(y) || !row.words.iter().any(|w| middle(w) > left && middle(w) < right) {
+                return vec![row];
+            }
+            let borders = self.borders(y);
+            let near = |x: f32| borders.iter().copied().find(|b| (b - x).abs() < 0.45 * pace);
+            let mut cells: Vec<Vec<Word>> = vec![vec![]; borders.len() + 1];
+            for w in &row.words {
+                let step = (w.right - w.left) / count(w);
+                let letters: Vec<char> = w.text.chars().collect();
+                let place = |i: usize| w.left + (i as f32 + 0.5) * step;
+                // A narrow letter alone at the place of a border is the border, whatever it was read as.
+                if letters.len() == 1 && near(middle(w)).is_some() && (BARS.contains(letters[0]) || step < 0.45 * pace)
+                {
+                    continue;
+                }
+                let mut parts: Vec<(usize, usize, usize)> = Vec::new();
+                for (i, c) in letters.iter().enumerate() {
+                    if near(place(i)).is_some() && BARS.contains(*c) {
+                        continue;
+                    }
+                    let cell = borders.iter().filter(|b| **b < place(i)).count();
+                    match parts.last_mut() {
+                        Some(p) if p.0 == cell && p.2 == i => p.2 = i + 1,
+                        _ => parts.push((cell, i, i + 1)),
+                    }
+                }
+                for (cell, from, to) in parts {
+                    let (left, right) = (w.left + from as f32 * step, w.left + to as f32 * step);
+                    let share = (to - from) as f32 / letters.len() as f32;
+                    cells[cell].push(Word {
+                        text: letters[from..to].iter().collect(),
+                        left,
+                        right,
+                        ink: w.ink * share,
+                    });
+                }
+            }
+            cells.retain(|c| !c.is_empty());
+            cells.into_iter().map(|words| Row { words, ..row.clone() }).collect()
+        }
+
+        /// «30» beside a picture of «0.» would pass for a whole number: the line of the cell becomes one picture.
+        /// Returns where that happened. Rows must be split into cells already.
+        fn torn(
+            &self,
+            rows: &mut Vec<Row>,
+            spots: &mut [Spot],
+            pace: f32,
+            sheet: Sheet,
+            whole: &mut Vec<Picture>,
+        ) -> Vec<(f32, f32)> {
+            let mut out = Vec::new();
+            rows.retain(|r| {
+                let y = level(r, pace);
+                let (Some(first), Some(last)) = (r.words.first(), r.words.last()) else { return true };
+                if !self.holds(y) {
+                    return true;
+                }
+                let (from, to) = (middle(first), middle(last));
+                let borders = self.borders(y);
+                let left = borders.iter().copied().filter(|b| *b < from).fold(f32::MIN, f32::max);
+                let right = borders.iter().copied().filter(|b| *b > to).fold(f32::MAX, f32::min);
+                if left == f32::MIN || right == f32::MAX {
+                    return true;
+                }
+                let own = |s: &Spot| {
+                    let (x, h) = (s.area.left.midpoint(s.area.right), s.area.top.midpoint(s.area.bottom));
+                    !s.sign && x > left && x < right && (h - y).abs() < 0.8 * pace
+                };
+                let part = |s: &Spot| {
+                    let high = s.area.bottom - s.area.top;
+                    let near = |w: &Word| s.area.left - w.right < 2.5 * pace && w.left - s.area.right < 2.5 * pace;
+                    let digit = |w: &Word| w.text.contains(|c: char| c.is_ascii_digit());
+                    high > 0.6 * pace && high < 2.0 * pace && r.words.iter().any(|w| digit(w) && near(w))
+                };
+                if !spots.iter().any(|s| own(s) && part(s)) {
+                    return true;
+                }
+                let line = Rect { left: first.left, right: last.right, top: y - pace, bottom: y + pace };
+                let area = spots.iter().filter(|s| own(s)).fold(line, |a, s| a.union(&s.area));
+                let area = Rect {
+                    left: (area.left - 0.3 * pace).max(left + 0.4 * pace),
+                    right: (area.right + 0.3 * pace).min(right - 0.4 * pace),
+                    ..area
+                };
+                let Some(picture) = sheet(&area) else { return true };
+                spots.iter_mut().filter(|s| own(s)).for_each(|s| s.sign = true);
+                whole.push(picture);
+                out.push((area.left.midpoint(area.right), y));
+                false
+            });
+            out
+        }
+
+        /// `torn`: places of numbers that became pictures.
+        fn grid(self, rows: &[Row], spots: &[Spot], torn: Vec<(f32, f32)>, pace: f32) -> Grid {
+            let (left, right) = (self.xs[0], self.right());
+            let place = |x: f32, y: f32| x > left && x < right && self.holds(y);
+            // What stands where: letters, and ink that stayed a picture.
+            let mut found: Vec<(f32, f32)> = Vec::new();
+            for r in rows {
+                let y = level(r, pace);
+                found.extend(r.words.iter().map(|w| (middle(w), y)).filter(|f| place(f.0, f.1)));
+            }
+            let left_over = spots.iter().filter(|s| {
+                !s.sign && s.area.bottom - s.area.top > 0.6 * pace && s.area.bottom - s.area.top < 2.0 * pace
+            });
+            let pictures = left_over.map(|s| (s.area.left.midpoint(s.area.right), s.area.top.midpoint(s.area.bottom)));
+            let mut doubt: Vec<(f32, f32)> = pictures.chain(torn).filter(|p| place(p.0, p.1)).collect();
+            found.extend(&doubt);
+            // «11 20» where «11.20» was typed.
+            let number = |w: &Word| w.text.chars().all(|c| c.is_ascii_digit());
+            for r in rows {
+                let split = |w: &&[Word]| number(&w[0]) && number(&w[1]) && w[1].left - w[0].right < 1.8 * pace;
+                let places = r.words.windows(2).filter(split).map(|w| (middle(&w[0]), level(r, pace)));
+                doubt.extend(places.filter(|p| place(p.0, p.1)));
+            }
+            let column = |x: f32| self.xs.iter().filter(|b| **b < x).count() - 1;
+            let (mut ys, mut soft) = (vec![self.top()], Vec::new());
+            for (n, w) in self.rules.windows(2).enumerate() {
+                let own: Vec<&(f32, f32)> = found.iter().filter(|f| f.1 > w[0].y && f.1 < w[1].y).collect();
+                let lines = steps(own.iter().map(|f| f.1).collect(), 0.8 * pace);
+                let filled: Vec<Vec<usize>> = lines
+                    .iter()
+                    .map(|y| {
+                        let near = |f: &f32| lines.iter().all(|l| (l - f).abs() >= (y - f).abs());
+                        let mut own: Vec<usize> = own.iter().filter(|f| near(&f.1)).map(|f| column(f.0)).collect();
+                        own.sort_unstable();
+                        own.dedup();
+                        own
+                    })
+                    .collect();
+                // The names of columns on several lines are one row; so is a text that goes on in one cell.
+                let numbers = rows.iter().any(|r| {
+                    let y = level(r, pace);
+                    y > w[0].y && y < w[1].y && r.words.iter().any(|w| w.text.contains(|c: char| c.is_ascii_digit()))
+                });
+                let head = n == 0 && self.rules.len() > 2 && !numbers;
+                for i in 1..lines.len() {
+                    let goes_on =
+                        !filled[i].contains(&0) && filled[i - 1..=i].iter().any(|f| f.len() < self.xs.len() - 1);
+                    if !head && !goes_on && filled[i].len() > 1 {
+                        soft.push(lines[i - 1].midpoint(lines[i]));
+                        ys.push(lines[i - 1].midpoint(lines[i]));
+                    }
+                }
+                ys.push(w[1].y);
+            }
+            let mut lines: Vec<Rule> = Vec::new();
+            for (n, r) in self.rules.iter().enumerate() {
+                let outer = n == 0 || n + 1 == self.rules.len();
+                for x in self.xs.windows(2).filter(|x| outer || r.share(x[0], x[1], pace) > 0.25) {
+                    lines.push(Rect { left: x[0], right: x[1], top: r.y, bottom: r.y });
+                }
+            }
+            for (w, walls) in self.rules.windows(2).zip(&self.walls) {
+                let seen = self.xs.iter().zip(walls).filter(|w| *w.1);
+                lines.extend(seen.map(|x| Rect { left: *x.0, right: *x.0, top: w[0].y, bottom: w[1].y }));
+            }
+            Grid { xs: self.xs, ys, lines, open: false, shades: vec![], soft, doubt, pictures: vec![] }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------- lines
 
 fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
@@ -787,6 +1695,7 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
             base: r.base,
             size: looks.first().map_or(r.size, |l| l.size),
             fields: Vec::new(),
+            written: r.written.clone(),
             doubt: r.doubt,
         })
         .collect();
@@ -807,6 +1716,7 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
                 }
                 o.size = o.size.max(l.size);
                 o.doubt |= l.doubt;
+                o.written.extend(l.written);
                 o.pieces.extend(l.pieces);
                 o.pieces.sort_by(|a, b| a.left.total_cmp(&b.left));
             }
@@ -832,6 +1742,7 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
                     base: r.top - 2.0,
                     size: usual,
                     fields: vec![(r.left, r.right)],
+                    written: Vec::new(),
                     doubt: false,
                 }),
             },
@@ -847,9 +1758,25 @@ fn lines(rows: &[Known], rules: &[Rule]) -> Vec<Line> {
             }
             same
         });
+        let near = std::mem::take(&mut l.written);
+        l.written = in_line(near, l);
     }
     out.sort_by(|a, b| a.base.total_cmp(&b.base));
     out
+}
+
+/// Which of the places `near` are a part of the line: no more than a few letters away from its words, or from another
+/// such place.
+fn in_line(mut near: Vec<(f32, f32)>, l: &Line) -> Vec<(f32, f32)> {
+    let words: Vec<(f32, f32)> = l.pieces.iter().map(|p| (p.left, p.right)).collect();
+    let common = |a: &(f32, f32), b: &(f32, f32)| a.1.min(b.1) - a.0.max(b.0);
+    // A word that was read there needs no more room.
+    near.retain(|n| !words.iter().any(|w| common(n, w) > 0.5 * (n.1 - n.0).min(w.1 - w.0)));
+    let mut own: Vec<(f32, f32)> = Vec::new();
+    while let Some(i) = near.iter().position(|n| words.iter().chain(&own).any(|w| common(n, w) > -1.5 * l.size)) {
+        own.push(near.swap_remove(i));
+    }
+    own
 }
 
 // --------------------------------------------------------------------- tables
@@ -864,6 +1791,10 @@ pub(crate) struct Grid {
     pub open: bool,
     /// The ground of each of `cells`; empty when nothing is painted.
     pub shades: Vec<Option<Color>>,
+    /// Rows that no rule parts: only the lines of the text do.
+    soft: Vec<f32>,
+    /// Places where something stayed a picture, although text was expected.
+    doubt: Vec<(f32, f32)>,
     /// Pictures that are all there is in their cell, each with a point of the sheet inside that cell.
     pub pictures: Vec<((f32, f32), Picture)>,
 }
@@ -951,7 +1882,7 @@ pub(crate) fn grids(rules: &[Rule], sheet: (f32, f32)) -> (Vec<Grid>, Vec<Rule>)
         }
         let mut lines: Vec<Rule> = own.iter().map(|&i| down[i]).collect();
         lines.extend(across.iter().map(|&i| flat[i]));
-        out.push(Grid { xs, ys, lines, open: false, shades: vec![], pictures: vec![] });
+        out.push(Grid { xs, ys, lines, open: false, shades: vec![], soft: vec![], doubt: vec![], pictures: vec![] });
     }
     let mut loose: Vec<Rule> = Vec::new();
     for (h, taken) in flat.drain(..).zip(taken) {
@@ -1070,6 +2001,7 @@ impl Grid {
                     && (c..c + w).all(|x| {
                         owner[(r + h) * cols + x].is_none()
                             && !self.wall(false, self.ys[r + h], self.xs[x], self.xs[x + 1])
+                            && !self.soft.contains(&self.ys[r + h])
                     })
                     && (c + 1..c + w).all(|x| !self.parted(self.xs[x], self.ys[r + h], self.ys[r + h + 1]))
                 {
@@ -1096,12 +2028,18 @@ impl Grid {
             r * cols + c
         };
         let mut content: Vec<(Vec<Known>, Vec<Rule>)> = vec![Default::default(); cols * rows];
+        let mut doubt: Vec<usize> = self.doubt.iter().map(|(x, y)| find(*x, *y)).collect();
         for row in inside {
             let (left, right) = (row.0.words[0].left, row.0.words[row.0.words.len() - 1].right);
             content[find(left.midpoint(right), row.0.base - row.0.size * 0.3)].0.push(row);
         }
         for r in rules {
             content[find(r.left.midpoint(r.right), r.top - 1.0)].1.push(r);
+        }
+        // A cell that is only a picture has no text to mark: its neighbour in the row is marked.
+        for d in doubt.iter_mut().filter(|d| content[**d].0.is_empty()) {
+            let row = *d / cols * cols..(*d / cols + 1) * cols;
+            *d = row.filter(|i| !content[*i].0.is_empty()).min_by_key(|i| i.abs_diff(*d)).unwrap_or(*d);
         }
         let mut pictures: Vec<Option<Block>> = vec![None; cols * rows];
         for ((x, y), p) in &self.pictures {
@@ -1123,9 +2061,12 @@ impl Grid {
                 let blocks = if top == r {
                     let (own, rules) = std::mem::take(&mut content[r * cols + c]);
                     let mut cursor = self.ys[r];
-                    let mut blocks = flow(own, vec![], rules, self.xs[c], self.xs[c + w], &mut cursor);
-                    blocks.extend(pictures[r * cols + c].take());
-                    blocks
+                    let mut own = flow(own, vec![], rules, self.xs[c], self.xs[c + w], &mut cursor);
+                    if doubt.contains(&(r * cols + c)) {
+                        blocks::each_paragraph(&mut own, &mut |p| p.origin.doubt = true);
+                    }
+                    own.extend(pictures[r * cols + c].take());
+                    own
                 } else {
                     Vec::new()
                 };
@@ -1413,7 +2354,16 @@ fn open_grid(free: &mut Vec<Known>, rules: &[Rule]) -> Option<Grid> {
             free.push((Row { words: part.to_vec(), ..row.clone() }, own));
         }
     }
-    Some(Grid { xs, ys, lines: rules.to_vec(), open: true, shades: vec![], pictures: vec![] })
+    Some(Grid {
+        xs,
+        ys,
+        lines: rules.to_vec(),
+        open: true,
+        shades: vec![],
+        soft: vec![],
+        doubt: vec![],
+        pictures: vec![],
+    })
 }
 
 /// Each of the two pages is laid out by itself.
@@ -1456,7 +2406,10 @@ enum Item {
 impl Item {
     fn spans(&self) -> Vec<(f32, f32)> {
         match self {
-            Item::Line(l) => l.pieces.iter().map(|p| (p.left, p.right)).chain(l.fields.iter().copied()).collect(),
+            Item::Line(l) => {
+                let pieces = l.pieces.iter().map(|p| (p.left, p.right));
+                pieces.chain(l.fields.iter().chain(&l.written).copied()).collect()
+            }
             Item::Grid(g, ..) => vec![(g.xs[0], g.right())],
         }
     }
@@ -1700,6 +2653,7 @@ fn beside(items: Vec<Item>, gaps: &[(f32, f32)], x0: f32, x1: f32, cursor: &mut 
                     let own = Line {
                         pieces: l.pieces.iter().filter(|p| here(p.left)).cloned().collect(),
                         fields: l.fields.iter().filter(|f| here(f.0)).copied().collect(),
+                        written: l.written.iter().filter(|f| here(f.0)).copied().collect(),
                         ..l.clone()
                     };
                     if !own.pieces.is_empty() || !own.fields.is_empty() {
@@ -1738,7 +2692,7 @@ fn shift(blocks: &mut [Block], left: f32, right: f32) {
                 p.tabs.iter_mut().for_each(|t| t.at += left);
             }
             Block::Table(t) => t.left += left,
-            Block::Picture(_) => {}
+            Block::Picture(_) | Block::Frame(_) => {}
         }
     }
 }
@@ -1785,7 +2739,7 @@ fn listed(items: Vec<Item>, gaps: &[(f32, f32)], x0: f32, x1: f32, out: &mut Vec
                 .iter()
                 .filter_map(|l| {
                     let pieces = part(l, n);
-                    (!pieces.is_empty()).then(|| Line { pieces, fields: vec![], ..l.clone() })
+                    (!pieces.is_empty()).then(|| Line { pieces, fields: vec![], written: vec![], ..l.clone() })
                 })
                 .collect();
             let mut at = top;
@@ -1878,6 +2832,12 @@ fn centred(l: &Line, x0: f32, x1: f32) -> bool {
     a > (x1 - x0) * 0.045 && (a - b).abs() < ((x1 - x0) * 0.035).max(4.0)
 }
 
+/// The step of a typed line.
+fn typed_pace(l: &Line) -> Option<f32> {
+    let look = l.pieces.first().filter(|p| p.look.typed)?.look;
+    Some(TYPED_WIDTH * look.size + look.spacing)
+}
+
 fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block> {
     let width = (x1 - x0).max(1.0);
     let mut steps: Vec<f32> = lines
@@ -1887,6 +2847,13 @@ fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block
         .collect();
     steps.sort_by(f32::total_cmp);
     let usual = steps.get(steps.len() / 4).copied().unwrap_or(1.2).clamp(0.95, 2.1);
+    let typed: Vec<(f32, f32)> =
+        lines.iter().filter(|l| typed_pace(l).is_some()).map(|l| (l.left(), l.right())).collect();
+    // How far lines go that begin at about the same place.
+    let typed_edge = |l: &Line| {
+        let same = typed.iter().filter(|t| (t.0 - l.left()).abs() < 3.0 * l.size);
+        typed_pace(l).and_then(|_| same.map(|t| t.1).reduce(f32::max))
+    };
     // How far to the right the lines around this one reach: those that begin at the same place, evenly spaced.
     let mut reach: Vec<f32> = Vec::new();
     let even = |a: &Line, b: &Line| {
@@ -1918,6 +2885,12 @@ fn paragraphs(lines: Vec<Line>, x0: f32, x1: f32, cursor: &mut f32) -> Vec<Block
             // Lines set around one middle, as in the head of a letter.
             if same_middle && (l.left() - prev.left()).abs() > 3.0 && centred(prev, x0, x1) {
                 return low || open;
+            }
+            // Who types sees the edge of the paper: a line that ends early was ended on purpose.
+            if let (Some(pace), Some(edge)) = (typed_pace(&l), typed_edge(prev))
+                && prev.right() + pace + word < edge - 2.0 * pace
+            {
+                return false;
             }
             let shift = l.left() - prev.left();
             if marker(&l.text()) && !low {
@@ -2118,7 +3091,12 @@ fn style(look: &Look) -> Style {
         bold: look.bold,
         italic: look.italic,
         color: look.color,
-        font: if look.clean { CLEAN } else { SERIF },
+        spacing: look.spacing,
+        font: match (look.typed, look.clean) {
+            (true, _) => TYPED,
+            (_, true) => CLEAN,
+            _ => SERIF,
+        },
         ..Style::default()
     }
 }
@@ -2186,7 +3164,7 @@ fn wrapped(runs: &[Run], room: f32, first: f32) -> Vec<usize> {
     let mut before = ' ';
     for r in runs {
         let (bold, italic, clean) = (r.style.bold, r.style.italic, r.style.font == CLEAN);
-        let look = Look { size: r.style.size, bold, italic, clean, color: None };
+        let look = Look { size: r.style.size, bold, italic, clean, typed: r.style.font == TYPED, ..Look::default() };
         for c in r.text.chars() {
             let wide = look.width(c.encode_utf8(&mut [0; 4])) + r.style.spacing;
             if c == ' ' {
@@ -2249,7 +3227,7 @@ fn snug(runs: &mut [Run], room: f32, first: f32, wanted: &[usize]) -> f32 {
                 // Up to 0.2 points closer; when that is not enough, the letters were measured too large.
                 let (less, closer) = if step > 5 { (0.5 * (step - 5) as f32, 2) } else { (0.0, step.max(1) - 1) };
                 r.style.size = (was.style.size - less).max(4.0);
-                r.style.spacing = -0.05 * closer as f32;
+                r.style.spacing = was.style.spacing - 0.05 * closer as f32;
             }
             let extra = if step == 0 { 0.0 } else { more };
             let found = wrapped(runs, room + extra, first);
@@ -2262,6 +3240,28 @@ fn snug(runs: &mut [Run], room: f32, first: f32, wanted: &[usize]) -> f32 {
 }
 
 // ---------------------------------------------------------------------- sheet
+
+/// Handwriting and unread words lie over the page as pictures. Each row learns what lies at its height, so that no
+/// other text is laid out under it.
+pub(crate) fn keep_room(seen: &mut Seen) {
+    let mut places: Vec<[f32; 4]> = Vec::new();
+    for c in &seen.cuts {
+        let crate::blocks::Place::OnPage { left, top, .. } = c.place else { continue };
+        if matches!(c.what.kind, crate::blocks::Shows::Hand | crate::blocks::Shows::Unread) {
+            places.push([left, top, left + c.width, top + c.height]);
+        }
+        // The same inside of a stamp, whose picture is much larger.
+        places.extend(c.what.hand.iter().chain(&c.what.lost).map(|at| at.map(f32::from)));
+    }
+    for r in &mut seen.rows {
+        let (top, bottom) = (r.base - 0.8 * r.size, r.base + 0.2 * r.size);
+        let level = |p: &&[f32; 4]| {
+            let high = p[3] - p[1];
+            high < 2.2 * r.size && p[3].min(bottom) - p[1].max(top) > 0.5 * high.min(r.size)
+        };
+        r.written = places.iter().filter(level).map(|p| (p[0], p[2])).collect();
+    }
+}
 
 /// The page: its blocks and margins (left, right, top, bottom).
 /// One digit in a cell says little about where its line stands: the longer text beside it knows better.
@@ -2298,9 +3298,13 @@ fn one_slant(rows: &mut [Row]) {
     }
 }
 
-pub(crate) fn page(mut seen: Seen) -> (Vec<Block>, [f32; 4]) {
+pub(crate) fn page(mut seen: Seen, sheet: Sheet) -> (Vec<Block>, [f32; 4]) {
+    let typed = typed::page(&mut seen, sheet);
     one_slant(&mut seen.rows);
-    let looks = looks(&seen.rows);
+    let mut looks = looks(&seen.rows);
+    if let Some(pace) = typed {
+        typed::looks(&seen.rows, pace, &mut looks);
+    }
     let mut rows: Vec<Known> = seen.rows.into_iter().zip(looks).filter(|(r, _)| !r.words.is_empty()).collect();
     level(&mut rows);
     // Cyrillic capitals look like large small letters: nobody writes a heading of one word without a capital.
@@ -2340,13 +3344,17 @@ pub(crate) fn page(mut seen: Seen) -> (Vec<Block>, [f32; 4]) {
 
 /// A picture with text that lies at `place` of a page: its blocks for a text area as wide as the picture, the first
 /// line counted from its top. `None` when there is too little text to prefer it to the picture.
-pub(crate) fn inset(mut seen: Seen, place: &Rect) -> Option<Vec<Block>> {
+pub(crate) fn inset(mut seen: Seen, place: &Rect, sheet: Sheet) -> Option<Vec<Block>> {
     let letters: usize = seen.rows.iter().flat_map(|r| &r.words).map(|w| w.text.chars().count()).sum();
     if letters < 25 {
         return None;
     }
+    let typed = typed::page(&mut seen, sheet);
     one_slant(&mut seen.rows);
-    let looks = looks(&seen.rows);
+    let mut looks = looks(&seen.rows);
+    if let Some(pace) = typed {
+        typed::looks(&seen.rows, pace, &mut looks);
+    }
     let mut rows: Vec<Known> = seen.rows.into_iter().zip(looks).filter(|(r, _)| !r.words.is_empty()).collect();
     // Cyrillic capitals look like large small letters: nobody writes a heading of one word without a capital.
     let usual = median(rows.iter().map(|r| (r.1[0].size, r.0.words.len() as f32)).collect()).unwrap_or(11.0);
@@ -2391,6 +3399,11 @@ fn moved(blocks: &mut [Block], x: f32, y: f32) {
                 t.rows.iter_mut().flatten().for_each(|c| moved(&mut c.blocks, x, y));
             }
             Block::Picture(_) => {}
+            Block::Frame(f) => {
+                let r = &mut f.rect;
+                (r.left, r.right, r.top, r.bottom) = (r.left + x, r.right + x, r.top + y, r.bottom + y);
+                moved(&mut f.blocks, x, y);
+            }
         }
     }
 }
@@ -2482,6 +3495,7 @@ mod tests {
             Word { text: w.to_string(), left, right, ink }
         });
         Row {
+            written: vec![],
             words: words.collect(),
             base,
             size,
@@ -2493,9 +3507,13 @@ mod tests {
         }
     }
 
+    fn read(seen: Seen) -> (Vec<Block>, [f32; 4]) {
+        page(seen, &|_| None)
+    }
+
     fn sheet(rows: Vec<Row>, rules: &[Rule]) -> (Vec<Block>, [f32; 4]) {
         let (grids, rules) = grids(rules, (595.0, 842.0));
-        page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts: Vec::new(), fields: vec![] })
+        read(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts: Vec::new(), fields: vec![] })
     }
 
     #[test]
@@ -2536,6 +3554,7 @@ mod tests {
             list.iter().map(word).collect()
         };
         let row = |list: &[(&str, f32)]| Row {
+            written: vec![],
             words: words(list),
             base: 100.0,
             size: 11.0,
@@ -2581,6 +3600,61 @@ mod tests {
     }
 
     #[test]
+    fn printed_words_do_not_run_under_handwriting() {
+        // The date lies between two parts of the sentence, or at the end of its row, or inside of a stamp.
+        for (more, stamp) in [("record 19, and named him", false), ("", false), ("record 19, and named him", true)] {
+            let first = row(60.0, 100.0, 11.0, "The council of masters met");
+            let end = first.words[4].right;
+            let mut rows = vec![first, row(60.0, 114.0, 11.0, "a mechanic of ships of the third class.")];
+            if !more.is_empty() {
+                rows.push(row(end + 130.0, 99.0, 11.0, more));
+                // Below them other rows leave the same room free.
+                for (base, name) in [(150.0, "A. M. Rowan"), (180.0, "L. R. Yarrow"), (210.0, "1173")] {
+                    rows.extend([row(60.0, base, 11.0, "Senior master"), row(end + 130.0, base, 11.0, name)]);
+                }
+            }
+            let date = [end as i16 + 5, 90, end as i16 + 120, 103];
+            let mut what = crate::blocks::Content { kind: crate::blocks::Shows::Hand, ..Default::default() };
+            let mut at = date;
+            if stamp {
+                what = crate::blocks::Content { kind: crate::blocks::Shows::Stamp, hand: vec![date], ..what };
+                at[3] += 90;
+            }
+            let cut = Picture {
+                bytes: vec![],
+                format: crate::blocks::Format::Png,
+                width: f32::from(at[2] - at[0]),
+                height: f32::from(at[3] - at[1]),
+                place: crate::blocks::Place::OnPage { left: at[0].into(), top: at[1].into(), behind: true },
+                sort: crate::blocks::Sort::Plain,
+                what,
+            };
+            let mut seen = Seen {
+                width: 595.0,
+                height: 842.0,
+                rows,
+                grids: vec![],
+                rules: vec![],
+                cuts: vec![cut],
+                fields: vec![],
+            };
+            keep_room(&mut seen);
+            let mut texts = Vec::new();
+            for b in read(seen).0 {
+                match b {
+                    Block::Para(p) => texts.push(p.runs.iter().map(|r| r.text.as_str()).collect::<String>()),
+                    Block::Picture(_) => {}
+                    // The names below may well be a column.
+                    _ => break,
+                }
+            }
+            let whole = format!("The council of masters met{}{more}", if more.is_empty() { "" } else { "\t" });
+            texts.truncate(2);
+            assert_eq!(texts, [whole.as_str(), "a mechanic of ships of the third class."]);
+        }
+    }
+
+    #[test]
     fn an_unread_digit_stays_in_its_cell() {
         let mut rules: Vec<Rule> = (0..4).map(|i| flat(100.0 + 14.0 * i as f32, 50.0, 300.0)).collect();
         rules.extend([50.0, 200.0, 300.0].map(|x| down(x, 100.0, 142.0)));
@@ -2591,12 +3665,13 @@ mod tests {
             width: 6.0,
             height: 11.0,
             place: crate::blocks::Place::OnPage { left, top, behind: true },
+            sort: crate::blocks::Sort::Plain,
             what: crate::blocks::Content::default(),
         };
         // The second has a neighbour in its cell, the third lies under the table.
         let cuts = vec![cut(248.0, 115.5), cut(180.0, 129.5), cut(100.0, 300.0)];
         let rows = (0..3).map(|i| row(55.0, 111.0 + 14.0 * i as f32, 10.0, "Physics")).collect();
-        let (blocks, _) = page(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts, fields: vec![] });
+        let (blocks, _) = read(Seen { width: 595.0, height: 842.0, rows, grids, rules, cuts, fields: vec![] });
         assert_eq!(blocks.iter().filter(|b| matches!(b, Block::Picture(_))).count(), 2);
         let Some(Block::Table(t)) = blocks.iter().find(|b| matches!(b, Block::Table(_))) else { panic!() };
         let own = |r: usize| t.rows[r][1].blocks.iter().filter(|b| matches!(b, Block::Picture(_))).count();
@@ -2623,7 +3698,7 @@ mod tests {
                         out.push(cells.join("|"));
                     }
                 }
-                Block::Picture(_) => {}
+                Block::Picture(_) | Block::Frame(_) => {}
             }
         }
         out.retain(|t| !t.is_empty());
@@ -2635,7 +3710,7 @@ mod tests {
             match b {
                 Block::Para(p) => out.extend(p.runs.iter().filter(|r| !r.text.is_empty()).map(|r| r.style.size)),
                 Block::Table(t) => t.rows.iter().flatten().for_each(|c| sizes(&c.blocks, out)),
-                Block::Picture(_) => {}
+                Block::Picture(_) | Block::Frame(_) => {}
             }
         }
     }
@@ -2794,7 +3869,7 @@ mod tests {
             rows.push(row(50.0, y, 11.0, "Левая сторона бланка"));
             rows.push(row(480.0, y, 11.0, "Правая сторона бланка"));
         }
-        let (blocks, _) = page(Seen {
+        let (blocks, _) = read(Seen {
             width: 842.0,
             height: 595.0,
             rows,
@@ -2835,7 +3910,7 @@ mod tests {
                 rows.push(row(320.0, y + 5.0, 10.0, "справа совсем другой текст о реке"));
             }
         }
-        let (blocks, _) = page(Seen {
+        let (blocks, _) = read(Seen {
             width: 595.0,
             height: 842.0,
             rows,
@@ -2867,6 +3942,264 @@ mod tests {
         let (blocks, _) = sheet(rows, &rules);
         let Some(Block::Table(t)) = blocks.iter().find(|b| matches!(b, Block::Table(_))) else { panic!() };
         assert_eq!((t.rows.len(), t.rows[0].len()), (6, 3));
+    }
+
+    /// A black picture at this place.
+    fn dark(r: &Rect) -> Picture {
+        let (w, h) = ((r.right - r.left).ceil() as usize, (r.bottom - r.top).ceil() as usize);
+        let bytes = blocks::png(w, h, &[0, 0, 0, 255].repeat(w * h)).unwrap();
+        let place = blocks::Place::OnPage { left: r.left, top: r.top, behind: true };
+        Picture {
+            bytes,
+            format: Format::Png,
+            width: w as f32,
+            height: h as f32,
+            place,
+            sort: crate::blocks::Sort::Plain,
+            what: crate::blocks::Content::default(),
+        }
+    }
+
+    /// A page as a typewriter leaves it, given as lines of text. `misread`: the signs of the tables were read as
+    /// other letters; otherwise nobody could read them and they came as one picture.
+    fn typewritten(text: &str, misread: bool) -> Seen {
+        const STEP: f32 = 6.2;
+        const DOT: f32 = 0.36;
+        let (mut rows, mut dots) = (Vec::new(), Vec::new());
+        for (n, line) in text.lines().enumerate() {
+            let (base, letters) = (60.0 + 13.0 * n as f32, line.chars().collect::<Vec<_>>());
+            let table = line.starts_with(['+', '|']);
+            let sign = |c: char| c == '|' || line.starts_with('+') && "+-".contains(c);
+            let mut words: Vec<Word> = Vec::new();
+            let mut gap = true;
+            for (i, &c) in letters.iter().enumerate() {
+                let x = 50.0 + STEP * i as f32;
+                if table && sign(c) && !misread {
+                    let mut stroke = |x0: f32, x1: f32, y0: f32, y1: f32| {
+                        for y in (y0 / DOT) as u32..(y1 / DOT) as u32 {
+                            dots.extend(((x0 / DOT) as u32..(x1 / DOT) as u32).map(|x| (x, y)));
+                        }
+                    };
+                    let y = base - 2.8;
+                    match c {
+                        '|' => stroke(x + 2.6, x + 3.6, y - 5.0, y + 4.0),
+                        _ => stroke(x + 1.0, x + 5.2, y - 0.5, y + 0.5),
+                    }
+                    if c == '+' {
+                        stroke(x + 2.6, x + 3.6, y - 2.6, y + 2.6);
+                    }
+                }
+                if c == ' ' || table && sign(c) && !misread {
+                    gap = true;
+                    continue;
+                }
+                let c = match c {
+                    '|' if table => ['I', 'l', '1'][(i + n) % 3],
+                    '+' if table && i % 2 == 0 => '4',
+                    '+' if table => 't',
+                    c => c,
+                };
+                match words.last_mut() {
+                    Some(w) if !gap => (w.right, w.text) = (x + STEP - 0.6, format!("{}{c}", w.text)),
+                    _ => words.push(Word { text: c.into(), left: x + 0.6, right: x + STEP - 0.6, ink: 0.0 }),
+                }
+                gap = false;
+            }
+            words.iter_mut().for_each(|w| w.ink = 8.0 * w.text.chars().count() as f32);
+            if !words.is_empty() {
+                rows.push(Row {
+                    written: vec![],
+                    words,
+                    base,
+                    size: 11.0,
+                    italic: false,
+                    color: None,
+                    soiled: false,
+                    stamp: false,
+                    doubt: false,
+                });
+            }
+        }
+        let mut cuts = Vec::new();
+        if !dots.is_empty() {
+            let (wide, high) = ((595.0 / DOT) as u32, (842.0 / DOT) as u32);
+            let mut sheet = image::RgbaImage::new(wide, high);
+            dots.into_iter().for_each(|(x, y)| sheet.put_pixel(x, y, image::Rgba([0, 0, 0, 255])));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            sheet.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let place = blocks::Place::OnPage { left: 0.0, top: 0.0, behind: true };
+            let (width, height) = (wide as f32 * DOT, high as f32 * DOT);
+            cuts.push(Picture {
+                bytes: bytes.into_inner(),
+                format: Format::Png,
+                width,
+                height,
+                place,
+                sort: crate::blocks::Sort::Plain,
+                what: crate::blocks::Content::default(),
+            });
+        }
+        Seen { width: 595.0, height: 842.0, rows, grids: vec![], rules: vec![], cuts, fields: vec![] }
+    }
+
+    const STORE: &str = "\
+Ведомость остатков на складе зимнего сада
+Кладовщик принял следующее имущество:
+
++-----+------------------+--------+
+| N   | Наименование     | Кол-во |
++-----+------------------+--------+
+| 1   | Лейка садовая    |     12 |
+| 2   | Грабли веерные   |      7 |
+| 3   | Шпагат льняной   |    3.5 |
++-----+------------------+--------+
+|     | Итого            |   22.5 |
++-----+------------------+--------+
+
+Одна лейка протекает, кладовщик предупрежден.";
+
+    const CLUB: &str = "\
+Minutes of the spring meeting of the club
+The members agreed on the following duties.
+
++------------------+----------------------+
+| DUTY             | REMARKS              |
++------------------+----------------------+
+| Lamp oil         | to be bought in town |
+|                  | before the first fog |
++------------------+----------------------+
+| Rowing boats     | two need new paint   |
++------------------+----------------------+
+
+The meeting closed at a quarter past nine.";
+
+    #[test]
+    fn a_typed_table_becomes_a_table() {
+        for misread in [false, true] {
+            let (blocks, _) = read(typewritten(STORE, misread));
+            let all = texts(&blocks);
+            let rows = [
+                "N|Наименование|Кол-во",
+                "1|Лейка садовая|12",
+                "2|Грабли веерные|7",
+                "3|Шпагат льняной|3.5",
+                "|Итого|22.5",
+            ];
+            assert_eq!(all[all.len() - 6..all.len() - 1], rows, "{misread}: {all:?}");
+            assert!(!blocks.iter().any(|b| matches!(b, Block::Picture(_))), "the signs are not shown twice");
+            let table = blocks.iter().find_map(|b| if let Block::Table(t) = b { Some(t) } else { None }).unwrap();
+            // Between rows that no rule parts there is no border, and yet they are rows.
+            assert!(table.rows[1][0].borders[2].is_none() && table.rows[3][0].borders[2].is_some());
+            assert!(table.rows.iter().flatten().all(|c| c.merge.is_none() && c.span == 1));
+        }
+    }
+
+    #[test]
+    fn a_torn_typed_number_is_never_a_number() {
+        let mut seen = typewritten(STORE, false);
+        // The reader lost the first two signs of «22.5», and their ink stayed a picture.
+        let row = seen.rows.iter_mut().find(|r| r.words.iter().any(|w| w.text == "22.5")).unwrap();
+        let (base, w) = (row.base, row.words.iter_mut().find(|w| w.text == "22.5").unwrap());
+        let ink = Rect { left: w.left, right: w.left + 5.0, top: base - 7.0, bottom: base };
+        (w.text, w.left) = ("5".into(), w.right - 5.0);
+        seen.cuts.push(dark(&ink));
+        let cut = std::cell::RefCell::new(Vec::new());
+        let sheet = |r: &Rect| {
+            cut.borrow_mut().push(*r);
+            Some(dark(r))
+        };
+        let (mut blocks, _) = page(seen, &sheet);
+        let all = texts(&blocks);
+        assert_eq!(all[all.len() - 2], "|Итого|", "{all:?}");
+        let cut = cut.into_inner();
+        assert!(cut.len() == 1 && cut[0].left < ink.left && cut[0].right > ink.left + 4.0 * 6.2 - 2.0, "{cut:?}");
+        // It stands in its cell, where it moves with the table.
+        let Some(Block::Table(t)) = blocks.iter().find(|b| matches!(b, Block::Table(_))) else { panic!() };
+        let inside = t.rows.iter().flatten().flat_map(|c| &c.blocks);
+        let pictures = blocks.iter().chain(inside).filter(|b| matches!(b, Block::Picture(_))).count();
+        assert_eq!(pictures, 1, "the piece is not shown twice");
+        assert_eq!(doubted(&mut blocks), ["Итого"], "a person is sent to the row");
+    }
+
+    #[test]
+    fn a_typed_cell_keeps_its_lines_together() {
+        for misread in [false, true] {
+            let all = texts(&read(typewritten(CLUB, misread)).0);
+            let row = "Lamp oil|to be bought in town before the first fog";
+            assert_eq!(
+                all[all.len() - 4..all.len() - 1],
+                ["DUTY|REMARKS", row, "Rowing boats|two need new paint"],
+                "{misread}: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_title_over_two_columns_is_one_cell() {
+        let text = "\
+Настоящим кладовщик подтверждает, что имущество
+принято вчера вечером, исправно и пересчитано.
+
++-------------------------------+
+| Опись зимнего сада на складе  |
++------------------+------------+
+| Лейка садовая    | двенадцать |
++------------------+------------+
+| Грабли веерные   | семь       |
++------------------+------------+";
+        let (blocks, _) = read(typewritten(text, false));
+        let table = blocks.iter().find_map(|b| if let Block::Table(t) = b { Some(t) } else { None }).unwrap();
+        assert_eq!((table.rows[0].len(), table.rows[0][0].span, table.rows[1].len()), (1, 2, 2));
+        let all = texts(&blocks);
+        assert_eq!(
+            all[all.len() - 3..],
+            ["Опись зимнего сада на складе", "Лейка садовая|двенадцать", "Грабли веерные|семь"]
+        );
+    }
+
+    #[test]
+    fn typed_dashes_alone_are_not_a_table() {
+        let text = "\
+Телефон для связи +7 000 555, добавочный 14
++-----------------------------------------
+Доход за январь составил 1200 рублей ровно
++-----------------------------------------
+Счетовод конторы Копейкин расписался внизу";
+        let (blocks, _) = read(typewritten(text, false));
+        assert!(!blocks.iter().any(|b| matches!(b, Block::Table(_))));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Picture(_))), "what nobody read stays a picture");
+    }
+
+    #[test]
+    fn typed_words_are_put_together_by_their_steps() {
+        let text = "\
+С П И С О К  В Е Щ Е Й
+
+отдел приёмки, каб. 417
+
+Настоящим кладовщик подтверждает, что имущество
+принято вчера вечером, исправно и пересчитано,
+включая лейки, грабли, шпагат, семена укропа.";
+        let mut seen = typewritten(text, false);
+        // The reader set the full stop apart.
+        let cab = seen.rows[1].words[2].clone();
+        let stop = Word { text: ".".into(), left: cab.right - 3.6, right: cab.right - 1.6, ink: 1.0 };
+        seen.rows[1].words[2] = Word { text: "каб".into(), right: cab.right - 6.2, ..cab };
+        seen.rows[1].words.insert(3, stop);
+        let (blocks, _) = read(seen);
+        assert_eq!(texts(&blocks)[..2], ["СПИСОК ВЕЩЕЙ", "отдел приёмки, каб. 417"]);
+        let Some(Block::Para(p)) = blocks.first() else { panic!() };
+        assert!(p.runs[0].style.font == TYPED && p.runs[0].style.spacing > 5.0);
+    }
+
+    #[test]
+    fn ordinary_print_is_not_typed() {
+        let rows = (0..12).map(|i| {
+            row(50.0, 100.0 + i as f32 * 14.0, 12.0, "Погода весной меняется быстро и без предупреждения шишки")
+        });
+        let (blocks, _) = sheet(rows.collect(), &[]);
+        let Some(Block::Para(p)) = blocks.first() else { panic!() };
+        assert_eq!(p.runs[0].style.font, SERIF);
     }
 
     #[test]

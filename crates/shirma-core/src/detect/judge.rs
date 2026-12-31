@@ -62,7 +62,7 @@ fn is_head(word: &str) -> bool {
 }
 
 /// Abbreviations of numbers, registers and marks: «ЄКТС», "CCIAA". Only in capitals: "Rea" is a surname.
-fn is_code(word: &str) -> bool {
+pub(super) fn is_code(word: &str) -> bool {
     static CODES: LazyLock<BTreeSet<&str>> =
         LazyLock::new(|| include_str!("../codes.txt").split_whitespace().collect());
     CODES.contains(word)
@@ -102,7 +102,7 @@ fn is_listed(word: &str) -> bool {
 }
 
 /// Endings of notions and qualities, which no surname has: «-ение», «-ость», «-логия», "-tion", "-zione".
-fn abstract_shape(word: &str) -> bool {
+pub(super) fn abstract_shape(word: &str) -> bool {
     static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?x)^\p{L}{2,}(?:
@@ -586,6 +586,21 @@ pub(super) fn one(range: Range<usize>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Words of drawings and certificates. "Top" and "View" are not among them: 578 and 297 people in the US Census.
+    #[test]
+    fn words_of_drawings_are_ordinary_and_nobody_is_called_so() {
+        let lower = Lower::new(std::iter::empty());
+        for w in ["Виробник", "Одержувача", "СВОДНЫЙ", "Сертификата", "Диаграмма", "НАЧАЛО", "УТЕРЯН", "PTFE"]
+        {
+            assert!(!is_name_like(w, &lower), "{w}");
+            assert!(mock::known_name(w).is_none() && !super::super::labels::is_surname(w), "{w} is a name");
+        }
+        // Surnames with the same beginning.
+        for w in ["Начальский", "Утёсов", "Сводников", "Ptfe"] {
+            assert!(is_name_like(w, &lower), "{w}");
+        }
+    }
 
     #[test]
     fn names_with_endings_of_notions_are_names() {

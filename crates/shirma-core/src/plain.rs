@@ -21,6 +21,7 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 mod flow;
+mod squares;
 
 /// What is the same for the whole document.
 pub(crate) struct Plain {
@@ -121,6 +122,8 @@ impl Plain {
 
     /// `number`: of the page, from 0; `page` itself is asked only for its size and how it was read.
     pub(crate) fn page(&self, blocks: Vec<Block>, page: &Page, number: usize) -> Vec<Block> {
+        let hard = crate::pdf::is_hard(page.loose.iter().map(|l| l.angle));
+        let blocks = squares::lines(if hard { squares::without_codes(blocks) } else { blocks });
         let sheet = (page.width, page.height);
         let mut waiting = Vec::new();
         let mut aside = Vec::new();
@@ -132,6 +135,7 @@ impl Plain {
                 Block::Table(t) if t.on_page.is_some() => {
                     aside.extend(t.rows.into_iter().flatten().flat_map(|c| c.blocks))
                 }
+                Block::Frame(f) => aside.extend(f.blocks),
                 other => rest.push(other),
             }
         }
@@ -605,6 +609,7 @@ impl Plain {
                     }
                 }
                 Block::Table(t) => self.table(t, labels, scene, &mut out),
+                Block::Frame(f) => out.extend(self.opened(f.blocks, labels, scene)),
             }
         }
         out
@@ -819,6 +824,7 @@ impl Plain {
                 }
             }
             Block::Picture(_) => {}
+            Block::Frame(f) => f.blocks.iter_mut().for_each(|b| self.calm(b, cell, wide)),
         }
     }
 
@@ -949,6 +955,7 @@ fn each_run(blocks: &[Block], act: &mut impl FnMut(&Run)) {
             Block::Para(p) => p.runs.iter().for_each(&mut *act),
             Block::Table(t) => t.rows.iter().flatten().for_each(|c| each_run(&c.blocks, act)),
             Block::Picture(_) => {}
+            Block::Frame(f) => each_run(&f.blocks, act),
         }
     }
 }
@@ -957,12 +964,13 @@ fn text_of(p: &Para) -> String {
     p.runs.iter().map(|r| r.text.as_str()).collect()
 }
 
-fn texts<'a>(blocks: &'a [Block], out: &mut Vec<&'a Para>) {
+pub(crate) fn texts<'a>(blocks: &'a [Block], out: &mut Vec<&'a Para>) {
     for b in blocks {
         match b {
             Block::Para(p) => out.push(p),
             Block::Table(t) => t.rows.iter().flatten().for_each(|c| texts(&c.blocks, out)),
             Block::Picture(_) => {}
+            Block::Frame(f) => texts(&f.blocks, out),
         }
     }
 }
@@ -1140,6 +1148,12 @@ fn is_signature(l: &Label, near: &[&Para]) -> bool {
             _ => crossed && (named || POST.is_match(&text)) || named && POST.is_match(&text),
         }
     })
+}
+
+/// Is ink at this place of the sheet a signature?
+pub(crate) fn signs(kind: Shows, at: [i16; 4], near: &[&Para]) -> bool {
+    let l = Label { kind, at, said: String::new(), doubt: false, middle: false };
+    after_post(&l, near).is_some() || is_signature(&l, near)
 }
 
 /// Ink higher than print, right behind a row that is a post and nothing else. When it is long it has taken the name
@@ -1347,6 +1361,7 @@ fn has_text(b: &Block) -> bool {
         Block::Para(p) => p.runs.iter().any(|r| !r.text.trim().is_empty() || r.style.underline && !r.text.is_empty()),
         Block::Table(t) => t.rows.iter().flatten().flat_map(|c| &c.blocks).any(has_text),
         Block::Picture(_) => true,
+        Block::Frame(f) => f.blocks.iter().any(has_text),
     }
 }
 
@@ -1985,6 +2000,7 @@ fn place(b: &Block) -> Option<[i16; 4]> {
         Block::Para(p) => p.origin.at,
         Block::Table(t) => t.rows.iter().flatten().flat_map(|c| &c.blocks).filter_map(place).reduce(together),
         Block::Picture(_) => None,
+        Block::Frame(f) => f.blocks.iter().filter_map(place).reduce(together),
     }
 }
 
@@ -2136,7 +2152,8 @@ mod tests {
     fn thing(kind: Shows, at: [f32; 4]) -> Picture {
         let place = Place::OnPage { left: at[0], top: at[1], behind: true };
         let what = Content { kind, ..Content::default() };
-        Picture { bytes: vec![], format: Format::Png, width: at[2] - at[0], height: at[3] - at[1], place, what }
+        let sort = crate::blocks::Sort::Plain;
+        Picture { sort, bytes: vec![], format: Format::Png, width: at[2] - at[0], height: at[3] - at[1], place, what }
     }
 
     /// A drawing with this ink, in points of the sheet.
@@ -2177,6 +2194,111 @@ mod tests {
 
     const FIRST: &str = "Настоящий договор вступает в силу со дня подписания";
     const SECOND: &str = "и действует до полного исполнения обязательств";
+
+    /// Sheets of random rows, squares, tables, marks and stamps, also over each other and over the edge of the sheet.
+    /// `SHIRMA_GENERATED=<seconds>` makes them for so long.
+    #[test]
+    fn sheets_of_random_things_are_always_written() {
+        const SAID: [&str; 24] = [
+            FIRST,
+            SECOND,
+            "ДОГОВОР",
+            "Продавец:",
+            "Подпись",
+            "М.П.",
+            "________________ В.И.Ланская",
+            "Врач Ромашкина",
+            "7",
+            "И",
+            "",
+            " ",
+            "\t",
+            "–",
+            "Имя / Given name",
+            "12.03.2024",
+            "1 250,00",
+            "Р е ш е н и е",
+            "е\u{301}",
+            "п\u{ad}ро",
+            "\u{2011}",
+            "😀",
+            "А\u{a0}Б",
+            "- 3 -",
+        ];
+        struct Dice(u64);
+        impl Dice {
+            fn to(&mut self, n: u64) -> usize {
+                self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                ((self.0 >> 33) % n) as usize
+            }
+        }
+        fn words(d: &mut Dice) -> Block {
+            let (x, y) = (d.to(640) as i16 - 20, d.to(900) as i16 - 20);
+            let (text, size) = (SAID[d.to(24)], 5.0 + d.to(16) as f32);
+            para(text, [x, y, x + d.to(300) as i16, y + d.to(30) as i16], size)
+        }
+        fn grid(d: &mut Dice, deep: bool) -> Block {
+            let (rows, columns, squares) = (1 + d.to(4), 1 + d.to(if deep { 3 } else { 14 }), d.to(2) == 0);
+            let one = |d: &mut Dice| match d.to(6) {
+                0 => vec![],
+                1 if deep => vec![grid(d, false)],
+                2 => vec![words(d), words(d)],
+                _ if squares => vec![para(["А", "б", "7", " "][d.to(4)], [60, 100, 68, 112], 10.0)],
+                _ => vec![words(d)],
+            };
+            let cells = (0..rows).map(|_| (0..columns).map(|_| one(d)).collect()).collect();
+            let mut out = table(cells, d.to(3) > 0);
+            if let Block::Table(t) = &mut out {
+                t.widths.fill(if squares { 11.0 } else { 90.0 });
+                t.at = (d.to(4) > 0).then(|| [d.to(500) as f32, d.to(800) as f32]);
+            }
+            out
+        }
+        fn mark(d: &mut Dice) -> Block {
+            use Shows::{Decoration, Frame, Hand, Line, Melted, Picture, Sheet, Signature, Stamp, Tick, Unread};
+            let kinds = [
+                Picture,
+                Decoration,
+                Stamp,
+                Signature,
+                Hand,
+                Unread,
+                Tick(true),
+                Tick(false),
+                Sheet,
+                Line,
+                Frame,
+                Melted,
+            ];
+            let (x, y) = (d.to(620) as f32 - 20.0, d.to(880) as f32 - 20.0);
+            let at = [x, y, x + d.to(200) as f32, y + d.to(120) as f32];
+            let mut p = thing(kinds[d.to(12)], at);
+            if d.to(3) == 0 {
+                let round = at.map(|v| v as i16);
+                (p.what.stamp, p.what.lost) = (Some(round), vec![round]);
+                p.what.beside = vec![[round[0], round[1] + 3, round[0] + 30, round[1] + 9]];
+            }
+            Block::Picture(p)
+        }
+        let time =
+            std::env::var("SHIRMA_GENERATED").ok().and_then(|t| t.parse().ok()).map(std::time::Duration::from_secs);
+        let start = std::time::Instant::now();
+        for seed in (0..).take_while(|n| time.map_or(*n < 1500, |t| start.elapsed() < t)) {
+            let mut d = Dice(seed * 7919 + 1);
+            for _ in 0..3 {
+                d.to(2);
+            }
+            let one = |d: &mut Dice| match d.to(8) {
+                0 | 1 => grid(d, true),
+                2 | 3 => mark(d),
+                _ => words(d),
+            };
+            let blocks: Vec<Block> = (0..d.to(12)).map(|_| one(&mut d)).collect();
+            let quality = if seed % 2 == 0 { Quality::Seen } else { Quality::Text };
+            let made = std::panic::catch_unwind(|| written_as(blocks, quality));
+            assert!(made.is_ok(), "seed {seed}");
+        }
+    }
 
     #[test]
     fn pictures_become_marks_at_their_places_and_nothing_is_drawn() {

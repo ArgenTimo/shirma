@@ -437,6 +437,11 @@ struct Secrets {
     values: BTreeSet<Vec<char>>,
     /// Numbers with letters as they sound: «ТУ 5130-417-ШУ» and "TU 5130-417-SHU" are one number.
     codes: BTreeSet<Vec<char>>,
+    /// Names, firms and addresses of several words without spaces and punctuation: together the words are secret though
+    /// each may be an ordinary one. Only the document is searched for them, not the finished file: a mock may keep a part.
+    wholes: BTreeSet<Vec<char>>,
+    /// Firms called by one word.
+    firms: BTreeSet<String>,
     /// Left visible by the person.
     allowed: BTreeSet<String>,
 }
@@ -521,6 +526,17 @@ impl Secrets {
                     s.values.insert(solid(&t).chars().collect());
                 }
             }
+            if named || r.kind == Kind::Org {
+                for part in several_words(r) {
+                    s.wholes.insert(solid(part).chars().collect());
+                }
+            }
+            if r.kind == Kind::Org
+                && let [one] = tokens(without_form(&r.original)).as_slice()
+                && one.1.chars().count() >= 3
+            {
+                s.firms.insert(one.1.to_lowercase());
+            }
             if let Some(domain) = domain(r) {
                 s.values.insert(solid(&domain).chars().collect());
             }
@@ -529,6 +545,12 @@ impl Secrets {
         for list in [&mut s.words, &mut s.names, &mut s.short] {
             list.retain(|w| !open.contains(w));
         }
+        s.firms.retain(|w| !open.contains(w));
+        // Whoever leaves a whole address visible is not asked about its street.
+        s.wholes.retain(|v| {
+            let own: String = v.iter().collect();
+            !open.iter().any(|a| a.contains(&own))
+        });
         s.values.retain(|v| v.len() >= 5 && !open.contains(&v.iter().collect::<String>()));
         s
     }
@@ -584,7 +606,27 @@ impl Secrets {
             named.retain(|r| !dates.iter().any(|d| overlaps(d, r)));
         }
         out.extend(named);
+        if weak {
+            let mut wholes = Self::find(&self.wholes, &squash(text), text);
+            if !wholes.is_empty() {
+                // «до 8 марта 2027 года» is a date, though a hidden firm is called «8 Марта».
+                let dates: Vec<Range<usize>> = lang::dates(text).into_iter().map(|d| d.range).collect();
+                let date = |r: &Range<usize>| dates.iter().any(|d| d.start <= r.start && r.end <= d.end);
+                wholes.retain(|r| !date(r) || is_called(text, r));
+            }
+            out.extend(wholes);
+            out.extend(self.firms_in(text));
+        }
         out
+    }
+
+    /// «ООО РОМАШКА», «"Ромашка"»: the word that a hidden firm is called by, where it is written as a firm.
+    fn firms_in(&self, text: &str) -> Vec<Range<usize>> {
+        if self.firms.is_empty() {
+            return vec![];
+        }
+        let own = tokens(text).into_iter().filter(|(_, t)| self.firms.contains(&t.to_lowercase()));
+        own.map(|(r, _)| r).filter(|r| is_called(text, r)).collect()
     }
 
     fn places(&self, text: &str) -> Vec<Range<usize>> {
@@ -601,15 +643,15 @@ impl Secrets {
 
     fn find(values: &BTreeSet<Vec<char>>, chars: &[Sign], text: &str) -> Vec<Range<usize>> {
         let mut out = Vec::new();
-        for v in values {
-            for w in chars.windows(v.len()) {
-                let last = &w[v.len() - 1];
-                if w[0].1 && last.2 && w.iter().zip(v).all(|((c, ..), k)| c == k) {
-                    let place = w[0].3.start..last.3.end;
-                    // Pieces around a hidden place are not one value.
-                    if !text[place.clone()].contains("    ") {
-                        out.push(place);
-                    }
+        let longest = values.iter().map(Vec::len).max().unwrap_or(0);
+        let letters: Vec<char> = chars.iter().map(|(c, ..)| *c).collect();
+        // From each start of a word to each end of one: a long paper has thousands of values.
+        for (a, first) in chars.iter().enumerate().filter(|(_, first)| first.1) {
+            for (b, last) in chars.iter().enumerate().skip(a).take(longest).filter(|(_, last)| last.2) {
+                let place = first.3.start..last.3.end;
+                // Pieces around a hidden place are not one value.
+                if values.contains(&letters[a..=b]) && !text[place.clone()].contains("    ") {
+                    out.push(place);
                 }
             }
         }
@@ -625,6 +667,52 @@ impl Secrets {
         tokens(value).iter().any(|(_, t)| self.words.contains(&t.to_lowercase()))
             || self.places(value).iter().any(|r| squash(&value[r.clone()]).len() >= 7)
     }
+}
+
+/// Whether the place is written as the title of a firm: in quotes or after a legal form.
+fn is_called(text: &str, r: &Range<usize>) -> bool {
+    const OPEN: [char; 5] = ['«', '"', '“', '„', '”'];
+    let before = text[..r.start].trim_end();
+    before.ends_with(OPEN) && text[r.end..].trim_start().starts_with(['»', '"', '”', '“'])
+        || rules::ends_with_form(before.trim_end_matches(OPEN))
+}
+
+/// «Северный причал» of «ООО «Северный причал»».
+fn without_form(firm: &str) -> &str {
+    let bare = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).count();
+    let rest = rules::after_form(firm).trim_matches(|c: char| !c.is_alphanumeric());
+    if bare(rest) > 0 { rest } else { firm }
+}
+
+/// The value and its parts, as far as each holds several words and one of them is more than a word of any address:
+/// «ул. Лесная, д. 5» gives «ул. Лесная» too, but not «д. 5». A part with one word and a number says nothing alone:
+/// «стр. 2» is a page elsewhere, «1 Мая» is a date.
+fn several_words(r: &Replacement) -> Vec<&str> {
+    const UNITS: &str = " building floor room block office interno int scala piano palazzo квартира кватэра офис корпус \
+        будинок будынак помещение этаж подъезд комната lit лит ";
+    let whole = r.original.as_str();
+    let mut out = vec![whole];
+    match r.kind {
+        Kind::Org => out.push(without_form(whole)),
+        Kind::Address => {
+            let word = |t: &str| t.chars().filter(|c| c.is_alphabetic()).count() >= 2 || keeps(&t.to_lowercase());
+            for part in whole.split([',', ';', '\n', '\t']) {
+                if tokens(part).iter().filter(|(_, t)| word(t)).count() >= 2 {
+                    out.extend([part, part.trim_matches(|c: char| !c.is_alphabetic())]);
+                }
+            }
+        }
+        _ => {}
+    }
+    out.retain(|t| {
+        let all = tokens(t);
+        let name = |w: &str| {
+            let low = w.to_lowercase();
+            w.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !keeps(&low) && !UNITS.contains(&format!(" {low} "))
+        };
+        all.len() >= 2 && all.iter().any(|(_, w)| name(w))
+    });
+    out
 }
 
 /// «Цой» → «Цоя», «Ким» → «Кима».

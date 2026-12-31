@@ -205,6 +205,11 @@ fn restore_file(input: &str, output: &str) -> Result<()> {
     if !(r.missing.is_empty() && r.leftovers.is_empty()) {
         println!("LOOK: not found: {}, words like stand-ins: {}", r.missing.len(), r.leftovers.len());
     }
+    if !r.tight.is_empty() {
+        let mut pages: Vec<usize> = r.tight.iter().map(|t| t.page).collect();
+        pages.dedup();
+        println!("LOOK: {} texts are too long for their places, pages {pages:?}", r.tight.len());
+    }
     std::fs::write(output, r.file)?;
     Ok(())
 }

@@ -454,7 +454,39 @@ pub(crate) fn rules(picture: &Picture, light: &Light, paint: &Paint, scale: f32)
         let at = |share: usize| high[high.len() * share / 100];
         at(50) <= 6 || at(85) - at(15) <= 3
     };
-    across.into_iter().chain(down).filter(|r| whole(r) && thin(r) && !pen(r)).collect()
+    across
+        .into_iter()
+        .chain(down)
+        .filter(|r| whole(r) && thin(r) && !pen(r) && !ends_sheet([r.left, r.right, r.top, r.bottom], picture, scale))
+        .collect()
+}
+
+/// Is this stroke the edge of the paper itself, with the glass of the scanner or a table behind it? `at`: left, right,
+/// top and bottom.
+fn ends_sheet(at: [usize; 4], picture: &Picture, scale: f32) -> bool {
+    let (w, h) = (picture.width, picture.height);
+    let [left, right, top, bottom] = at;
+    let flat = right - left > bottom - top;
+    let (low, high, end) = if flat { (top, bottom, h) } else { (left, right, w) };
+    let near = (24.0 * scale) as usize;
+    let room = (2.5 * scale) as usize;
+    if low > near && high + near < end || low < room + 2 || high + room + 2 >= end {
+        return false;
+    }
+    let mean = |from: usize, to: usize| {
+        let (xs, ys) = if flat { (left..right + 1, from..to) } else { (from..to, top..bottom + 1) };
+        let (mut sum, mut n) = (0.0, 0);
+        for y in ys.start..ys.end.min(h) {
+            for x in xs.start..xs.end.min(w) {
+                sum += f32::from(picture.grey(x, y));
+                n += 1;
+            }
+        }
+        sum / n.max(1) as f32
+    };
+    let (before, after) = (mean(low - room - 1, low - 1), mean(high + 2, high + 2 + room));
+    let (outer, inner) = if low <= near { (before, after) } else { (after, before) };
+    outer < 0.9 * inner
 }
 
 /// Wipes rules off the sheet, so that they are not read as letters.
@@ -682,6 +714,10 @@ impl Rest<'_> {
         if hole || edge && (width.min(height) < 30.0 || solid < 0.02) {
             return None;
         }
+        let thin = width.min(height) < 4.5 && width.max(height) > 8.0 * width.min(height);
+        if thin && ends_sheet([left, right, top, bottom], self.picture, self.scale) {
+            return None;
+        }
         // A photo has no paper inside: it is cut out as a rectangle.
         let photo = solid > 0.4 && width.min(height) > 40.0;
         let pad = if photo { 0 } else { 2 };
@@ -728,7 +764,10 @@ impl Rest<'_> {
         };
         let place = Place::OnPage { left: left as f32 / self.scale, top: top as f32 / self.scale, behind: true };
         let (width, height) = (wide as f32 / self.scale, high as f32 / self.scale);
-        Some((dots, Cut { bytes, format, width, height, place, what: Content::default() }))
+        Some((
+            dots,
+            Cut { bytes, format, width, height, place, sort: crate::blocks::Sort::Plain, what: Content::default() },
+        ))
     }
 }
 
@@ -750,6 +789,17 @@ mod tests {
                 p.data[(y * p.width + x) * 3..][..3].copy_from_slice(&colour);
             }
         }
+    }
+
+    #[test]
+    fn the_edge_of_the_paper_is_no_line() {
+        let mut p = white(1600, 1200);
+        fill(&mut p, 0..1600, 0..24, [150; 3]);
+        fill(&mut p, 900..1200, 24..27, [60; 3]);
+        assert_eq!(found(&p).len(), 0);
+        // A line of a form as near to the edge has paper on both sides.
+        fill(&mut p, 0..1600, 0..24, [255; 3]);
+        assert_eq!(found(&p).len(), 1);
     }
 
     #[test]

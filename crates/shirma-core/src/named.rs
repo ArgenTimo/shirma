@@ -26,7 +26,7 @@ pub(crate) fn stamp(corners: bool, lang: Lang) -> String {
 /// «[логотип/картинка]». Nothing for what is left out.
 pub(crate) fn label(what: Shows, lang: Lang) -> Option<String> {
     let said = match what {
-        Shows::Decoration | Shows::Stamp => return None,
+        Shows::Decoration | Shows::Stamp | Shows::Line | Shows::Frame | Shows::Melted => return None,
         Shows::Tick(on) => return Some(if on { "☒" } else { "☐" }.into()),
         Shows::Picture => PICTURE,
         Shows::Signature => SIGNATURE,

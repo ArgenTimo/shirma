@@ -79,6 +79,24 @@ An empty or very poor answer on a page with visible names is not trusted: the pa
 
 Before saving there is one more search: hidden words and numbers that are still visible elsewhere stop the saving and are shown as exact words, see [Interface](02-ux.md). An ordinary word of a hidden title (`Северный` of `«Северный причал»`) does not count.
 
+A word in capitals right after the role of a person («СУДДЗЯ РЭУТ», «ДИРЕКТОР ПОЛОЗ», "JUDGE MARLOCK") is a surname and is hidden, whatever the model calls it (`after_role` in `detect/evidence.rs`). It must stand in the first case, so «ДИРЕКТОР ШКОЛЫ» and «НОТАРИУС ГОРОДСКОГО ОКРУГА» stay, and it may not be an ordinary word of our lists, a role, a place of work, or an abbreviation («ДИРЕКТОР ТЭЦ»). Not certain are surnames that end like the second case («ГАЛУШКА», «ТОЛСТОЙ»), are ordinary words ("PRICE") or have three letters («КИМ»). After a role such a word is a question if a list of surnames has it, in capitals and with one capital letter («Адвоката Полоза», `surnames_after_role`). The lists are `surnames.txt` and `surnames_east.txt`: 15 000 family names in Cyrillic, 0.3 MB, from Wikidata (CC0), made by `tests/tools/surnames.py`, with four added by hand. After a role in the first case only the first case counts, so «НАЧАЛЬНИК ЦЕХА» is no question although somebody is called Цех.
+
+**An ordinary word after a role is a question** (`detect/role.rs`). «Судья Липень», «ДИРЕКТОР МАЙ», "Judge Butterfly": our lists call the word an ordinary one, so the model was never asked about the line and nobody was told. Now a word with a capital letter in the first case right after a role is at least a question, whatever the lists and the model say. It works in five languages and also:
+
+- over the department: «Начальник отдела кадров Липень», «Директор школы № 5 Май», "Manager of the finance department Price";
+- over the place of a signature: «Директор ______ /Липень/», «Директор (подпись) Май»;
+- in the next cell or line: «Директор | Липень», «Липень | директор».
+
+Not asked: another case («Директор Школы»), a place of work or another role («Директор Клуб», «Секретарь Судья»), an abbreviation («ДИРЕКТОР ТЭЦ»), the rest of a title ("Director General", «Врач Лечащий»), a date ("Director July 2024"), a verb ("ATTORNEY MAY SELL"). In Latin letters there are no cases: there a word is left out if a dictionary has it as nobody's surname (`english.txt`, `nouns.txt`). In capitals «-А» may be the first case or the second («ФЛЕЙТА», «ЗАВОДА»): places of work are left out, the rest is asked about.
+
+A role is a post, a profession, a party of a contract or of a trial, a student or a patient.
+
+Measured without the model on 899 ordinary words that are surnames or could be («Липень», «Дуб», "Butterfly", "Lupo"; from Wikidata, the US Census of 2010 and dictionaries) after ten roles, in capitals and with one capital letter: of 17 980 places 5391 were silent before, 426 are now. What is left are mostly words that are no nouns, and «Бик», «Доктор», which are other words of papers. On our 17 sets of papers with the model nothing hidden was lost and there were three new questions; in the 39 files 44 questions instead of 43.
+
+Still silent, because no role stands there: an ordinary word that opens a sentence («Липень подписал договор»), stands after a verb («Договор подписал Липень»), in a list of people, before the role («Липень, директор школы»), or after a role in another case («приказ директора Липеня»).
+
+A single word that only the model calls a firm, in a line of capitals («ДЛЯ ГВИНТІВ» on a stamp), is a question. A legal form, quotation marks or a known name still hides it. The price: a real firm of one word on such a line is asked about too. Wherever the word stands in another form («ГВИНТ» and «ГВИНТІВ», small letters, the other alphabet), that place is a question as well: what the check before saving would find is what is asked.
+
 A place in capitals alone in a cell of a table («БРАНДИЦЦО», with its postcode beside it) is a question. The heads of tables are not, nor is a word that stands in three cells or more. In an English document the head of the column or an address in the row must speak for it, since there is no dictionary of English nouns.
 
 Labels of forms and heads of tables in five languages are listed in `detect/labels.rs` («УЛИЦА», "POSTCODE", «ЦЕХ», «ДОЛЖНОСТЬ»). A label is never a question, whatever its letters look like. It also tells what stands beside or under it:

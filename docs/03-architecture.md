@@ -33,6 +33,10 @@
 | `scan_page` | Rows, rules and pictures become the blocks of a Word page |
 | `scan_regions` | Seals and logos (PP-DocLayoutV4) |
 | `layout` | From letters on a page to paragraphs, columns and tables |
+| `regions` | Hard pages: is the page one of them, and what stands where on it (docs/16) |
+| `pieces`, `turned`, `boxes`, `scene`, `listing`, `curve` | The parts of a hard page: text and tables at their places, turned blocks, letters in boxes, drawings with captions, listings of a program, text along a line |
+| `measure` | Hard pages: how wide and large the letters must be in the font that Word will use |
+| `check` | Is every letter of a hard page in the Word file once |
 | `shape` | Changes of the person on the page: delete, move, add, inside the Word file itself |
 | `blocks` | What a new Word document consists of, and writing it |
 | `fonts`, `widths` | Fonts of a PDF → fonts of Windows; heights of lines and widths of letters |
@@ -50,6 +54,7 @@
 | `sanitize` | Removing what is not visible on the page |
 | `restore` | Finding mocks in the translation, spelling, assembly |
 | `align`, `fit` | Which paragraphs belong together; putting a translated paragraph into the runs of the original |
+| `grown` | A longer translation on a hard page: narrower and smaller letters until nothing is touched (docs/16) |
 | `numbering` | Words in automatic numbering («Статья %1.») |
 | `vault` | Encrypted cases on disk |
 | `texts` | Localisation: all messages of the core and names of saved files |

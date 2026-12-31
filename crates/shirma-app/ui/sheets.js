@@ -169,10 +169,17 @@ const Sheets = (() => {
   }
   function drawing(d, out, make) {
     const size = kid(d, "extent"), w = emu(size.getAttribute("cx")), h = emu(size.getAttribute("cy"));
-    const link = d.getElementsByTagNameNS("*", "blip")[0]?.getAttributeNS(R, "embed");
-    // A frame with text, or a shape: only its place is shown and what is written there.
-    const img = node(link ? "img" : "div", { width: px(w), height: px(h) }, ...link ? [] : blocks(d.getElementsByTagNameNS(W, "txbxContent")[0] || node("i"), { ...make, width: w }));
-    if (link) { img.alt = ""; Object.assign(img.dataset, { part: make.part, link }); } else Object.assign(img.style, { display: "inline-block", textIndent: 0, outline: "1px solid #999" });
+    const shape = kid(kid(kid(d, "graphic"), "graphicData"), "wsp"), link = shape ? null : d.getElementsByTagNameNS("*", "blip")[0]?.getAttributeNS(R, "embed");
+    let img;
+    if (kid(kid(shape, "txbx"), "txbxContent") && kid(shape, "bodyPr")) img = frame(shape, w, h, make);
+    else {
+      // A shape or a group: only its place is shown and what is written there.
+      img = node(link ? "img" : "div", { width: px(w), height: px(h) }, ...link ? [] : blocks(d.getElementsByTagNameNS(W, "txbxContent")[0] || node("i"), { ...make, width: w }));
+      if (link) { img.alt = ""; Object.assign(img.dataset, { part: make.part, link }); } else {
+        const look = d.getElementsByTagNameNS("*", "spPr")[0], ink = e => color(kid(kid(e, "solidFill"), "srgbClr")?.getAttribute("val")), ln = kid(look, "ln"), edge = ink(ln), fill = ink(look);
+        Object.assign(img.style, { display: "inline-block", textIndent: 0, boxSizing: "border-box" }, fill ? { background: fill, minWidth: "1px", minHeight: "1px" } : { [edge ? "border" : "outline"]: edge ? `${Math.max(1, emu(ln.getAttribute("w")) * U)}px solid ${edge}` : "1px solid #999" });
+      }
+    }
     named(img, "d", d.parentNode, make).dataset.name = kid(d, "docPr")?.getAttribute("name") || "";
     if (d.localName === "inline") { out.append(img); return w; }
     const place = name => emu(kid(kid(d, name), "posOffset")?.textContent), from = name => [kid(d, name)?.getAttribute("relativeFrom"), kid(kid(d, name), "align")?.textContent];
@@ -181,6 +188,69 @@ const Sheets = (() => {
     Object.assign(img.style, { position: "absolute", left: px(place("positionH")), top: px(place("positionV")) });
     make.loose.push({ mark, what: img, behind: d.getAttribute("behindDoc") === "1", across: from("positionH"), down: from("positionV"), size: [w, h] });
     return 0;
+  }
+  /* A text box at a place of the sheet. It lets the pointer through to what lies under it, its text does not. */
+  function frame(shape, w, h, make) {
+    const body = kid(shape, "bodyPr"), is = name => body.getAttribute(name), side = emu(is("lIns")), above = emu(is("tIns")), found = kid(body, "prstTxWarp"), warp = /^text(Plain|Circle|Arch(Up|Down))$/.test(found?.getAttribute("prst")) ? found : null;
+    const turn = (+kid(kid(shape, "spPr"), "xfrm")?.getAttribute("rot") || 0) / 60000, sideways = /^vert(270)?$/.test(is("vert")), wrap = is("wrap") !== "none";
+    const text = blocks(kid(kid(shape, "txbx"), "txbxContent"), { ...make, width: sideways ? h : w - 2 * side });
+    const out = node("div", { width: px(w), height: px(h), boxSizing: "border-box", padding: `${px(above)} ${px(side)}`, overflow: wrap && !warp ? "hidden" : "visible", transform: turn ? `rotate(${turn}deg)` : "", pointerEvents: "none" });
+    if (is("anchor") === "ctr") Object.assign(out.style, { display: "flex", flexDirection: "column", justifyContent: "center" });
+    // Text on its side is an upright box turned around the same middle.
+    out.append(...sideways ? [node("div", { position: "absolute", left: px((w - h) / 2), top: px((h - w) / 2), width: px(h), height: px(w), transform: `rotate(${is("vert") === "vert270" ? 270 : 90}deg)` }, ...text)] : text);
+    for (const p of out.querySelectorAll("p")) {
+      p.style.pointerEvents = "auto";
+      if (warp?.getAttribute("prst") === "textPlain") fill(p, w * U, h * U);
+      else if (warp) curve(p, warp, w * U);
+      else if (!wrap) p.style.whiteSpace = "pre";
+    }
+    return out;
+  }
+  /* Letters that fill the box, as Word and LibreOffice stretch them. */
+  function fill(p, w, h) {
+    const inner = node("span", { display: "inline-block", whiteSpace: "pre", transformOrigin: "0 0", lineHeight: 1.15 }), lines = [[]];
+    let em = 1;
+    for (const e of [...p.childNodes]) {
+      inner.append(e);
+      for (const s of e.localName === "br" ? [e] : e.nodeType === 1 ? [e, ...e.querySelectorAll("br")] : []) if (s.localName === "br") lines.push([]);
+      const f = e.style, size = parseFloat(f?.fontSize);
+      if (!size) continue;
+      em = Math.max(em, size);
+      pen.font = `${f.fontStyle} ${f.fontWeight} ${size}px ${f.fontFamily}`;
+      Object.assign(f, { transform: "", margin: 0, display: "inline", letterSpacing: 0 });
+      lines.at(-1).push([e.textContent, pen.measureText(e.textContent).width]);
+    }
+    const wide = Math.max(1, ...lines.map(l => l.reduce((a, r) => a + r[1], 0))), text = l => l.map(r => r[0]).join("");
+    const above = /[A-ZА-ЯЁ0-9bdfhkltбёйф]/.test(text(lines[0])) ? .73 : .53, below = /[gjpqyруф(),;]/.test(text(lines.at(-1))) ? .21 : 0;
+    // The line stands .93 of the size under the top of its row.
+    const high = (above + below + 1.15 * (lines.length - 1)) * em, y = h / high;
+    inner.style.transform = `translate(0, ${-(.93 - above) * em * y}px) scale(${w / wide}, ${y})`;
+    p.replaceChildren(inner);
+    Object.assign(p.style, { position: "absolute", left: 0, top: 0, margin: 0, textIndent: 0, width: `${wide}px`, whiteSpace: "pre", textAlign: "center" });
+  }
+  /* Letters on a circle as wide as the box. Like in Word, the text stands in the middle of an arc and begins at the left
+     of a full circle; what is longer than the line becomes smaller. */
+  function curve(p, warp, size) {
+    const begin = (+/\d+/.exec(kid(kid(warp, "avLst"), "gd")?.getAttribute("fmla"))?.[0] || 10800000) / 60000, kind = warp.getAttribute("prst"), down = kind === "textArchDown", full = kind === "textCircle";
+    const letters = [];
+    for (const s of p.querySelectorAll("span")) {
+      const f = s.style, em = parseFloat(f.fontSize);
+      pen.font = `${f.fontStyle} ${f.fontWeight} ${em}px ${f.fontFamily}`;
+      pen.fontKerning = "none";
+      const all = [...s.textContent].map(c => node("span", { position: "absolute", pointerEvents: "auto", whiteSpace: "pre", lineHeight: 1, letterSpacing: 0 }, c));
+      all.forEach(c => letters.push({ c, em, width: pen.measureText(c.textContent).width + (parseFloat(f.letterSpacing) || 0) }));
+      Object.assign(f, { display: "inline", transform: "", margin: 0 });
+      s.replaceChildren(...all);
+    }
+    const whole = letters.reduce((a, l) => a + l.width, 0), radius = size / 2, sweep = full ? 360 : ((down ? 2 * (90 - begin) : 2 * (270 - begin)) + 720) % 360;
+    const line = radius * sweep * Math.PI / 180, k = Math.min(1, line / (whole || 1)), degrees = v => v * k / radius * 180 / Math.PI;
+    let at = full ? 180 : down ? 90 + degrees(whole) / 2 : 270 - degrees(whole) / 2;
+    for (const { c, em, width } of letters) {
+      const step = degrees(width) / 2 * (down ? -1 : 1), angle = (at + step) * Math.PI / 180, up = .84 * em; // from the top of a letter to its line
+      at += 2 * step;
+      Object.assign(c.style, { left: `${radius + radius * Math.cos(angle) - width / 2}px`, top: `${radius + radius * Math.sin(angle) - up}px`, width: `${width}px`, transformOrigin: `50% ${up}px`, transform: `rotate(${angle * 180 / Math.PI + (down ? -90 : 90)}deg) scale(${k})` });
+    }
+    Object.assign(p.style, { position: "absolute", inset: 0, margin: 0, textIndent: 0, pointerEvents: "none" });
   }
   function table(t, make) {
     const pr = kid(t, "tblPr"), widths = kids(kid(t, "tblGrid"), "gridCol").map(c => twips(at(c, "w"))), pads = kid(pr, "tblCellMar");
@@ -204,6 +274,9 @@ const Sheets = (() => {
         const width = widths.slice(from, col).reduce((a, b) => a + b, 0);
         const cell = node("td", { padding: `0 ${px(pad[1])} 0 ${px(pad[0])}`, verticalAlign: { center: "middle", bottom: "bottom" }[val(cPr, "vAlign")] || "top", backgroundColor: color(at(kid(cPr, "shd"), "fill")) });
         for (const s in lines) cell.style[`border${s[0].toUpperCase()}${s.slice(1)}`] = lines[s];
+        // A gradient towards a corner has its middle on the line between the two other corners.
+        const across = [["tl2br", "to top right"], ["tr2bl", "to bottom right"]].map(([name, to]) => [kid(sides, name), to]).filter(([b]) => b && at(b, "val") !== "nil");
+        cell.style.backgroundImage = across.map(([b, to]) => { const half = Math.max(1, (+at(b, "sz") || 4) / 8 * U) / 2, c = color(at(b, "color")) || "#000"; return `linear-gradient(${to}, transparent calc(50% - ${half}px), ${c} calc(50% - ${half}px), ${c} calc(50% + ${half}px), transparent calc(50% + ${half}px))`; }).join(", ");
         cell.colSpan = span;
         if (merge) merged.set(from, cell); else merged.delete(from);
         const turn = val(cPr, "textDirection"), inside = blocks(c, { ...make, width: turn ? height || 200 : width - pad[0] - pad[1] });

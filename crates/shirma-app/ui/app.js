@@ -510,7 +510,7 @@ async function showPage(n) {
 
 /* What a removed thing is called, and what belongs to it. */
 function goneName(g) {
-  const [, name, kind] = /name="((\w+) \d+)/.exec(g.xml.slice(0, 4000)) || [], words = [...g.xml.matchAll(/<w:t(?: [^>]*)?>([^<]*)</g)].map(m => m[1]).join("").trim();
+  const [, name, kind] = /name="((\w+(?: and \w+)?) \d+)/.exec(g.xml.slice(0, 4000)) || [], words = [...g.xml.matchAll(/<w:t(?: [^>]*)?>([^<]*)</g)].map(m => m[1]).join("").trim();
   const plain = new DOMParser().parseFromString(words, "text/html").documentElement.textContent;
   if (g.kind === "d") return { key: kind === "Stamp" ? `${g.part} ${name}` : null, text: T.goneKinds[kind] || T.goneKinds.Picture };
   return { key: null, text: g.kind === "p" && plain ? `«${plain.length > 24 ? `${plain.slice(0, 22)}…` : plain}»` : T.goneKinds[g.kind] };
@@ -523,7 +523,7 @@ const sameThing = (a, b) => a.part === b.part && a.kind === b.kind && a.n === b.
    Correcting on the page itself. What is chosen is only a number in the Word file: the core changes the file and the
    page is drawn anew from it. */
 function byHand(s, { n, right, tools, here, redraw }) {
-  const { id } = s, last = { p: null };
+  const { id } = s, last = { p: null, word: null };
   let writing = null, working = false;
   let removed = [];
   const item = (e, kind) => ({ part: e.dataset.part, kind, n: +e.dataset[KINDS[kind]] });
@@ -537,6 +537,8 @@ function byHand(s, { n, right, tools, here, redraw }) {
     return null;
   };
   const loose = x => { const e = all(x)[0]; return !!e && (x.kind === "d" || x.kind === "t") && e.style.position === "absolute"; };
+  /* A stamp that could not be parted from what it covers: there may be words that nobody has read. */
+  const melted = x => x.kind === "d" && all(x).some(e => /^Stamp and signature/.test(e.dataset.name));
   const line = x => x.kind === "p" ? s.c.lines.find(l => l.part === x.part && l.n === x.n) : null;
   const words = x => {
     if (x.kind === "p") return x;
@@ -558,15 +560,29 @@ function byHand(s, { n, right, tools, here, redraw }) {
     const undo = button(T.shapeUndo, "plain", () => s.core ? backUndo() : s.later ? decide("undo") : step("compare_undo")), redo = button(T.shapeRedo, "plain", () => step("compare_redo"));
     undo.disabled = !s.c.undo && !(s.core && (table?.r.can_undo || table?.typed));
     redo.disabled = !s.c.redo;
+    const top = tools.children.length ? right.getBoundingClientRect().top : null, was = right.scrollTop;
+    tools.style.minHeight = "";
     tools.replaceChildren(el("div", { className: "row" }, ...x ? [
       single ? null : el("b", { textContent: T.shapeChosen(s.chosen.length) }),
-      written ? button(T.fix, "plain", () => write(text)) : null, button(T.shapeDelete, "plain", remove), button(T.shapeUp, "plain", () => shift(-1)), button(T.shapeDown, "plain", () => shift(1)),
+      written ? button(T.fix, "plain", () => write(text)) : null, ...firm() ? [] : [button(T.shapeDelete, "plain", remove), button(T.shapeUp, "plain", () => shift(-1)), button(T.shapeDown, "plain", () => shift(1)),
       single ? button(T.shapeAdd, "plain", () => add(single)) : null,
       cell ? button(T.shapeRow, "plain", () => choose([item(cell, "r")])) : null,
-      single && (cell || single.kind === "r") ? button(T.shapeTable, "plain", () => choose([item(all(single)[0].closest("table"), "t")])) : null, many,
-    ].filter(Boolean) : [el("span", { className: "soft", textContent: s.core ? T.backPageHelp : asSent ? T.sentHelp : s.later ? T.hideHint : T.shapeHint })]), el("div", { className: "row" }, undo, s.later ? null : redo));
+      single && (cell || single.kind === "r") ? button(T.shapeTable, "plain", () => choose([item(all(single)[0].closest("table"), "t")])) : null, many],
+    ].filter(Boolean) : [el("span", { className: "soft", textContent: firm() ? T.backFirmHelp : s.core ? T.backPageHelp : asSent ? T.sentHelp : s.later ? T.hideHint : T.shapeHint })]), el("div", { className: "row" }, undo, s.later ? null : redo), ...s.chosen.some(melted) ? [el("p", { className: "under-stamp", textContent: T.underStamp })] : []);
+    if (top !== null) stay(right.getBoundingClientRect().top - top, was);
     if (held) [...tools.querySelectorAll("button:enabled")].find(b => b.textContent === held)?.focus({ preventScroll: true });
     if (document.activeElement === document.body) right.focus({ preventScroll: true });
+  };
+  /* The bar may have become higher or lower. The page stays where it is under the pointer: the next press, or the second
+     one of a double click, must not fall on something else. */
+  const stay = (by, was) => {
+    if (Math.abs(by) < 1) return;
+    // `was` is read before the change: a higher view may have scrolled back by itself.
+    const to = was + by, room = right.scrollHeight - (parseFloat(right.style.getPropertyValue("--more")) || 0) - right.clientHeight;
+    right.style.setProperty("--more", `${Math.max(0, Math.ceil(to - room))}px`);
+    right.scrollTop = to;
+    // At the top of the page there is nothing to scroll back: the bar keeps its height.
+    if (to < 0) tools.style.minHeight = `${tools.offsetHeight - to}px`;
   };
   // A button of the bar is drawn anew after its work, and the keyboard stays on it.
   let pushed = "";
@@ -598,7 +614,10 @@ function byHand(s, { n, right, tools, here, redraw }) {
     queue = job.catch(() => {});
     try { await job; } finally { working = false; }
   };
-  const change = (act, items, more = {}) => alone(async () => take(await core(s.core?.change || "compare_change", { id, state: s.c.state, act, items, ...more })));
+  /* The finished pages of a hard paper: its boxes belong to the original, and only the words of the translation are put
+     right here. */
+  const firm = () => !!s.c.firm;
+  const change = (act, items, more = {}) => firm() ? notice(T.backFirm) : alone(async () => take(await core(s.core?.change || "compare_change", { id, state: s.c.state, act, items, ...more })));
   const back = ids => change("back", [], { ids });
   /* Lines for the stamps of the original, all of them or one. A line with the words of the person is not lost silently. */
   const stamps = async (act, own) => {
@@ -614,6 +633,7 @@ function byHand(s, { n, right, tools, here, redraw }) {
   };
   const step = command => alone(async () => take(await core(command, { id })));
   const remove = async () => {
+    if (firm()) return notice(T.backFirm);
     await change("delete", s.chosen);
     if (here === screen) { choose([]); right.focus({ preventScroll: true }); }
   };
@@ -688,11 +708,13 @@ function byHand(s, { n, right, tools, here, redraw }) {
   };
   const write = x => {
     const l = line(x);
-    if (!l || l.fixed) return notice(T.shapeFixed);
-    field(x, l.text, T.fix, [T.fixSave, T.fixCancel], async text => {
-      if (text === l.text) return;
+    if (!l || l.fixed) return notice(firm() ? T.backFirmLine : T.shapeFixed);
+    // The words of the translation behind the line of the finished file.
+    const { i, text: was } = l.own || l;
+    field(x, was, T.fix, [T.fixSave, T.fixCancel], async text => {
+      if (text === was) return;
       if (!text.trim()) return change("delete", [x]);
-      await alone(async () => { const c = await core(s.core?.edit || "edit", { id, paragraph: l.i, text }); await take({ ...c, items: [x] }); });
+      await alone(async () => { const c = await core(s.core?.edit || "edit", { id, paragraph: i, text }); await take({ ...c, items: [x] }); });
     });
   };
   const add = x => field(x, "", T.shapeNew, [T.shapeAddDone, T.shapeAddCancel], async text => {
@@ -716,12 +738,19 @@ function byHand(s, { n, right, tools, here, redraw }) {
   // ---- the mouse
   /* Everything under the pointer, the smallest thing first. A line counts as large as its words. Where it has none, the
      picture there is meant; the frame around the page comes last. */
-  const isFrame = b => /^Frame/.test(b.dataset.name);
+  /* A translation may come back without the names. There something as large as the page is taken for a frame. */
+  const isFrame = b => {
+    if (!/^Object/.test(b.dataset.name)) return /^Frame/.test(b.dataset.name);
+    const r = b.getBoundingClientRect(), page = b.closest(".leaves")?.getBoundingClientRect();
+    return !!page && r.width > .6 * page.width && r.height > .4 * page.height;
+  };
+  // A line is too thin to be hit exactly.
+  const isThin = r => Math.min(r.width, r.height) < 8;
   const under = e => {
     if (e.target.closest(".over, .give")) return [];
     const list = [], size = r => r.width * r.height;
     const add = (x, area) => { if (!list.some(y => sameThing(x, y))) list.push(Object.assign(x, { area })); };
-    last.p = null;
+    last.p = last.word = null;
     for (const t of document.elementsFromPoint(e.clientX, e.clientY)) {
       if (!right.contains(t) || t.closest("[data-gone]")) continue;
       const leaves = t.closest(".leaves"), sheet = leaves && size(leaves.getBoundingClientRect()), box = t.closest("[data-d]");
@@ -730,21 +759,25 @@ function byHand(s, { n, right, tools, here, redraw }) {
       if (p && p.dataset.n !== undefined) {
         const word = [...p.querySelectorAll("span")].find(w => [...w.getClientRects()].some(r => r.left <= e.clientX && e.clientX <= r.right && r.top <= e.clientY && e.clientY <= r.bottom));
         last.p ??= item(p, "p");
+        if (word) last.word ??= item(p, "p");
         // A text box is one thing; pressed once more it lets its lines be chosen.
         const own = p.closest("[data-d]");
         if (own && own.querySelectorAll("p").length < 2) add(item(own, "d"), size(own.getBoundingClientRect()));
         else if (own) { const area = size(own.getBoundingClientRect()); add(item(own, "d"), area); add(item(p, "p"), area + 1); }
         else add(item(p, "p"), word ? [...p.querySelectorAll("span")].reduce((sum, w) => sum + size(w.getBoundingClientRect()), 0) : .45 * sheet);
       }
-      if (box && !isFrame(box)) add(item(box, "d"), size(box.getBoundingClientRect()));
+      if (box && !isFrame(box) && !isThin(box.getBoundingClientRect())) add(item(box, "d"), size(box.getBoundingClientRect()));
       const table = t.closest("table[data-t]");
       if (table) add(item(table, "t"), Math.max(size(table.getBoundingClientRect()), .46 * sheet));
     }
     // A frame is its line: it is chosen there and never from inside, where everything else is.
     const on = (r, d) => e.clientX > r.left - d && e.clientX < r.right + d && e.clientY > r.top - d && e.clientY < r.bottom + d;
+    const words = e.target.closest("span"), over = Math.min(...list.filter(x => x.kind === "d").map(x => x.area));
     for (const b of right.querySelectorAll("[data-d]")) {
       const q = b.getBoundingClientRect();
-      if (isFrame(b) && !b.closest("[data-gone]") && on(q, 6) && !on(q, -6)) add(item(b, "d"), e.target.closest("span") ? Infinity : 0);
+      // What lies over a line, like a signature, comes before it.
+      if (isThin(q) && q.width && !b.closest("[data-gone]") && on(q, 5)) { add(item(b, "d"), words ? Infinity : over < Infinity ? over + 1 : 0); continue; }
+      if (isFrame(b) && !b.closest("[data-gone]") && on(q, 6) && !on(q, -6)) add(item(b, "d"), words ? Infinity : 0);
     }
     return list.sort((a, b) => a.area - b.area).map(({ part, kind, n }) => ({ part, kind, n }));
   };
@@ -769,7 +802,7 @@ function byHand(s, { n, right, tools, here, redraw }) {
     if (!x || pressed.more) return;
     const list = held ? s.chosen : together(x);
     // After the search the mouse selects words: only what is chosen already, or has no words here, is pulled.
-    if (list.every(loose) && (held || !s.later || !e.target.closest("span"))) pressed.list = list;
+    if (!firm() && list.every(loose) && (held || !s.later || !e.target.closest("span"))) pressed.list = list;
   });
   right.addEventListener("pointermove", e => {
     if (!pressed?.list) return;
@@ -798,7 +831,12 @@ function byHand(s, { n, right, tools, here, redraw }) {
     right.focus({ preventScroll: true });
   });
   right.addEventListener("pointercancel", () => { pressed = null; redraw(); });
-  right.addEventListener("dblclick", e => { if (!writing && s.chosen.length && !e.target.closest(".over")) { const x = words(s.chosen[0]); if (x && line(x)?.text.trim()) { choose([s.chosen[0]]); run(() => write(x)); } } });
+  right.addEventListener("dblclick", e => {
+    if (writing || !s.chosen.length || e.target.closest(".over")) return;
+    // The first press may have chosen what lies around the words: a table, a drawing. The words under the pointer are meant.
+    const own = words(s.chosen[0]), x = own || last.word;
+    if (x && line(x)?.text.trim()) { choose([own ? s.chosen[0] : x]); run(() => write(x)); }
+  });
 
   // ---- the keyboard
   /* Everything that can be chosen on this page, from top to bottom. */
@@ -846,7 +884,7 @@ function byHand(s, { n, right, tools, here, redraw }) {
       return;
     }
     if (!arrows) return;
-    if (s.chosen.every(loose)) return stop(() => nudge(arrows[0] * (e.shiftKey ? 10 : 2), arrows[1] * (e.shiftKey ? 10 : 2)));
+    if (s.chosen.every(loose) && !firm()) return stop(() => nudge(arrows[0] * (e.shiftKey ? 10 : 2), arrows[1] * (e.shiftKey ? 10 : 2)));
     if (arrows[1]) stop(() => run(() => shift(arrows[1])));
   };
   for (const e of [right, tools]) e.addEventListener("keydown", typed);
@@ -1293,7 +1331,7 @@ function showPaper(n) {
   const smaller = button(T.smaller, "plain", () => zoom(-1)), larger = button(T.larger, "plain", () => zoom(1));
   const look = s.c.looks[n - 1] === n ? button(T.showOriginal, "plain", () => openLook(n)) : null;
   document.querySelector(".paper-view").replaceChildren(
-    el("div", { className: "bar-top" }, el("h1", s.core ? { textContent: T.backPage, title: T.backPageHelp } : asSent ? { textContent: T.sentTitle, title: T.sentHelp } : { textContent: T.reviewTitle, title: T.reviewHelp }), el("div", { className: "row" }, go(T.compareBack, n - 1), el("b", { className: "count", textContent: T.comparePage(n, count), "aria-live": "polite" }), go(T.compareNext, n + 1), smaller, larger, look, s.core ? null : button(T.rework, "link", reworkSearched))),
+    el("div", { className: "bar-top" }, el("h1", s.core ? { textContent: s.c.firm ? T.backFirmPage : T.backPage, title: s.c.firm ? T.backFirmHelp : T.backPageHelp } : asSent ? { textContent: T.sentTitle, title: T.sentHelp } : { textContent: T.reviewTitle, title: T.reviewHelp }), el("div", { className: "row" }, go(T.compareBack, n - 1), el("b", { className: "count", textContent: T.comparePage(n, count), "aria-live": "polite" }), go(T.compareNext, n + 1), smaller, larger, look, s.core ? null : button(T.rework, "link", reworkSearched))),
     tools, el("section", { className: "side-two" }, right), notes);
   s.later = r => { if (here === screen) s.took ? s.took(r) : drawReview(same(r)); };
   s.store = null;
@@ -1315,7 +1353,7 @@ function showPaper(n) {
     hand.ghosts();
     hand.frame();
     s.marked?.();
-    notes.replaceChildren(...[hand.gone(), pictures && el("p", { textContent: s.core ? T.grayBack : asSent ? T.graySent : T.keptShort(pictures) })].filter(Boolean));
+    notes.replaceChildren(...[hand.gone(), pictures && !s.c.firm && el("p", { textContent: s.core && !s.c.firm ? T.grayBack : asSent ? T.graySent : T.keptShort(pictures) })].filter(Boolean));
   };
   s.redraw = fit;
   fit();
@@ -1338,9 +1376,9 @@ function fill(s, box) {
   const names = new Set();
   for (const i of box.pictures) {
     const name = `${i.dataset.part} ${i.dataset.link}`;
-    if (i.dataset.gone === undefined) { names.add(name); i.classList.add("kept"); }
+    if (i.dataset.gone === undefined) { names.add(name); if (!s.c.firm) i.classList.add("kept"); }
     // The translator gets a grey field of the same size.
-    if (asSent || s.core) { i.classList.add("gray"); continue; }
+    if (asSent || s.core && !s.c.firm) { i.classList.add("gray"); continue; }
     (s.crops ??= new Map()).has(name) || s.crops.set(name, core("crop", { id: s.id, part: i.dataset.part, link: i.dataset.link }).catch(() => ""));
     s.crops.get(name).then(src => { if (src) i.src = src; });
   }
@@ -1627,7 +1665,7 @@ function selected(range) {
       lines.set(p.dataset.i, { ...had, from: Math.min(had.from, at + a), to: Math.max(had.to, at + b) });
     }
   }
-  if (paging) return [...lines.values()].filter(x => current.lines[x.paragraph].text.slice(x.from, x.to).trim());
+  if (paging) return [...lines.values()].filter(x => paging.c.lines[x.paragraph].text.slice(x.from, x.to).trim());
   for (const p of document.querySelectorAll(".sheet > p")) {
     if (!range.intersectsNode(p)) continue;
     const whole = document.createRange();
@@ -1837,7 +1875,13 @@ async function changeRow(command, args = {}, on) {
   table.r = r;
   const page = paging.c, list = rowsOf(r), order = rowsOf(before).map(x => x.id), left = on ? list.filter(x => x.state !== "ready") : [];
   const next = left.find(x => order.indexOf(x.id) > order.indexOf(was)) || left[0];
-  paging.c = pageOfRows({ ...page, paragraphs: undefined });
+  if (page.firm) {
+    // The words of the finished pages have changed as well.
+    const c = pageOfRows(await core("returning_page", { id }));
+    if (mine !== screen || !table) return;
+    const drawn = paging.plain ? null : drawAll(c, paging.drawn);
+    Object.assign(paging, { c, drawn: drawn || lineByLine(c), plain: !drawn });
+  } else paging.c = pageOfRows({ ...page, paragraphs: undefined });
   await redrawBack(next ? next.id : was);
 }
 /* Words typed into a row count without its button: whoever goes on to another row or saves must not lose them. If they
@@ -1984,6 +2028,7 @@ function done(r, id) {
   show(3, el("div", { className: "page" },
     el("h1", { textContent: T.doneTitle }), el("p", { textContent: T.doneText }), el("div", { className: "path", textContent: r.path }),
     r.frame ? null : el("p", { className: "soft", textContent: T.notFrame }),
+    r.tight.length ? el("div", { className: "box" }, el("h2", { textContent: T.tightTitle(r.tight.length) }), el("p", { textContent: T.tightHelp }), el("ul", {}, ...r.tight.map(t => el("li", {}, el("b", { textContent: T.tightPage(t.page) }), short(t.text))))) : null,
     el("div", { className: "row stick" }, button(T.openWord, "big", () => send("open_file", { path: r.path })), button(T.showFile, "plain", () => send("reveal", { path: r.path })), button(T.backToTable, "plain", () => returning(id)), button(T.again, "link", home))));
   dropped = null;
 }

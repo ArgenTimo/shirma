@@ -6,7 +6,7 @@
 use crate::docx::Cell;
 use crate::lang::skeleton;
 use crate::mock::name_words;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// A paragraph with text.
@@ -14,6 +14,10 @@ pub(crate) struct Unit<'a> {
     pub text: &'a str,
     pub part: &'a str,
     pub cell: Option<Cell>,
+    /// The text box of the original in which it stands.
+    pub home: Option<usize>,
+    /// For the translation: units of the original whose marks stand in this paragraph.
+    pub marks: Vec<usize>,
 }
 
 /// Paragraphs that say the same: one of the two ranges holds exactly one paragraph.
@@ -74,7 +78,7 @@ impl<'a> Side<'a> {
         if list.windows(2).any(|w| w[0].part != w[1].part) {
             return NEVER;
         }
-        let seams = list.windows(2).filter(|w| w[0].cell != w[1].cell).count();
+        let seams = list.windows(2).filter(|w| w[0].cell != w[1].cell || w[0].home != w[1].home).count();
         -0.2 * (list.len() - 1) as f32 - 0.5 * seams as f32
     }
 }
@@ -115,7 +119,15 @@ struct Aligner<'a> {
     growth: f32,
     /// Text pasted from a chat has no tables at all.
     flat: bool,
+    /// For every paragraph of the translation, the paragraphs of text boxes whose marks it holds, and whether a
+    /// paragraph of the original has its mark somewhere. Empty when no mark came back.
+    marked: Vec<Vec<usize>>,
+    claimed: Vec<bool>,
 }
+
+/// What a mark says for or against a pair. A number shared by both says more: a service may put texts back in
+/// another order.
+const MARK: f32 = 2.5;
 
 /// `word/header2.xml` → `header`.
 fn kind(part: &str) -> &str {
@@ -123,6 +135,19 @@ fn kind(part: &str) -> &str {
 }
 
 impl Aligner<'_> {
+    /// What the marks of the text boxes say about a pair; nothing for ordinary paragraphs.
+    fn hint(&self, ours: Range<usize>, theirs: Range<usize>) -> f32 {
+        if self.marked.is_empty() {
+            return 0.0;
+        }
+        let mut named = self.marked[theirs.clone()].iter().flatten();
+        let own = named.clone().any(|o| ours.contains(o));
+        let strange = named.any(|o| !ours.contains(o));
+        let elsewhere =
+            ours.clone().any(|o| self.claimed[o] && !self.marked[theirs.clone()].iter().flatten().any(|m| *m == o));
+        MARK * (f32::from(u8::from(own)) - f32::from(u8::from(strange)) - f32::from(u8::from(elsewhere)))
+    }
+
     fn score(&self, i: usize, p: usize, j: usize, q: usize) -> f32 {
         let (x, y) = (&self.ours.spans[p - 1][i], &self.theirs.spans[q - 1][j]);
         let (a, b) = (&self.ours.units[i], &self.theirs.units[j]);
@@ -145,6 +170,7 @@ impl Aligner<'_> {
         }
         let length = x.length * self.growth;
         let mut out = shared + length.min(y.length) / length.max(y.length) - 0.5;
+        out += self.hint(i..i + p, j..j + q);
         if x.digits && y.digits && !number {
             out -= 1.0;
         } else if x.digits != y.digits {
@@ -246,13 +272,17 @@ pub(crate) fn align(ours: &[Unit], theirs: &[Unit]) -> Vec<Link> {
         f.marks.iter().for_each(|m| count[*m as usize] += 1);
     }
     let size = |s: &Side| s.spans[0].iter().map(|f| f.length).sum::<f32>();
-    let aligner = Aligner {
+    let mut aligner = Aligner {
         weight: count.iter().map(|c| if *c <= 4 { 2.0 } else { 1.2 }).collect(),
         growth: (size(&b) / size(&a)).clamp(0.8, 1.25),
         flat: !theirs.iter().any(|u| u.cell.is_some()),
+        marked: vec![],
+        claimed: vec![],
         ours: a,
         theirs: b,
     };
+    let captions = captions(&aligner);
+    trust(&mut aligner, &captions);
     // The same number of paragraphs in the same places is the strongest sign. One paragraph merged and another split
     // give the same number too, but then the chain is clearly better.
     let place = |u: &Unit| u.cell.map(|c| (c.table, c.row, c.column));
@@ -260,6 +290,14 @@ pub(crate) fn align(ours: &[Unit], theirs: &[Unit]) -> Vec<Link> {
     let shape = alike(&|x, y| kind(x.part) == kind(y.part) && (aligner.flat || x.cell.is_some() == y.cell.is_some()));
     let scores: Vec<f32> = if shape { (0..n).map(|i| aligner.score(i, 1, i, 1)).collect() } else { vec![] };
     let straight = || (0..n).map(|i| Link { ours: i..i + 1, theirs: i..i + 1 }).collect();
+    // Captions of a drawing have no order of their own: one that names the number of another has changed places.
+    let astray = |i: usize| {
+        ours[i].home.is_some()
+            && scores[i] <= 0.0
+            && aligner.theirs.spans[0][i].marks.iter().any(|m| captions.contains(m))
+            || aligner.hint(i..i + 1, i..i + 1) < 0.0
+    };
+    let shape = shape && !(0..n).any(astray);
     if shape && scores.iter().all(|s| *s > 0.0) {
         return straight();
     }
@@ -287,6 +325,34 @@ pub(crate) fn align(ours: &[Unit], theirs: &[Unit]) -> Vec<Link> {
     swell(&aligner, &mut links);
     moved(&aligner, &mut links);
     links
+}
+
+/// Rare numbers and names in the text boxes of the original.
+fn captions(aligner: &Aligner) -> HashSet<u32> {
+    let ours = &aligner.ours;
+    let boxed = ours.spans[0].iter().zip(ours.units).filter(|(_, u)| u.home.is_some());
+    boxed.flat_map(|(f, _)| f.marks.iter().copied()).filter(|m| aligner.weight[*m as usize] >= 2.0).collect()
+}
+
+/// Takes the marks that came back. A mark whose text clearly belongs to another caption says nothing: the service
+/// wrote the texts back in another order.
+fn trust(aligner: &mut Aligner, captions: &HashSet<u32>) {
+    let (ours, theirs) = (&aligner.ours, &aligner.theirs);
+    if theirs.units.iter().all(|u| u.marks.is_empty()) {
+        return;
+    }
+    let real = |j: usize| -> Vec<usize> {
+        let text = &theirs.spans[0][j].marks;
+        let shares = |i: usize| ours.spans[0][i].marks.iter().any(|m| text.contains(m));
+        let known = theirs.units[j].marks.iter().copied().filter(|i| *i < ours.units.len());
+        let list: Vec<usize> = known.collect();
+        let another = || text.iter().any(|m| captions.contains(m));
+        if list.iter().any(|i| shares(*i)) || !another() { list } else { vec![] }
+    };
+    let marked: Vec<Vec<usize>> = (0..theirs.units.len()).map(real).collect();
+    let mut claimed = vec![false; ours.units.len()];
+    marked.iter().flatten().for_each(|i| claimed[*i] = true);
+    (aligner.marked, aligner.claimed) = (marked, claimed);
 }
 
 /// A short paragraph joined to a long neighbour hardly changes its length, so the chain leaves it alone. Its numbers
@@ -345,7 +411,9 @@ fn swell(aligner: &Aligner, links: &mut [Link]) {
     for link in links.iter_mut().filter(|l| l.theirs.len() == 1) {
         let whole = aligner.theirs.spans[0][link.theirs.start].length;
         let mut room = whole - link.ours.clone().map(length).sum::<f32>();
-        if room < whole * 0.3 || room < 20.0 {
+        // Captions of a drawing written in one line are short.
+        let least = if units[link.ours.start].home.is_some() { 3.0 } else { 20.0 };
+        if room < whole * 0.3 || room < least {
             continue;
         }
         let first = &units[link.ours.start];
@@ -382,6 +450,11 @@ fn moved(aligner: &Aligner, links: &mut Vec<Link>) {
             let (x, y) = (&aligner.ours.spans[0][*i], &aligner.theirs.spans[0][*j]);
             let shared: f32 = x.marks.iter().filter(|m| y.marks.contains(m)).map(|m| aligner.weight[*m as usize]).sum();
             let ratio = x.length.min(y.length) / x.length.max(y.length);
+            let hint = aligner.hint(*i..*i + 1, *j..*j + 1);
+            if hint > 0.0 {
+                pairs.push((shared + ratio + hint, *i, *j));
+                continue;
+            }
             // One common number is a coincidence.
             if shared >= 1.2 && ratio > 0.5 && shared + ratio > 2.4 {
                 pairs.push((shared + ratio, *i, *j));
@@ -406,7 +479,9 @@ mod tests {
 
     fn links(ours: &[&str], theirs: &[&str]) -> Vec<(Range<usize>, Range<usize>)> {
         fn units<'a>(list: &[&'a str]) -> Vec<Unit<'a>> {
-            list.iter().map(|text| Unit { text, part: "word/document.xml", cell: None }).collect()
+            list.iter()
+                .map(|text| Unit { text, part: "word/document.xml", cell: None, home: None, marks: vec![] })
+                .collect()
         }
         align(&units(ours), &units(theirs)).into_iter().map(|l| (l.ours, l.theirs)).collect()
     }

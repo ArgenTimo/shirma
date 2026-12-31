@@ -5,7 +5,7 @@
 
 use crate::blocks::{
     self, Align, Block, Cell, Color, Content, Edge, Format, Leader, Origin, PAGE, PAGES, Para, Picture, Pitch, Place,
-    Raise, Run, Section, Shows, Stand, Style, Tab, TabKind, Table, Turn,
+    Raise, Run, Section, Shows, Sort, Stand, Style, Tab, TabKind, Table, Turn,
 };
 use crate::docx::Package;
 use crate::fonts;
@@ -156,6 +156,10 @@ fn laid(pages: &[Page], plain: Option<&Plain>) -> (Package, Vec<Origin>) {
     // In a scan `ocr` has looked at the image itself, and a doubt about a number is reported there.
     let printed = pages.iter_mut().filter(|p| p.quality != Quality::Seen);
     printed.for_each(|p| footnote_marks(&mut p.glyphs));
+    // The text form has no places, so it needs neither boxes nor drawings.
+    if plain.is_none() {
+        hard_pages(&mut pages);
+    }
     let (running, start) = take_running(&mut pages);
     let words = Rc::new(Words::collect(&pages));
     let mut out: Vec<Section> = Vec::new();
@@ -169,6 +173,9 @@ fn laid(pages: &[Page], plain: Option<&Plain>) -> (Package, Vec<Origin>) {
                 }
                 blocks = plain.page(blocks, &pages[from], from);
                 margins = Plain::margins(margins);
+            } else if pages[from].quality != Quality::Text {
+                // Hard pages of a PDF know their things already.
+                crate::apart::things(&mut blocks, size);
             }
             came_from(&mut blocks, from);
             let size = plain.map_or(size, |p| p.sheet(from, size));
@@ -192,7 +199,143 @@ fn laid(pages: &[Page], plain: Option<&Plain>) -> (Package, Vec<Origin>) {
         out.push(section);
         from = end;
     }
-    blocks::write(&out)
+    let (mut package, warnings) = blocks::write(&out);
+    crate::grown::hold(&mut package);
+    (package, warnings)
+}
+
+/// Pages of drawings and turned text are built region by region and then go the way of a scanned page. All others
+/// stay as they are.
+fn hard_pages(pages: &mut [Page]) {
+    let plan = |p: &Page| if p.blocks.is_none() && p.quality == Quality::Text { crate::regions::plan(p) } else { None };
+    let plans: Vec<_> = pages.iter().map(plan).collect();
+    if plans.iter().all(Option::is_none) {
+        return;
+    }
+    let words = Rc::new(Words::collect(pages));
+    for (p, plan) in pages.iter_mut().zip(plans) {
+        if let Some(plan) = plan {
+            p.blocks = crate::regions::page(p, &plan, &words);
+        }
+    }
+}
+
+/// What `regions` has to know about crossing lines to tell a table from a drawing.
+pub(crate) struct Lattice {
+    pub rect: Rect,
+    /// Which part of the outline is drawn or is the edge of a coloured ground.
+    pub rim: f32,
+    /// Its cells: rectangles around the squares of the grid with no line between them.
+    pub cells: Vec<Rect>,
+}
+
+/// Everything on the page that `region` would take for a table, outer and inner ones alike. Boxes to tick are not.
+pub(crate) fn lattices(page: &Page) -> Vec<Lattice> {
+    grids(page)
+        .0
+        .iter()
+        .filter(|g| !(g.xs.len() == 2 && g.ys.len() == 2 && g.rect().height() < 18.0))
+        .map(lattice)
+        .collect()
+}
+
+fn lattice(g: &Grid) -> Lattice {
+    let (cols, rows) = (g.xs.len() - 1, g.ys.len() - 1);
+    let rect = g.rect();
+    let mut rim = 0.0;
+    for c in 0..cols {
+        let sides = [g.ys[0], g.ys[rows]].iter().filter(|y| g.wall(false, **y, g.xs[c], g.xs[c + 1]).is_some()).count();
+        rim += sides as f32 * (g.xs[c + 1] - g.xs[c]);
+    }
+    for r in 0..rows {
+        let sides = [g.xs[0], g.xs[cols]].iter().filter(|x| g.wall(true, **x, g.ys[r], g.ys[r + 1]).is_some()).count();
+        rim += sides as f32 * (g.ys[r + 1] - g.ys[r]);
+    }
+    // Squares with no line between them are one cell. The number of a cell is that of its first square.
+    let mut owner: Vec<usize> = (0..cols * rows).collect();
+    let mut join = |a: usize, b: usize| {
+        let (a, b) = (owner[a], owner[b]);
+        if a != b {
+            owner.iter_mut().filter(|o| **o == a.max(b)).for_each(|o| *o = a.min(b));
+        }
+    };
+    for r in 0..rows {
+        for c in 0..cols {
+            let here = r * cols + c;
+            if c + 1 < cols && g.wall(true, g.xs[c + 1], g.ys[r], g.ys[r + 1]).is_none() {
+                join(here, here + 1);
+            }
+            if r + 1 < rows && g.wall(false, g.ys[r + 1], g.xs[c], g.xs[c + 1]).is_none() {
+                join(here, here + cols);
+            }
+        }
+    }
+    let mut cells: BTreeMap<usize, Rect> = BTreeMap::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let own = Rect { left: g.xs[c], right: g.xs[c + 1], top: g.ys[r], bottom: g.ys[r + 1] };
+            cells.entry(owner[r * cols + c]).and_modify(|x| *x = x.union(&own)).or_insert(own);
+        }
+    }
+    let rim = rim / (2.0 * (rect.width() + rect.height())).max(1.0);
+    Lattice { rect, rim, cells: cells.into_values().collect() }
+}
+
+/// A piece of a line of text with no wide gap in it.
+#[derive(Debug, Clone)]
+pub(crate) struct Row {
+    pub rect: Rect,
+    pub base: f32,
+    pub size: f32,
+    /// From the base line down to the next line of the same text, as the font wants it.
+    pub below: f32,
+    pub runs: Vec<Run>,
+    /// Numbers of its letters in the list that was given.
+    pub letters: Vec<usize>,
+}
+
+/// Letters as lines, without a look at anything else on the page.
+pub(crate) fn rows(glyphs: &[Glyph]) -> Vec<Row> {
+    // The tag is not needed here: it carries the number of the letter.
+    let numbered = |(i, g): (usize, &Glyph)| Glyph { tag: i as u32 + 1, ..g.clone() };
+    let own: Vec<Glyph> = glyphs.iter().enumerate().map(numbered).collect();
+    let sheet = Sheet::default();
+    let mut out = Vec::new();
+    for mut l in lines(&own) {
+        let mut cuts = wide_gaps(&l);
+        while let Some(at) = cuts.pop().or_else(|| (!l.glyphs.is_empty()).then_some(0)) {
+            let part = Line { glyphs: l.glyphs.split_off(at), ..l };
+            let (up, all) = part.metrics();
+            let mut runs: Vec<Run> = Vec::new();
+            for (i, g) in part.glyphs.iter().enumerate() {
+                let style = style(g, &part, &sheet);
+                let space = if g.gap && i > 0 { " " } else { "" };
+                match runs.last_mut() {
+                    Some(r) if r.style == style => {
+                        r.text.push_str(space);
+                        r.text.push(g.ch);
+                    }
+                    _ => runs.push(Run { text: format!("{space}{}", g.ch), style }),
+                }
+            }
+            let rect =
+                Rect { left: part.left(), right: part.right(), top: part.base - up, bottom: part.base - up + all };
+            let letters = part.glyphs.iter().map(|g| g.tag as usize - 1).collect();
+            out.push(Row { rect, base: part.base, size: part.size, below: all - up, runs, letters });
+        }
+    }
+    out.sort_by(|a, b| a.base.total_cmp(&b.base).then(a.rect.left.total_cmp(&b.rect.left)));
+    out
+}
+
+/// Lays out a part of a page by itself: `page` holds only what belongs there, at its own place. The indents count from
+/// the left edge of `area`, and the first line knows how far it is from the top.
+pub(crate) fn part(page: &Page, area: Rect, words: &Rc<Words>) -> Vec<Block> {
+    let (stuff, mut sheet) = sort_out(page);
+    sheet.words = Rc::clone(words);
+    let mut zone = Zone { left: area.left, right: area.right, edge: area.right, y: area.top, narrow: false };
+    let blocks = region(stuff, &mut zone, &mut sheet);
+    sheet.floats.into_iter().map(Block::Picture).chain(blocks).collect()
 }
 
 fn came_from(blocks: &mut [Block], page: usize) {
@@ -403,7 +546,7 @@ fn tighten(blocks: &mut [Block], excess: f32) {
     let room = |b: &Block| match b {
         Block::Para(p) => p.before * GIVES,
         Block::Table(t) => of_table(t),
-        Block::Picture(_) => 0.0,
+        Block::Picture(_) | Block::Frame(_) => 0.0,
     };
     let all: f32 = blocks.iter().map(room).sum();
     let part = (excess / all.max(1.0)).min(1.0);
@@ -423,7 +566,7 @@ fn tighten(blocks: &mut [Block], excess: f32) {
                     }
                 }
             }
-            Block::Picture(_) => {}
+            Block::Picture(_) | Block::Frame(_) => {}
         }
     }
 }
@@ -463,6 +606,7 @@ fn shift(blocks: &mut [Block], left: f32, right: f32) {
                     *at += left;
                 }
             }
+            Block::Frame(_) => {}
         }
     }
 }
@@ -748,7 +892,7 @@ fn place_of(g: &Glyph) -> (char, i32, i32) {
 }
 
 fn pen(page: &Page, line: usize) -> Pen {
-    page.pens.get(line).copied().unwrap_or(Pen { width: 0.5, color: [0, 0, 0] })
+    page.pens.get(line).copied().unwrap_or_default()
 }
 
 // -------------------------------------------------------------------- page
@@ -941,6 +1085,7 @@ fn paint(r: &Rect, pen: &Pen, ink: impl Fn(usize, usize, usize, usize, usize) ->
         width: r.width(),
         height: r.height(),
         place: Place::OnPage { left: r.left, top: r.top, behind: true },
+        sort: Sort::Plain,
         what: Content { kind: Shows::Decoration, ..Content::default() },
     })
 }
@@ -1132,6 +1277,7 @@ fn region(stuff: Stuff, zone: &mut Zone, sheet: &mut Sheet) -> Vec<Block> {
                 width: r.width(),
                 height: r.height(),
                 place: Place::OnPage { left: r.left, top: r.top, behind },
+                sort: Sort::Plain,
                 what: Content::default(),
             });
         } else {
@@ -1217,6 +1363,7 @@ fn region(stuff: Stuff, zone: &mut Zone, sheet: &mut Sheet) -> Vec<Block> {
                         width: p.rect.width(),
                         height: p.rect.height(),
                         place: Place::Inline { align, left, before },
+                        sort: Sort::Plain,
                         what: Content::default(),
                     }));
                     zone.y = zone.y.max(p.rect.top) + p.rect.height() + 3.0;
@@ -1571,10 +1718,10 @@ fn cell_text(cell: &Cell) -> String {
 
 /// Words of the document: they tell a word cut at the end of a line from a word with a hyphen of its own.
 #[derive(Default)]
-struct Words(HashSet<String>);
+pub(crate) struct Words(HashSet<String>);
 
 impl Words {
-    fn collect(pages: &[Page]) -> Self {
+    pub(crate) fn collect(pages: &[Page]) -> Self {
         let mut out = HashSet::new();
         for l in pages.iter().flat_map(|p| lines(&p.glyphs)) {
             let text = l.text().to_lowercase();
@@ -1681,6 +1828,12 @@ fn footnote_marks(glyphs: &mut [Glyph]) {
             _ => true,
         };
         let mark = run <= 2 && glyphs[i].ch != '0' && ends;
+        // The number in the corner of a crossword square: tiny, of another colour, and the next letter follows at once.
+        let corner = |g: &Glyph| g.size < 0.5 * main.size && g.color != main.color;
+        if !ends && corner(&glyphs[i]) && glyphs.get(i + run).is_some_and(|g| g.color == main.color) {
+            i += run + 1;
+            continue;
+        }
         for g in &mut glyphs[i..i + run] {
             let ch = superscript(g.ch).filter(|_| mark).unwrap_or(g.ch);
             *g = Glyph { ch, base: main.base, size: main.size, ..g.clone() };
@@ -2598,7 +2751,8 @@ fn fill_cell(cell: &mut Cell, stuff: Stuff, area: &Rect, pad: [f32; 2], sheet: &
         cell.turn = if up { Turn::Up } else { Turn::Down };
         cell.stand = Stand::Middle;
         let para = |a: Aside| {
-            let style = Style { size: (a.size * 2.0).round() / 2.0, font: "Arial", ..Style::default() };
+            let stretch = if a.stretch > 0.0 { a.stretch } else { 1.0 };
+            let style = Style { size: (a.size * 2.0).round() / 2.0, font: "Arial", stretch, ..Style::default() };
             Block::Para(Para { runs: vec![Run { text: a.text, style }], align: Align::Center, ..Para::default() })
         };
         cell.blocks = own.into_iter().map(para).collect();
@@ -3035,7 +3189,7 @@ mod tests {
         put(&mut p, 50.0, 60.0, "Первый абзац.");
         put(&mut p, 50.0, 200.0, "Второй абзац.");
         let rect = Rect { left: 10.0, right: 22.0, top: 300.0, bottom: 500.0 };
-        p.aside.push(Aside { text: "Архив 12".into(), rect, size: 12.0, up: true });
+        p.aside.push(Aside { text: "Архив 12".into(), rect, size: 12.0, up: true, stretch: 0.0 });
         let xml = part(&[p], "word/document.xml");
         assert!(xml.contains("w:tblpX=\"200\" w:tblpY=\"6000\"") && xml.contains("btLr") && xml.contains("Архив 12"));
     }

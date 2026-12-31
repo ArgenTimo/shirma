@@ -1,13 +1,14 @@
 //! The table of a returned translation: what stood in the document, the stand-in and what goes to its place, with
 //! every place in both texts. Whatever a person changes here is stored at once.
 
+use super::finished::{Finished, is_hard};
 use super::{
     Answer, Desk, Reshaped, Rewritten, apply, asked, corrected, in_place, lock, merge, name, not_word, places, print,
     reshape, rewrite, sheets, state, utf16, without_marks,
 };
 use crate::docx::{Package, Paragraph};
 use crate::hide::Replacement;
-use crate::restore::{self, Origin, Pin, Source, Spelling, Spot, Way};
+use crate::restore::{self, Origin, Pin, Restored, Source, Spelling, Spot, Way};
 use crate::rules::Kind;
 use crate::texts;
 use crate::vault::{Back, BackStep, Case, TRANSLATION, Vault};
@@ -52,11 +53,11 @@ type Places = Vec<(usize, Range<usize>)>;
 /// The search in a long document takes seconds, and the same state is asked about several times.
 pub(super) struct Searched {
     key: String,
-    spots: Vec<Spot>,
-    missing: Vec<usize>,
+    /// What saving writes.
+    pub restored: Restored,
+    /// The pages of that file, when they are shown instead of those of the translation.
+    finished: Option<Finished>,
     look: Vec<(String, Places)>,
-    untranslated: Vec<String>,
-    added: Vec<String>,
     sent: Vec<Paragraph>,
     numbers: Vec<Option<usize>>,
 }
@@ -75,6 +76,19 @@ fn received(vault: &Vault, id: &str, source: &Source) -> Result<Package, String>
     let data = vault.get(id, TRANSLATION).map_err(|_| texts::PICK_AGAIN.to_string())?;
     let sent = Package::read(&data).map_err(not_word)?;
     restore::readable(source, &sent).map_err(not_word)
+}
+
+impl Searched {
+    /// A paragraph as the person sees it.
+    fn text(&self, paragraph: usize) -> Result<&str, String> {
+        let ps = self.finished.as_ref().map_or(&self.sent, |f| &f.ps);
+        Ok(&ps.get(paragraph).ok_or(texts::REVIEW_CHANGED)?.text)
+    }
+
+    /// Where the person sees words of the translation.
+    fn place(&self, paragraph: usize, at: &Range<usize>) -> Option<(usize, Range<usize>)> {
+        self.finished.as_ref().map_or(Some((paragraph, at.clone())), |f| f.shown(paragraph, at))
+    }
 }
 
 impl Back {
@@ -152,9 +166,17 @@ impl Desk {
         Ok(Pair { package, ps, sent })
     }
 
-    fn searched(&self, id: &str, case: &Case, pair: &Pair) -> Result<Arc<Searched>, String> {
+    pub(super) fn searched(
+        &self,
+        id: &str,
+        case: &Case,
+        pair: &Pair,
+        tell: &dyn Fn(usize),
+    ) -> Result<Arc<Searched>, String> {
         let (to, list) = case.spellings.as_ref().ok_or(texts::GONE)?;
-        let choices = serde_json::to_vec(&(id, to, list, &case.hand.places, &case.replacements)).unwrap_or_default();
+        let choices =
+            serde_json::to_vec(&(id, case.lang, to, list, &case.hand.places, &case.replacements, case.back.reshaped()));
+        let choices = choices.unwrap_or_default();
         let both = [&pair.package, &pair.sent].map(state);
         let key = format!("{} {} {}", print(&choices), both[0], both[1]);
         if let Some(known) = lock(&self.shared.returned).as_ref().filter(|s| s.key == key) {
@@ -162,21 +184,20 @@ impl Desk {
         }
         let source =
             Source { package: &pair.package, paragraphs: &pair.ps, replacements: &case.replacements, lang: case.lang };
-        let r =
-            restore::restore_pinned(&source, &pair.sent, *to, list, &|_| (), &case.hand.places, case.back.reshaped())
-                .map_err(|_| texts::NOT_RESTORED.to_string())?;
+        let r = restore::restore_pinned(&source, &pair.sent, *to, list, tell, &case.hand.places, case.back.reshaped())
+            .map_err(|_| texts::NOT_RESTORED.to_string())?;
         let look = r.leftovers.iter().enumerate().map(|(n, word)| {
             let here = r.look.iter().filter(|(i, ..)| *i == n).map(|(_, p, at)| (*p, at.clone()));
             (word.clone(), here.collect())
         });
+        let look = look.collect();
+        let sent = pair.sent.paragraphs().map_err(not_word)?;
         let done = Arc::new(Searched {
             key,
-            look: look.collect(),
-            spots: r.spots,
-            missing: r.missing,
-            untranslated: r.untranslated,
-            added: r.added,
-            sent: pair.sent.paragraphs().map_err(not_word)?,
+            look,
+            finished: Finished::of(&r, &pair.package, &sent)?,
+            restored: r,
+            sent,
             numbers: places(&pair.sent)?,
         });
         *lock(&self.shared.returned) = Some(Arc::clone(&done));
@@ -191,7 +212,7 @@ impl Desk {
 
     /// The whole table. Everything a person may need stands in it, so every command answers with it.
     pub(super) fn table(&self, id: &str, case: &Case, pair: &Pair) -> Answer {
-        let found = self.searched(id, case, pair)?;
+        let found = self.searched(id, case, pair, &|_| ())?;
         let (to, list) = case.spellings.as_ref().ok_or(texts::GONE)?;
         let mut order: Vec<(Kind, &str)> = Vec::new();
         let mut values: BTreeMap<(Kind, &str), Vec<usize>> = BTreeMap::new();
@@ -207,8 +228,8 @@ impl Desk {
         for key in order {
             let own = &values[&key];
             let spelling = list.iter().find(|s| (s.kind, s.original.as_str()) == key);
-            let spots: Vec<&Spot> = found.spots.iter().filter(|s| own.contains(&s.index)).collect();
-            let missing: Vec<usize> = found.missing.iter().copied().filter(|i| own.contains(i)).collect();
+            let spots: Vec<&Spot> = found.restored.spots.iter().filter(|s| own.contains(&s.index)).collect();
+            let missing: Vec<usize> = found.restored.missing.iter().copied().filter(|i| own.contains(i)).collect();
             // A field code or a number that stands in the frame of the original was never in the translation.
             if spots.is_empty() && missing.is_empty() {
                 continue;
@@ -231,7 +252,7 @@ impl Desk {
         Ok(json!({
             "id": id, "title": case.title, "from": case.lang.code(), "to": to.code(), "counts": counts,
             "can_save": missing == 0 && look.is_empty(), "rows": rows, "look": look,
-            "can_undo": case.hand.before.is_some(), "untranslated": found.untranslated, "added": found.added,
+            "can_undo": case.hand.before.is_some(), "untranslated": found.restored.untranslated, "added": found.restored.added,
         }))
     }
 
@@ -240,7 +261,7 @@ impl Desk {
         let _guard = lock(&self.shared.edit);
         let mut case = self.case(id)?;
         let pair = self.pair(id, &case)?;
-        let found = self.searched(id, &case, &pair)?;
+        let found = self.searched(id, &case, &pair, &|_| ())?;
         let spellings = case.spellings.as_ref().map(|(_, list)| list.clone()).ok_or(texts::GONE)?;
         let before = Before { places: case.hand.places.clone(), accepted: case.hand.accepted.clone(), spellings };
         change(&mut case, &found)?;
@@ -278,7 +299,7 @@ impl Desk {
                         (r.kind, &r.original) == (key.0, &key.1)
                     };
                     // There is nothing to agree with: the value is not in the text.
-                    if found.missing.iter().any(same) {
+                    if found.restored.missing.iter().any(same) {
                         return Err(texts::REVIEW_CHANGED.into());
                     }
                 }
@@ -291,13 +312,19 @@ impl Desk {
     pub(super) fn returning_put(&self, id: &str, row: &str, paragraph: usize, from: usize, to: usize) -> Answer {
         self.by_hand(id, |case, found| {
             let (kind, original) = value_of(case, row)?;
-            let text = &found.sent.get(paragraph).ok_or(texts::REVIEW_CHANGED)?.text;
+            let text = found.text(paragraph)?;
             let ends = restore::byte_of(text, from).zip(restore::byte_of(text, to)).filter(|(a, b)| a <= b);
             let (a, b) = ends.ok_or(texts::REVIEW_CHANGED)?;
             let at = if a == b { word_at(text, a) } else { trimmed(text, a..b) };
             if at.is_empty() {
                 return Err(texts::EMPTY_FIELD.into());
             }
+            let (paragraph, at) = match &found.finished {
+                // A line that the translation does not have takes nothing.
+                Some(f) => f.sent(paragraph, &at).filter(|(_, at)| !at.is_empty()).ok_or(texts::NOT_EDITED)?,
+                None => (paragraph, at),
+            };
+            let text = &found.sent[paragraph].text;
             let (from, to) = (utf16(text, at.start), utf16(text, at.end));
             case.hand.places.retain(|p| p.paragraph != paragraph || p.to <= from || to <= p.from);
             case.hand.places.push(Pin { kind, original, paragraph, from, to, away: false });
@@ -308,15 +335,16 @@ impl Desk {
     pub(super) fn returning_take(&self, id: &str, row: &str, paragraph: usize, from: usize) -> Answer {
         self.by_hand(id, |case, found| {
             let (kind, original) = value_of(case, row)?;
-            let text = &found.sent.get(paragraph).ok_or(texts::REVIEW_CHANGED)?.text;
-            let here = found.spots.iter().find(|s| {
+            let text = found.text(paragraph)?;
+            let here = found.restored.spots.iter().find(|s| {
                 let r = &case.replacements[s.index];
-                s.paragraph == paragraph
-                    && utf16(text, s.range.start) == from
+                let shown = found.place(s.paragraph, &s.range);
+                shown.is_some_and(|(p, at)| p == paragraph && utf16(text, at.start) == from)
                     && (r.kind, &r.original) == (kind, &original)
             });
-            let at = &here.ok_or(texts::REVIEW_CHANGED)?.range;
-            let to = utf16(text, at.end);
+            let spot = here.ok_or(texts::REVIEW_CHANGED)?;
+            let (paragraph, text) = (spot.paragraph, &found.sent[spot.paragraph].text);
+            let (from, to) = (utf16(text, spot.range.start), utf16(text, spot.range.end));
             case.hand.places.retain(|p| p.paragraph != paragraph || p.to <= from || to <= p.from);
             case.hand.places.push(Pin { kind, original, paragraph, from, to, away: true });
             Ok(())
@@ -341,9 +369,24 @@ impl Desk {
     /// The page of the translation.
     pub(super) fn returning_page(&self, id: &str) -> Answer {
         let case = self.case(id)?;
+        if let Some(view) = self.finished_page(id, &case)? {
+            return Ok(view);
+        }
         let package = sent(&self.vault, id, &case)?;
         let ps = package.paragraphs().map_err(not_word)?;
         page(id, &case, &package, &ps)
+    }
+
+    /// Hard pages are shown as they will be saved. Nothing for all others: they are shown as they came.
+    fn finished_page(&self, id: &str, case: &Case) -> Result<Option<Value>, String> {
+        if !is_hard(&corrected(&self.vault, id, case, &[])?) {
+            return Ok(None);
+        }
+        let found = self.searched(id, case, &self.pair(id, case)?, &|_| ())?;
+        let Some(f) = &found.finished else { return Ok(None) };
+        let mut view = f.page(case, &found.sent)?;
+        merge(&mut view, json!({"id": id, "undo": !case.back.steps.is_empty()}));
+        Ok(Some(view))
     }
 
     /// Puts the text of a paragraph of the translation right.
@@ -353,7 +396,7 @@ impl Desk {
         let mut package = sent(&self.vault, id, &case)?;
         let old = package.paragraphs().map_err(not_word)?;
         let Some(Rewritten { hunks, wanted, ps, patch }) = rewrite(&mut package, &old, paragraph, text)? else {
-            return page(id, &case, &package, &old);
+            return self.returning_page(id);
         };
         // A value that was put into these words by hand goes with them.
         let was = &old[paragraph].text;
@@ -368,7 +411,7 @@ impl Desk {
         let places = places.collect();
         step(&mut case, false, vec![patch], places);
         self.update(id, &case)?;
-        page(id, &case, &package, &ps)
+        self.finished_page(id, &case)?.map_or_else(|| page(id, &case, &package, &ps), Ok)
     }
 
     /// Removes, moves, adds or brings back things of the translation.
@@ -429,7 +472,7 @@ impl Desk {
     pub(super) fn returning_text(&self, id: &str) -> Answer {
         let case = self.case(id)?;
         let pair = self.pair(id, &case)?;
-        let found = self.searched(id, &case, &pair)?;
+        let found = self.searched(id, &case, &pair, &|_| ())?;
         let table = self.table(id, &case, &pair)?;
         let mut states: BTreeMap<&str, &str> = BTreeMap::new();
         let rows = table["rows"].as_array().into_iter().flatten();
@@ -444,7 +487,7 @@ impl Desk {
             .enumerate()
             .map(|(n, p)| {
                 let mut marks: Vec<Value> = Vec::new();
-                for s in found.spots.iter().filter(|s| s.paragraph == n) {
+                for s in found.restored.spots.iter().filter(|s| s.paragraph == n) {
                     let r = &case.replacements[s.index];
                     let row = row_id(r.kind, &r.original);
                     let state = states.get(row.as_str()).copied().unwrap_or("ready");
@@ -499,15 +542,23 @@ fn trimmed(text: &str, at: Range<usize>) -> Range<usize> {
     start..(start + piece.trim().len())
 }
 
-/// A place in the translation, without the original.
+/// A place in the translation, without the original. Its numbers are those of the page that the person sees.
 fn spot(found: &Searched, paragraph: usize, at: &Range<usize>) -> Value {
-    let p = &found.sent[paragraph];
+    let place = found.place(paragraph, at);
+    let (p, at, n) = match (&found.finished, &place) {
+        (Some(f), Some((i, at))) => (&f.ps[*i], at, f.numbers.get(*i)),
+        _ => (&found.sent[paragraph], at, found.numbers.get(paragraph)),
+    };
     let (before, after) = around(&p.text, at);
-    json!({
-        "part": part(&p.part), "name": p.part, "n": found.numbers.get(paragraph), "paragraph": paragraph,
+    let mut value = json!({
+        "part": part(&p.part), "name": p.part, "n": n, "paragraph": place.as_ref().map(|(i, _)| i),
         "from": utf16(&p.text, at.start), "to": utf16(&p.text, at.end),
         "before": before, "found": &p.text[at.clone()], "after": after,
-    })
+    });
+    if place.is_none() {
+        merge(&mut value, json!({"n": null, "from": null, "to": null}));
+    }
+    value
 }
 
 #[allow(clippy::too_many_arguments)]

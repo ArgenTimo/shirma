@@ -286,6 +286,22 @@ static ANY_DIGIT: LazyLock<Regex> =
 
 const FORMS: &str = r"(?:ОАО|ООО|ЗАО|ПАО|АО|ОДО|ЧУП|ЧТУП|УП|РУП|КУП|ЧП|ТАА|ААТ|ЗАТ|ТДА|ПУП|АТ|ТОВ|ПАТ|ПрАТ|ПП|ДП|КП|ИП|ФОП|СООО|ИООО|ИЧУП|КФХ|СПК)";
 
+/// Whether the text ends with a legal form as a word of its own.
+pub(crate) fn ends_with_form(text: &str) -> bool {
+    static LAST: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?:^|[^\p{{L}}]){FORMS}\s*$")));
+    LAST.is_match(text)
+}
+
+/// The text after the legal form that it begins with.
+pub(crate) fn after_form(text: &str) -> &str {
+    static FIRST: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^\s*(?i:{FORMS})\b")));
+    static LAST: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?i),?\s(?:ltd|limited|llp|llc|plc|inc|corp|gmbh|s\.?r\.?l|s\.?p\.?a|s\.?n\.?c|s\.?a\.?s)\.?\s*$")
+    });
+    let text = FIRST.find(text).map_or(text, |m| &text[m.end()..]);
+    LAST.find(text).map_or(text, |m| &text[..m.start()])
+}
+
 /// Organisations with a legal form or with a title in quotation marks after a word like «предприятие». In a
 /// letterhead the title may take up to three lines.
 static ORGS: LazyLock<Vec<Regex>> = LazyLock::new(|| {

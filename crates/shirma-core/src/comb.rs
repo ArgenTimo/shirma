@@ -370,6 +370,8 @@ impl View {
     /// From a place in this text to the place in the document.
     pub fn back(&self, i: usize, r: &Range<usize>) -> Range<usize> {
         match self.maps.get(&i) {
+            // One blank between words may stand for several there, and for wide ones.
+            Some(map) if r.start < r.end && self.ps[i].text[..r.end].ends_with(' ') => map[r.start]..map[r.end],
             Some(map) if r.start < r.end => map[r.start]..map[r.end - 1] + 1,
             _ => r.clone(),
         }
@@ -565,6 +567,24 @@ mod tests {
             let sent = document(&[&now[0], &closed, &now[2]]);
             let r = back(&p, &h, &sent, h.lang);
             assert!(boxes(&Package::read(&r.file).unwrap())[1].contains("КОВАЛЬ"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_place_that_ends_with_a_wide_blank_ends_between_letters() {
+        let line = "1 2   М А Р Т А   2 0 2 4".replace(' ', "\u{a0}");
+        let p = Package::plain(&["Прізвище:", &line]);
+        let ps = p.paragraphs().unwrap();
+        let view = View::new(&ps);
+        let text = &view.ps[1].text;
+        assert_eq!(text, "12 МАРТА 2024");
+        let letters = |t: &str| t.chars().filter(|c| !is_blank(*c)).collect::<String>();
+        let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+        for (n, a) in ends.iter().enumerate() {
+            for b in &ends[n + 1..] {
+                let own = ps[1].text.get(view.back(1, &(*a..*b))).map(letters);
+                assert_eq!(own, Some(letters(&text[*a..*b])), "{a} {b}");
+            }
         }
     }
 

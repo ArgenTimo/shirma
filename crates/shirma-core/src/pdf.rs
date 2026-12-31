@@ -3,7 +3,7 @@
 //! The file is parsed by PDFium, a separate library next to the program. It does not run scripts inside the PDF.
 #![allow(unsafe_code)]
 
-use crate::blocks::{Color, Format};
+use crate::blocks::{Color, Format, Style};
 use crate::fonts;
 use crate::ocr::{Picture, SCALE};
 use libloading::Library;
@@ -64,7 +64,7 @@ pub(crate) fn font_name<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Fon
     Ok(name)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct Rect {
     pub left: f32,
     pub top: f32,
@@ -104,6 +104,19 @@ impl Rect {
 pub(crate) struct Pen {
     pub width: f32,
     pub color: Color,
+    /// How long the strokes of a broken line are and the room between them. 0: a solid line.
+    #[serde(default, skip_serializing_if = "is_solid")]
+    pub dash: [f32; 2],
+}
+
+impl Default for Pen {
+    fn default() -> Self {
+        Self { width: 0.5, color: [0, 0, 0], dash: [0.0; 2] }
+    }
+}
+
+fn is_solid(dash: &[f32; 2]) -> bool {
+    dash[0] <= 0.0 || dash[1] <= 0.0
 }
 
 /// A picture or a drawing cut out of the page without the text over it.
@@ -128,6 +141,34 @@ pub(crate) struct Aside {
     pub rect: Rect,
     pub size: f32,
     pub up: bool,
+    /// How wide its letters are against those of the font Word will use. 0: not measured.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stretch: f32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde wants it so
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// A letter that does not stand upright, or stands on a curve.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Loose {
+    /// U+FFFD when the file does not tell which letter it is: only its picture can be trusted.
+    pub ch: char,
+    /// Where it begins on its base line, from the left top corner of the sheet.
+    pub at: [f32; 2],
+    /// Which way its line runs, in degrees clockwise as seen on the sheet, over -180 and up to 180: 0 is an ordinary
+    /// line, 90 runs down, -90 runs up, 180 stands on its head.
+    pub angle: f32,
+    /// To the next letter along the line, without extra room.
+    pub width: f32,
+    /// Size, font and colour.
+    pub style: Style,
+    /// There was a space before the letter in the file.
+    pub gap: bool,
+    /// The number of the letter, counted together with `Glyph::order`. On a curve the numbers may go back a little.
+    pub order: u32,
 }
 
 /// Where the file itself puts a paragraph in a table: the table, the row, the column and how many of them it takes.
@@ -172,6 +213,10 @@ pub struct Page {
     pub(crate) art: Vec<Art>,
     /// The same as `turned`, with the place.
     pub(crate) aside: Vec<Aside>,
+    /// Every letter that is not in `glyphs` because of its direction, and also the slightly slanted ones that are.
+    /// In the order of the file. Pages saved by older versions have none.
+    #[serde(default)]
+    pub(crate) loose: Vec<Loose>,
     /// For the paragraph `tag` of a letter: its cell, at `tag - 1`.
     pub(crate) slots: Vec<Option<Slot>>,
     /// Text that is in the file but not seen on the page, for example put under a scan by another program.
@@ -361,6 +406,8 @@ functions! {
     fill_color = b"FPDFPageObj_GetFillColor": fn(Handle, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_int;
     stroke_color = b"FPDFPageObj_GetStrokeColor": fn(Handle, *mut c_uint, *mut c_uint, *mut c_uint, *mut c_uint) -> c_int;
     stroke_width = b"FPDFPageObj_GetStrokeWidth": fn(Handle, *mut f32) -> c_int;
+    dash_count = b"FPDFPageObj_GetDashCount": fn(Handle) -> c_int;
+    dash_array = b"FPDFPageObj_GetDashArray": fn(Handle, *mut f32, usize) -> c_int;
     see_through = b"FPDFPageObj_HasTransparency": fn(Handle) -> c_int;
     active = b"FPDFPageObj_SetIsActive": fn(Handle, c_int) -> c_int;
     content_id = b"FPDFPageObj_GetMarkedContentID": fn(Handle) -> c_int;
@@ -489,6 +536,9 @@ impl Api {
                 let (mut result, found) = self.one(page);
                 if result.quality == Quality::Text {
                     self.art(page, found, &mut room, &mut result);
+                } else {
+                    // The page will be read from its image, with all its letters.
+                    result.loose.clear();
                 }
                 if result.quality != Quality::Text
                     && let Some(picture) = self.picture(page)
@@ -496,7 +546,7 @@ impl Api {
                     see(&picture, &mut result);
                 }
                 (self.close_page)(page);
-                left = left.checked_sub(result.glyphs.len()).ok_or(PdfError::TooLarge)?;
+                left = left.checked_sub(result.glyphs.len() + result.loose.len()).ok_or(PdfError::TooLarge)?;
                 out.push(result);
                 if !progress(out.len(), count.unsigned_abs() as usize) {
                     break;
@@ -570,14 +620,19 @@ impl Api {
             let mut bad = 0usize;
             let text = (self.text)(page);
             if !text.is_null() {
-                let (wrong, source, signs) = self.letters(page, text, &place, &found, &tags, &mut out);
-                bad = wrong;
+                let mut read = self.letters(page, text, &place, &found, &tags, &mut out);
+                bad = read.bad;
                 (self.close_text)(text);
-                drawn_with_signs(&mut out.glyphs, &source, signs, &mut found);
+                let kept = keep_as_letters(&mut read.free);
+                drawn_with_signs(&mut out.glyphs, &read.source, read.signs, &kept, &mut found);
+                out.loose = loose_letters(read.free, &found);
+                if is_hard(out.loose.iter().map(|l| l.angle)) {
+                    blend(&mut found);
+                }
             }
             for f in &found {
                 match &f.what {
-                    What::Rules { lines, fills } => {
+                    What::Rules { lines, fills, .. } => {
                         for (r, pen) in lines {
                             out.lines.push(*r);
                             out.pens.push(*pen);
@@ -595,7 +650,7 @@ impl Api {
         }
     }
 
-    /// Puts the letters into `out` and returns how many of them cannot be trusted.
+    /// Puts the letters into `out`; `Page::loose` waits until it is known what has become a drawing.
     unsafe fn letters(
         &self,
         page: Handle,
@@ -604,7 +659,7 @@ impl Api {
         found: &[Found],
         tags: &HashMap<c_int, u32>,
         out: &mut Page,
-    ) -> (usize, Vec<(usize, String)>, HashMap<usize, Rect>) {
+    ) -> Letters {
         // What was drawn later and hides what is under it.
         let covers: Vec<(usize, Rect, bool)> = found
             .iter()
@@ -625,9 +680,11 @@ impl Api {
         let mut bad = 0;
         let mut gap = Gap::None;
         let mut turned_run = false;
-        // The object and the font of each letter.
+        // Letters after a space of the file that seemed to have no room for it.
+        let mut blanks: BTreeSet<u32> = BTreeSet::new();
         let mut source: Vec<(usize, String)> = Vec::new();
         let mut signs: HashMap<usize, Rect> = HashMap::new();
+        let mut free: Vec<Free> = Vec::new();
         let mut masks: HashMap<usize, Option<Pixels>> = HashMap::new();
         // Bold made by printing twice: the same letter at almost the same place.
         let mut twins: HashMap<(char, i32, i32), usize> = HashMap::new();
@@ -666,6 +723,8 @@ impl Api {
                     (x, y) = (f64::from(s.left), f64::from(s.y));
                 }
                 (self.matrix)(text, i, &raw mut m);
+                let advance =
+                    if joined.contains_key(&i) { b.right - b.left } else { advance(&m, &b, x as f32, y as f32) };
                 let (x0, y0) = place(b.left, b.bottom);
                 let (x1, y1) = place(b.right, b.top);
                 // Which way the line runs on the sheet: to the right or sideways.
@@ -705,6 +764,40 @@ impl Api {
                     gap = Gap::Real;
                     continue;
                 }
+                // White letters without a dark ground under them: hidden too.
+                let white = color.iter().all(|v| *v > 250);
+                let ground = |f: &Found| match &f.what {
+                    What::Rules { fills, .. } => fills.iter().any(|(r, c)| r.has(cx, cy) && c.iter().any(|v| *v < 235)),
+                    What::Drawing { .. } | What::Image { .. } => f.rect.has(cx, cy),
+                    What::Text => false,
+                };
+                let font = match sign {
+                    Some('•') => "Arial",
+                    None if "←↑→↓↔↕▲►▼◄■●○".contains(ch) => "Arial",
+                    Some(_) => "Segoe UI Symbol",
+                    // Arrows, boxes and marks: ordinary fonts have none.
+                    None if matches!(ch, '\u{2190}'..='\u{2BFF}') => "Segoe UI Symbol",
+                    None => font,
+                };
+                let unknown = matches!(code, 0xE000..=0xF8FF | 0xFFFD | 0) || (self.unmapped)(text, i) == 1;
+                let ink = color.iter().any(|v| *v > 24).then_some(color);
+                let mut stand = |turned: bool, gap: Gap| {
+                    let style = Style { size, bold, italic, color: ink, font, ..Style::default() };
+                    let ch = if unknown && sign.is_none() { '\u{FFFD}' } else { ch };
+                    let angle = (ay - base).atan2(ax - ox).to_degrees();
+                    let letter = Loose {
+                        ch,
+                        at: [ox, base],
+                        angle: if angle <= -180.0 { 180.0 } else { angle },
+                        width: advance,
+                        style,
+                        gap: false,
+                        order: i.unsigned_abs() + 1,
+                    };
+                    let source = (object as usize, name.clone());
+                    let rank = if since == usize::MAX { free.last().map_or(0, |f| f.rank) } else { since };
+                    free.push(Free { letter, source, rank, before: gap, turned });
+                };
                 if (ay - base).abs() > (ax - ox).abs() * 0.2 || ax < ox {
                     if mode == 3 || covered {
                         continue;
@@ -712,7 +805,13 @@ impl Api {
                     // A turned arrow is a drawing.
                     if matches!(ch, '\u{2190}'..='\u{2BFF}') {
                         signs.insert(object as usize, area);
+                        if a > 0 && (!white || found.iter().take(since).any(ground)) {
+                            stand(true, gap);
+                        }
                         continue;
+                    }
+                    if a > 0 && (!white || found.iter().take(since).any(ground)) {
+                        stand(true, gap);
                     }
                     let up = ay < base;
                     let next = out.aside.last().is_some_and(|l| {
@@ -721,7 +820,7 @@ impl Api {
                             && (l.rect.top - area.bottom).abs().min((area.top - l.rect.bottom).abs()) < size * 1.5
                     });
                     if !turned_run || !next {
-                        out.aside.push(Aside { text: String::new(), rect: area, size, up });
+                        out.aside.push(Aside { text: String::new(), rect: area, size, up, stretch: 0.0 });
                     }
                     turned_run = true;
                     if let Some(last) = out.aside.last_mut() {
@@ -737,19 +836,11 @@ impl Api {
                 turned_run = false;
                 let hidden = mode == 3 || a == 0 || covered;
                 if !hidden && sign.is_none() {
-                    let unknown = matches!(code, 0xE000..=0xF8FF | 0xFFFD | 0);
-                    bad += usize::from(unknown || (self.unmapped)(text, i) == 1);
+                    bad += usize::from(unknown);
                 }
                 if code == 0 {
                     continue;
                 }
-                // White letters without a dark ground under them: hidden too.
-                let white = color.iter().all(|v| *v > 250);
-                let ground = |f: &Found| match &f.what {
-                    What::Rules { fills, .. } => fills.iter().any(|(r, c)| r.has(cx, cy) && c.iter().any(|v| *v < 235)),
-                    What::Drawing { .. } | What::Image { .. } => f.rect.has(cx, cy),
-                    What::Text => false,
-                };
                 if white && !hidden && !found.iter().take(since).any(ground) {
                     gap = Gap::Real;
                     continue;
@@ -765,6 +856,9 @@ impl Api {
                     out.glyphs[n].bold |= (out.glyphs[n].left - area.left).abs() > 0.05;
                     continue;
                 }
+                if !hidden {
+                    stand(false, gap);
+                }
                 let list = if hidden { &mut out.hidden } else { &mut out.glyphs };
                 // Letters of one font come in a row in the file and the dots between them separately, so a space
                 // is trusted only if there really is room between these letters on the sheet: «St. Louis».
@@ -777,6 +871,9 @@ impl Api {
                     };
                     (p.base - base).abs() < 0.5 * size && room > wanted * size
                 });
+                if gap == Gap::Real && !space && !hidden {
+                    blanks.insert(i.unsigned_abs() + 1);
+                }
                 gap = Gap::None;
                 let tag = if object.is_null() { 0 } else { (self.content_id)(object) };
                 let glyph = Glyph {
@@ -787,16 +884,9 @@ impl Api {
                     size,
                     bold,
                     italic,
-                    font: match sign {
-                        Some('•') => "Arial",
-                        None if "←↑→↓↔↕▲►▼◄■●○".contains(ch) => "Arial",
-                        Some(_) => "Segoe UI Symbol",
-                        // Arrows, boxes and marks: ordinary fonts have none.
-                        None if matches!(ch, '\u{2190}'..='\u{2BFF}') => "Segoe UI Symbol",
-                        None => font,
-                    },
+                    font,
                     gap: space,
-                    color: color.iter().any(|v| *v > 24).then_some(color),
+                    color: ink,
                     tag: tags.get(&tag).copied().unwrap_or(0),
                     order: i.unsigned_abs() + 1,
                     ..Glyph::default()
@@ -804,14 +894,7 @@ impl Api {
                 if !hidden {
                     twins.insert(key(0, 0), list.len());
                 }
-                let parts: &[char] = match ch {
-                    'ﬀ' => &['f', 'f'],
-                    'ﬁ' => &['f', 'i'],
-                    'ﬂ' => &['f', 'l'],
-                    'ﬃ' => &['f', 'f', 'i'],
-                    'ﬄ' => &['f', 'f', 'l'],
-                    _ => std::slice::from_ref(&glyph.ch),
-                };
+                let parts = parts(&glyph.ch);
                 if !hidden {
                     source.extend(parts.iter().map(|_| (object as usize, name.clone())));
                 }
@@ -825,8 +908,9 @@ impl Api {
         }
         spread_words(&mut out.glyphs);
         shape_letters(&mut out.glyphs, &source);
+        part_words(&mut out.glyphs, &blanks);
         out.turned = out.aside.iter().map(|a| a.text.clone()).collect();
-        (bad, source, signs)
+        Letters { bad, source, signs, free }
     }
 
     /// Letters printed with one sign, as «ffi» or «tt», where they belong. PDFium gives all of them the place of the sign
@@ -1088,7 +1172,15 @@ impl Api {
                     }
                     let mut thick = 0.0;
                     (self.stroke_width)(object, &raw mut thick);
-                    let thick = (thick * (m.a * m.d - m.b * m.c).abs().sqrt()).max(0.1);
+                    let scale = (m.a * m.d - m.b * m.c).abs().sqrt();
+                    let thick = (thick * scale).max(0.1);
+                    let mut dash = [0.0f32; 8];
+                    let count = usize::try_from((self.dash_count)(object)).unwrap_or(0);
+                    if !(1..=dash.len()).contains(&count) || (self.dash_array)(object, dash.as_mut_ptr(), count) == 0 {
+                        dash = [0.0; 8];
+                    }
+                    // One number stands for both.
+                    let dash = [dash[0] * scale, if count == 1 { dash[0] } else { dash[1] } * scale];
                     // Separate figures of one path.
                     let mut figures: Vec<Vec<(f32, f32)>> = Vec::new();
                     let mut straight = true;
@@ -1123,7 +1215,7 @@ impl Api {
                             bottom: whole.bottom + thick / 2.0 + 1.0,
                         };
                         let pale = ground.iter().all(|v| *v > 250);
-                        add(grown, false, What::Drawing { hollow: !fill || pale });
+                        add(grown, false, What::Drawing { hollow: !fill || pale, white: fill && pale });
                         return;
                     }
                     let (mut lines, mut fills) = (Vec::new(), Vec::new());
@@ -1132,7 +1224,7 @@ impl Api {
                         if stroke {
                             for w in f.windows(2) {
                                 let l = around(w);
-                                let pen = Pen { width: thick, color: ink };
+                                let pen = Pen { width: thick, color: ink, dash };
                                 if l.width() > 4.0 {
                                     lines.push((Rect { bottom: l.top, ..l }, pen));
                                 } else if l.height() > 4.0 {
@@ -1144,7 +1236,7 @@ impl Api {
                             continue;
                         }
                         // A thin fill is a drawn line. White ones only separate coloured cells.
-                        let pen = |width: f32| Pen { width: width.max(0.1), color: ground };
+                        let pen = |width: f32| Pen { width: width.max(0.1), color: ground, dash: [0.0; 2] };
                         let (x, y) = (r.left.midpoint(r.right), r.top.midpoint(r.bottom));
                         if r.height() <= 3.0 && r.width() > 4.0 {
                             if ground.iter().any(|v| *v < 250) {
@@ -1158,11 +1250,11 @@ impl Api {
                             fills.push((r, ground));
                         } else {
                             // A figure with corners inside: its outline as it is.
-                            add(whole, false, What::Drawing { hollow: false });
+                            add(whole, false, What::Drawing { hollow: false, white: false });
                             return;
                         }
                     }
-                    add(whole, !see_through && ground_seen == 255, What::Rules { lines, fills });
+                    add(whole, !see_through && ground_seen == 255, What::Rules { lines, fills, seen: ground_seen });
                 }
                 // A picture takes up the unit square of its matrix.
                 3 => {
@@ -1187,7 +1279,7 @@ impl Api {
                         place(x, y)
                     };
                     let rect = around(&[at(b.left, b.bottom), at(b.right, b.top)]);
-                    add(rect, false, What::Drawing { hollow: false });
+                    add(rect, false, What::Drawing { hollow: false, white: false });
                 }
                 5 => {
                     for i in 0..(self.form_objects)(object) {
@@ -1204,7 +1296,8 @@ impl Api {
     unsafe fn art(&self, page: Handle, found: Vec<Found>, room: &mut usize, out: &mut Page) {
         out.images.clear();
         let sheet = Rect { left: 0.0, top: 0.0, right: out.width, bottom: out.height };
-        let groups = gather(&found, &sheet);
+        let text = is_text_over(out);
+        let groups = gather(&found, &sheet, &text);
         // SAFETY: the objects belong to the open page; the page is closed without saving after this.
         unsafe {
             for f in &found {
@@ -1250,7 +1343,7 @@ impl Api {
                 out.art.extend(art);
                 // What has gone into the picture is not a border or a background any more.
                 for f in &parts {
-                    if let What::Rules { lines, fills } = &f.what {
+                    if let What::Rules { lines, fills, .. } = &f.what {
                         for (l, _) in lines {
                             if let Some(n) = out.lines.iter().position(|o| o == l) {
                                 out.lines.remove(n);
@@ -1471,10 +1564,14 @@ enum What {
     Rules {
         lines: Vec<(Rect, Pen)>,
         fills: Vec<(Rect, Color)>,
+        /// How much of the paper a fill covers: 255 for all of it.
+        seen: c_uint,
     },
     /// Anything with curves and slanted lines. A hollow one is a frame: other things may stand inside it.
     Drawing {
         hollow: bool,
+        /// Filled with the colour of the paper.
+        white: bool,
     },
     Image {
         wide: c_uint,
@@ -1489,7 +1586,38 @@ struct Group {
     parts: Vec<usize>,
 }
 
-fn gather(found: &[Found], sheet: &Rect) -> Vec<Group> {
+/// A letter turned by less, in degrees, stands upright for a reader.
+pub(crate) const UPRIGHT: f32 = 1.5;
+
+/// Do so many letters stand off the upright that the page may go to `regions`?
+pub(crate) fn is_hard(angles: impl Iterator<Item = f32>) -> bool {
+    const LEAST: usize = 20;
+    angles.filter(|a| a.abs() > UPRIGHT).count() >= LEAST
+}
+
+/// Grounds that let the paper through get the colour that is seen. Only on hard pages, as `is_text_over`.
+fn blend(found: &mut [Found]) {
+    for f in found {
+        if let What::Rules { fills, seen, .. } = &mut f.what {
+            let share = (*seen).min(255) as f32 / 255.0;
+            for v in fills.iter_mut().flat_map(|f| &mut f.1) {
+                *v = (255.0 - share * (255.0 - f32::from(*v))).round() as u8;
+            }
+        }
+    }
+}
+
+/// Is a drawing at this place only the ground of a page: a watermark, a border? Then the lines of tables over it are
+/// not a part of it. Asked only on pages that go to `regions`: all others stay as they are.
+fn is_text_over(page: &Page) -> impl Fn(&Rect) -> bool + use<> {
+    let hard = is_hard(page.loose.iter().map(|l| l.angle));
+    let sheet = page.width * page.height;
+    let middle = |g: &Glyph| (g.left.midpoint(g.right), g.base - 0.3 * g.size);
+    let letters: Vec<(f32, f32)> = if hard { page.glyphs.iter().map(middle).collect() } else { Vec::new() };
+    move |r| r.width() * r.height() > 0.1 * sheet && letters.iter().filter(|(x, y)| r.has(*x, *y)).count() > 300
+}
+
+fn gather(found: &[Found], sheet: &Rect, ground: &dyn Fn(&Rect) -> bool) -> Vec<Group> {
     let area = |r: &Rect| r.width().max(0.0) * r.height().max(0.0);
     let clip = |r: &Rect| Rect {
         left: r.left.max(sheet.left),
@@ -1505,7 +1633,7 @@ fn gather(found: &[Found], sheet: &Rect) -> Vec<Group> {
             continue;
         }
         // A frame or a background: what lies inside does not belong to it.
-        let frame = matches!(f.what, What::Drawing { hollow: true }) && r.width() > 60.0 && r.height() > 20.0;
+        let frame = matches!(f.what, What::Drawing { hollow: true, .. }) && r.width() > 60.0 && r.height() > 20.0;
         if frame || area(&r) > area(sheet) * 0.4 {
             alone.push(Group { rect: r, parts: vec![n] });
         } else {
@@ -1553,9 +1681,26 @@ fn gather(found: &[Found], sheet: &Rect) -> Vec<Group> {
         });
         out = one.into_iter().collect();
     }
+    // A white figure in the middle of a drawing hides what was drawn before it and lies under the rest.
+    alone.retain(|a| {
+        let n = a.parts[0];
+        if !matches!(found[n].what, What::Drawing { white: true, .. }) {
+            return true;
+        }
+        let near = |p: &usize| meet(&found[*p].rect, &a.rect);
+        let around = |g: &&mut Group| {
+            g.rect.holds(&a.rect, 1.0)
+                && g.parts.iter().any(|p| *p < n && near(p))
+                && g.parts.iter().any(|p| *p > n && near(p))
+        };
+        let Some(g) = out.iter_mut().find(around) else { return true };
+        g.parts.push(n);
+        g.parts.sort_unstable();
+        false
+    });
     // Straight lines and rectangles inside a drawing are a part of it.
     let mut taken = BTreeSet::new();
-    for g in &mut out {
+    for g in out.iter_mut().filter(|g| !ground(&g.rect)) {
         for (n, f) in found.iter().enumerate() {
             let inside = matches!(f.what, What::Rules { .. }) && g.rect.holds(&f.rect, 1.0);
             if inside && taken.insert(n) {
@@ -1570,14 +1715,217 @@ fn gather(found: &[Found], sheet: &Rect) -> Vec<Group> {
     alone
 }
 
+/// Do two rectangles have a part in common?
+fn meet(a: &Rect, b: &Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// What is known about the letters of a page besides `Page::glyphs`.
+struct Letters {
+    /// How many of them cannot be trusted.
+    bad: usize,
+    /// The object and the font of each one in `glyphs`.
+    source: Vec<(usize, String)>,
+    /// Turned arrows: they are drawings.
+    signs: HashMap<usize, Rect>,
+    free: Vec<Free>,
+}
+
+/// A letter seen on the page, before it is known whether it goes to `Page::loose`.
+struct Free {
+    letter: Loose,
+    /// The object and the font.
+    source: (usize, String),
+    /// When the object is drawn.
+    rank: usize,
+    before: Gap,
+    /// It is not in `Page::glyphs`.
+    turned: bool,
+}
+
+/// PDFium draws a piece of text only as a whole. If one with turned letters became a picture because of an arrow in it,
+/// a scene would show its letters twice, and hidden words would still be seen in the picture. So on a page that may go
+/// to `regions` such an arrow is a letter. Gives the pieces that must not be drawn; everywhere else an arrow is a
+/// drawing and no letter, as always.
+fn keep_as_letters(free: &mut Vec<Free>) -> BTreeSet<usize> {
+    let is_sign = |f: &Free| f.turned && matches!(f.letter.ch, '\u{2190}'..='\u{2BFF}');
+    let mut kept = BTreeSet::new();
+    if is_hard(free.iter().filter(|f| !is_sign(f)).map(|f| f.letter.angle)) {
+        kept.extend(free.iter().filter(|f| f.turned && !is_sign(f)).map(|f| f.source.0));
+    }
+    free.retain(|f| !is_sign(f) || kept.contains(&f.source.0));
+    kept
+}
+
+/// The letters a joined sign stands for.
+fn parts(ch: &char) -> &[char] {
+    match ch {
+        'ﬀ' => &['f', 'f'],
+        'ﬁ' => &['f', 'i'],
+        'ﬂ' => &['f', 'l'],
+        'ﬃ' => &['f', 'f', 'i'],
+        'ﬄ' => &['f', 'f', 'l'],
+        _ => std::slice::from_ref(ch),
+    }
+}
+
+/// How far a letter takes the line, whatever its direction. PDFium gives only the upright box around the turned one;
+/// the letter begins at (x, y) in it and reaches above and below its line by unknown amounts.
+fn advance(m: &Matrix, b: &LooseBox, x: f32, y: f32) -> f32 {
+    let (along, up) = (m.a.hypot(m.b).max(1e-6), m.c.hypot(m.d).max(1e-6));
+    let (u, v) = ([m.a / along, m.b / along], [m.c / up, m.d / up]);
+    // The box from the beginning of the letter: how far it goes back and forth by each axis.
+    let reach = [[b.left - x, b.right - x], [b.bottom - y, b.top - y]];
+    let main = usize::from(u[1].abs() > u[0].abs());
+    let side = 1 - main;
+    let far = |axis: usize| usize::from(u[axis] >= 0.0);
+    // The side behind the letter is made by its height alone, and the same edge of it stands out in front.
+    let edge = if v[side].abs() > 0.1 { reach[side][1 - far(side)] / v[side] } else { 0.0 };
+    ((reach[main][far(main)] - edge * v[main]) / u[main]).max(0.0)
+}
+
+/// Letters that are turned, slanted or stand on a curve, in the order of the file.
+///
+/// PDFium puts letters that seem to lie in one line from left to right. At the bottom of a circle, where they run from
+/// right to left, that swaps neighbours, so the order of drawing is taken instead.
+fn loose_letters(mut free: Vec<Free>, found: &[Found]) -> Vec<Loose> {
+    /// Less than this is an upright letter.
+    const LEVEL: f32 = 0.05;
+    let mut numbers: Vec<usize> = (0..free.len()).collect();
+    numbers.sort_by_key(|n| free[*n].rank);
+    // The space before a letter was put there for the neighbour it had.
+    let moved: BTreeSet<usize> = numbers.windows(2).filter(|w| w[1] != w[0] + 1).map(|w| w[1]).collect();
+    for n in moved {
+        free[n].before = Gap::Guess;
+    }
+    free.sort_by_key(|f| f.rank);
+    let drawn: BTreeSet<usize> =
+        found.iter().filter(|f| matches!(f.what, What::Drawing { .. })).map(|f| f.object).collect();
+    let mut all: Vec<Free> = Vec::with_capacity(free.len());
+    for f in free {
+        // Such an upright letter has become a part of a picture.
+        if !f.turned && drawn.contains(&f.source.0) {
+            continue;
+        }
+        let ch = f.letter.ch;
+        let parts = parts(&ch);
+        let width = f.letter.width / parts.len() as f32;
+        for (n, &ch) in parts.iter().enumerate() {
+            let before = if n == 0 { f.before } else { Gap::None };
+            let letter = Loose { ch, width, at: ahead(&f.letter, width * n as f32), ..f.letter.clone() };
+            all.push(Free { letter, source: f.source.clone(), before, ..f });
+        }
+    }
+    let far = |a: &Loose, b: &Loose| (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]);
+    // One sign for several letters: PDFium gives all of them one place.
+    let mut i = 0;
+    while i < all.len() {
+        let same = |f: &Free| f.source.0 == all[i].source.0 && far(&f.letter, &all[i].letter) < 0.01;
+        let end = i + 1 + all[i + 1..].iter().take_while(|f| same(f)).count();
+        let count = (end - i) as f32;
+        for (n, f) in all[i..end].iter_mut().enumerate().filter(|_| count > 1.0) {
+            f.letter.width /= count;
+            f.letter.at = ahead(&f.letter, f.letter.width * n as f32);
+        }
+        i = end;
+    }
+    // On the top of a circle a letter or two stand upright: they are told by their neighbours.
+    let slanted = |f: &Free| f.letter.angle.abs() > LEVEL;
+    let near = |a: &Free, b: &Free| {
+        let size = a.letter.style.size;
+        slanted(b)
+            && b.letter.angle.abs() < 30.0
+            && far(&a.letter, &b.letter) < 2.0 * size
+            && (b.letter.style.size - size).abs() < 0.5
+    };
+    let mut keep: Vec<bool> = all.iter().map(slanted).collect();
+    for n in 0..all.len() {
+        let around = n.saturating_sub(3)..(n + 4).min(all.len());
+        keep[n] = keep[n] || around.into_iter().any(|o| near(&all[n], &all[o]));
+    }
+    let mut keep = keep.into_iter();
+    all.retain(|_| keep.next().unwrap_or(false));
+    // Bold made by printing twice.
+    let mut twins: HashMap<(char, i32, i32), Vec<usize>> = HashMap::new();
+    let mut out: Vec<Free> = Vec::with_capacity(all.len());
+    for f in all {
+        let l = &f.letter;
+        let key = |dx: i32, dy: i32| (l.ch, (l.at[0] / 2.0) as i32 + dx, (l.at[1] / 2.0) as i32 + dy);
+        let twin = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dy| (dx, dy)))
+            .filter_map(|(dx, dy)| twins.get(&key(dx, dy)))
+            .flatten()
+            .copied()
+            .find(|n| {
+                let o = &out[*n].letter;
+                let turn = (o.angle - l.angle).abs();
+                far(o, l) < 0.12 * l.style.size
+                    && (o.style.size - l.style.size).abs() < 0.5
+                    && turn.min(360.0 - turn) < 1.0
+            });
+        if let Some(n) = twin {
+            out[n].letter.style.bold |= far(&out[n].letter, l) > 0.05;
+            continue;
+        }
+        twins.entry(key(0, 0)).or_default().push(out.len());
+        out.push(f);
+    }
+    // Laid out as one straight line for every line of the page, to measure the letters by the usual rules.
+    let mut line: Vec<Glyph> = Vec::with_capacity(out.len());
+    for n in 0..out.len() {
+        let l = &out[n].letter;
+        let size = l.style.size;
+        let before = n.checked_sub(1).map(|p| &out[p].letter);
+        // From the end of the letter before: along its line and across it.
+        let step = before.map(|p| {
+            let end = ahead(p, p.width);
+            let (dx, dy) = (l.at[0] - end[0], l.at[1] - end[1]);
+            let (sin, cos) = p.angle.to_radians().sin_cos();
+            (dx * cos + dy * sin, dy * cos - dx * sin)
+        });
+        let next = step.filter(|(room, off)| off.abs() < 0.5 * size && *room > -0.5 * size && *room < 8.0 * size);
+        let gap = match (next, out[n].before) {
+            (Some((room, _)), Gap::Real) => room > 0.05 * size,
+            (Some((room, _)), Gap::Guess) => room > 0.12 * size,
+            (Some((room, _)), Gap::None) => room > 0.4 * size,
+            // A new line.
+            (None, before) => before == Gap::Real,
+        };
+        let (left, base) = match (next, line.last()) {
+            (Some((room, _)), Some(p)) => (p.right + room, p.base),
+            (_, p) => (0.0, p.map_or(0.0, |p| p.base + 10.0)),
+        };
+        let style = &l.style;
+        let (ch, right) = (l.ch, left + l.width);
+        let (bold, font) = (style.bold, style.font);
+        line.push(Glyph { ch, left, right, base, size, bold, font, gap, ..Glyph::default() });
+    }
+    let (mut letters, source): (Vec<Loose>, Vec<_>) = out.into_iter().map(|f| (f.letter, f.source)).unzip();
+    shape_letters(&mut line, &source);
+    for (l, g) in letters.iter_mut().zip(line) {
+        l.gap = g.gap;
+        l.style.stretch = if g.stretch > 0.0 { g.stretch } else { 1.0 };
+        l.style.spacing = g.track;
+    }
+    letters
+}
+
+/// A place on the line of the letter, this far from where it begins.
+pub(crate) fn ahead(l: &Loose, way: f32) -> [f32; 2] {
+    let (sin, cos) = l.angle.to_radians().sin_cos();
+    [l.at[0] + way * cos, l.at[1] + way * sin]
+}
+
 /// A triangle or an arrow taken from a font with letters over it is a drawing, not text: a warning sign. So is a bracket
 /// several lines high.
 fn drawn_with_signs(
     glyphs: &mut Vec<Glyph>,
     source: &[(usize, String)],
     mut areas: HashMap<usize, Rect>,
+    kept: &BTreeSet<usize>,
     found: &mut [Found],
 ) {
+    areas.retain(|object, _| !kept.contains(object));
     if source.len() != glyphs.len() {
         return;
     }
@@ -1609,6 +1957,7 @@ fn drawn_with_signs(
             taken.insert(*object);
         }
     }
+    taken.retain(|object| !kept.contains(object));
     if taken.is_empty() {
         return;
     }
@@ -1619,7 +1968,7 @@ fn drawn_with_signs(
     let mut own = source.iter();
     glyphs.retain(|_| own.next().is_none_or(|s| !taken.contains(&s.0)));
     for f in found.iter_mut().filter(|f| taken.contains(&f.object)) {
-        f.what = What::Drawing { hollow: false };
+        f.what = What::Drawing { hollow: false, white: false };
         f.rect = areas.get(&f.object).copied().unwrap_or(f.rect);
     }
 }
@@ -1664,6 +2013,19 @@ fn shape_letters(glyphs: &mut [Glyph], source: &[(usize, String)]) {
     }
 }
 
+/// Letters like handwriting reach over each other, so a space between them leaves less room than elsewhere. `blanks`:
+/// the letters after a space of the file. Without it «Ivanov I.» is one word, and no search finds the name.
+fn part_words(glyphs: &mut [Glyph], blanks: &BTreeSet<u32>) {
+    for n in 1..glyphs.len() {
+        let (before, g) = (&glyphs[n - 1], &glyphs[n]);
+        let over = g.track < -0.04 * g.size && before.track < -0.04 * before.size;
+        let room = g.left - before.right - g.track;
+        if over && blanks.contains(&g.order) && (g.base - before.base).abs() < 0.5 * g.size && room > 0.08 * g.size {
+            glyphs[n].gap = true;
+        }
+    }
+}
+
 /// «C O N T R A C T»: letters set wide apart. PDFium takes every distance for a space.
 fn spread_words(glyphs: &mut [Glyph]) {
     let mut i = 0;
@@ -1676,7 +2038,10 @@ fn spread_words(glyphs: &mut [Glyph]) {
         let line = &mut glyphs[i..end];
         let mut rooms: Vec<f32> = line.windows(2).map(|w| w[1].left - w[0].right).collect();
         let gaps = line.iter().skip(1).filter(|g| g.gap).count();
-        if line.len() >= 5 && gaps * 10 >= (line.len() - 1) * 7 {
+        // «60 · n · N»: a formula has its spaces, it is not a word.
+        let letters = line.windows(2).any(|w| w[0].ch.is_alphabetic() && w[1].ch.is_alphabetic());
+        let formula = !letters && line.iter().any(|g| "·×+=−".contains(g.ch));
+        if line.len() >= 5 && !formula && gaps * 10 >= (line.len() - 1) * 7 {
             rooms.sort_by(f32::total_cmp);
             let usual = rooms[rooms.len() / 4];
             for n in 1..line.len() {
@@ -1733,6 +2098,65 @@ mod tests {
             ..Glyph::default()
         };
         Page { width: 600.0, height: 800.0, glyphs: text.chars().map(glyph).collect(), ..Page::default() }
+    }
+
+    #[test]
+    fn a_formula_is_not_a_word_set_wide_apart() {
+        let spaces = |text: &str, together: usize| {
+            let mut at = 0.0;
+            let mut glyphs: Vec<Glyph> = page(text).glyphs;
+            for (n, g) in glyphs.iter_mut().enumerate() {
+                let gap = n >= together;
+                at += if gap { 2.75 } else { 0.0 };
+                (g.left, g.right, g.order, g.gap) = (at, at + 5.0, n as u32, gap);
+                at += 5.0;
+            }
+            spread_words(&mut glyphs);
+            glyphs.iter().filter(|g| g.gap).count()
+        };
+        assert_eq!(spaces("60·n·N·k", 2), 6);
+        assert_eq!(spaces("CONTRACT", 1), 0);
+    }
+
+    #[test]
+    fn a_space_between_letters_that_overlap_is_kept() {
+        let word = |track: f32, gap: f32| {
+            let mut all: Vec<Glyph> = Vec::new();
+            for (n, ch) in "namei".chars().enumerate() {
+                let left = all.last().map_or(0.0, |g: &Glyph| g.right + if n == 4 { gap } else { track });
+                all.push(Glyph {
+                    ch,
+                    left,
+                    right: left + 8.0,
+                    size: 15.0,
+                    track,
+                    order: n as u32 + 1,
+                    ..Glyph::default()
+                });
+            }
+            part_words(&mut all, &BTreeSet::from([5]));
+            all.iter().map(|g| g.gap).collect::<Vec<_>>()
+        };
+        assert_eq!(word(-1.2, 0.3), [false, false, false, false, true]);
+        assert_eq!(word(-1.2, -1.2), [false; 5], "no room at all");
+        assert_eq!(word(0.0, 0.3), [false; 5], "letters side by side: as before");
+    }
+
+    #[test]
+    fn a_white_figure_does_not_hide_what_is_drawn_over_it() {
+        let ring = |object, r: f32, white| Found {
+            object,
+            rect: Rect { left: 200.0 - r, top: 200.0 - r, right: 200.0 + r, bottom: 200.0 + r },
+            solid: false,
+            what: What::Drawing { hollow: white, white },
+        };
+        let sheet = Rect { left: 0.0, top: 0.0, right: 600.0, bottom: 800.0 };
+        // A disc, its white hole and the hub in the hole.
+        let groups = gather(&[ring(1, 46.0, false), ring(2, 31.0, true), ring(3, 10.0, false)], &sheet, &|_| false);
+        assert_eq!(groups.iter().map(|g| g.parts.clone()).collect::<Vec<_>>(), [[0, 1, 2]]);
+        // Nothing drawn before it: a frame on the paper, and the things in it are not a part of it.
+        let groups = gather(&[ring(2, 31.0, true), ring(3, 10.0, false)], &sheet, &|_| false);
+        assert_eq!(groups.iter().map(|g| g.parts.clone()).collect::<Vec<_>>(), [[0], [1]]);
     }
 
     #[test]
@@ -1835,5 +2259,129 @@ mod tests {
         let saved: Page = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(saved.art.iter().map(|a| a.sure).collect::<Vec<_>>(), [Some(0.95), None, Some(0.85)]);
         assert!(saved.art[1].text.is_empty() && !p.has_papers());
+    }
+
+    /// One page with these lines of text: the letters, where they begin (from the bottom, as in the file) and the angle.
+    fn turned_page(words: &[(&str, f32, f32, f32)], more: &str) -> Option<Page> {
+        // Needs the library: the build machine sets the variable.
+        let library = std::env::var("SHIRMA_PDFIUM").ok()?;
+        let mut contents = String::from("BT /F 10 Tf ");
+        for (text, x, y, angle) in words {
+            let (sin, cos) = (-angle).to_radians().sin_cos();
+            contents += &format!("{cos:.6} {sin:.6} {:.6} {cos:.6} {x} {y} Tm ({text}) Tj ", -sin);
+        }
+        contents += &format!("{more} ET");
+        let resources = "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>\
+            /S<</Type/Font/Subtype/Type1/BaseFont/Symbol>>>>";
+        let data = file(&contents, resources, &[]);
+        read(Path::new(&library), &data, |_, _| (), |_, _| true).ok()?.pop()
+    }
+
+    #[test]
+    fn turned_letters_keep_their_angles() {
+        let words = [
+            ("Level", 20.0, 380.0, 0.0),
+            ("Rising up", 40.0, 200.0, -90.0),
+            ("Falling", 80.0, 300.0, 90.0),
+            ("Head", 300.0, 300.0, 180.0),
+            ("Slant", 150.0, 150.0, -45.0),
+            ("Tilted", 200.0, 100.0, 5.0),
+        ];
+        let Some(page) = turned_page(&words, "") else { return };
+        let at = |angle: f32| page.loose.iter().filter(|l| (l.angle - angle).abs() < 0.05).collect::<Vec<_>>();
+        let text = |angle: f32| {
+            at(angle).iter().flat_map(|l| l.gap.then_some(' ').into_iter().chain([l.ch])).collect::<String>()
+        };
+        for (word, _, _, angle) in &words[1..] {
+            assert_eq!(text(*angle).trim(), *word);
+        }
+        assert_eq!(page.loose.len(), words[1..].iter().map(|w| w.0.replace(' ', "").len()).sum::<usize>());
+        // The slightly slanted ones are ordinary letters too, under the same numbers.
+        let both = page.loose.iter().filter(|l| page.glyphs.iter().any(|g| g.order == l.order && g.ch == l.ch));
+        assert_eq!(both.count(), 6);
+        assert_eq!(page.glyphs.len(), 11);
+        assert_eq!(page.aside.iter().map(|a| a.text.replace(' ', "").len()).sum::<usize>(), 24);
+        // An "l" of Helvetica is 0.222 of the size wide in any direction.
+        let thin: Vec<f32> = page.loose.iter().filter(|l| l.ch == 'l').map(|l| l.width).collect();
+        assert!(thin.len() == 4 && thin.iter().all(|w| (w - 2.22).abs() < 0.03), "{thin:?}");
+        let first = at(180.0)[0];
+        assert!((first.at[0] - 300.0).abs() < 0.02 && (first.at[1] - 100.0).abs() < 0.02);
+        assert!((first.style.size - 10.0).abs() < 0.01 && first.style.font == "Arial");
+        // Each letter begins where the one before ends.
+        let slant = at(-45.0);
+        assert!(slant.windows(2).all(|w| {
+            let end = ahead(w[0], w[0].width);
+            (end[0] - w[1].at[0]).hypot(end[1] - w[1].at[1]) < 0.05
+        }));
+    }
+
+    #[test]
+    fn the_upright_letter_of_an_arc_is_not_lost() {
+        let arc = |angle: f32| {
+            let (sin, cos) = angle.to_radians().sin_cos();
+            (200.0 + 60.0 * sin, 200.0 + 60.0 * cos, angle)
+        };
+        let words: Vec<(&str, f32, f32, f32)> = ["A", "B", "C", "D", "E"]
+            .iter()
+            .zip([-24.0, -12.0, 0.0, 12.0, 24.0])
+            .map(|(ch, a)| (*ch, arc(a).0, arc(a).1, arc(a).2))
+            .collect();
+        let mut words = words;
+        words.push(("Upright", 20.0, 20.0, 0.0));
+        let Some(page) = turned_page(&words, "") else { return };
+        assert_eq!(page.loose.iter().map(|l| l.ch).collect::<String>(), "ABCDE");
+        assert_eq!(page.loose[2].angle, 0.0);
+    }
+
+    #[test]
+    fn no_letter_known_as_text_is_left_in_a_picture() {
+        // An arrow in one piece with letters, and an arrow alone.
+        let arrows = "/S 10 Tf 0 1 -1 0 80 200 Tm (\\256abg) Tj 0 1 -1 0 120 200 Tm (\\256) Tj";
+        let read = |words: &[(&str, f32, f32, f32)]| turned_page(words, arrows);
+        let Some(easy) = read(&[("Seen", 40.0, 200.0, -90.0)]) else { return };
+        let text = |p: &Page| p.loose.iter().map(|l| l.ch).collect::<String>();
+        assert_eq!((text(&easy).as_str(), easy.art.len()), ("Seenαβγ", 2), "an ordinary page stays as it was");
+        let hard = read(&[("ManyLettersOnTheirSide", 40.0, 200.0, -90.0)]).unwrap();
+        assert_eq!(text(&hard), "ManyLettersOnTheirSide→αβγ");
+        assert_eq!(hard.art.len(), 1);
+        for l in &hard.loose {
+            assert!(!hard.art.iter().any(|a| a.rect.has(l.at[0], l.at[1])), "{}", l.ch);
+        }
+    }
+
+    #[test]
+    fn unseen_letters_are_not_loose() {
+        let more = "1 g 0 1 -1 0 80 200 Tm (White) Tj 0 g 3 Tr 0 1 -1 0 120 200 Tm (Unseen) Tj";
+        let Some(page) = turned_page(&[("Seen", 40.0, 200.0, -90.0)], more) else { return };
+        assert_eq!(page.loose.iter().map(|l| l.ch).collect::<String>(), "Seen");
+    }
+
+    #[test]
+    fn letters_drawn_twice_or_with_one_sign_are_put_right() {
+        let free = |ch, x: f32, object| {
+            let style = Style { size: 10.0, font: "Arial", ..Style::default() };
+            let letter = Loose { ch, at: [x, 50.0], angle: 180.0, width: 6.0, style, ..Loose::default() };
+            Free { letter, source: (object, "F".into()), rank: object, before: Gap::None, turned: true }
+        };
+        // "of" twice, a little aside; then "fi" as one sign; the last word was drawn before all of them.
+        let all = vec![free('o', 90.0, 2), free('f', 84.0, 2), free('o', 89.7, 3), free('f', 83.7, 3)];
+        let all = all.into_iter().chain([free('f', 60.0, 4), free('i', 60.0, 4), free('a', 99.0, 1)]).collect();
+        let out = loose_letters(all, &[]);
+        assert_eq!(out.iter().map(|l| l.ch).collect::<String>(), "aoffi");
+        assert_eq!(out.iter().map(|l| l.style.bold).collect::<Vec<_>>(), [false, true, true, false, false]);
+        assert_eq!(out.iter().map(|l| l.width).collect::<Vec<_>>(), [6.0, 6.0, 6.0, 3.0, 3.0]);
+        assert!((out[4].at[0] - 57.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_page_saved_before_there_were_loose_letters_opens() {
+        let l = Loose { ch: 'a', at: [1.0, 2.0], angle: 45.0, width: 5.0, order: 3, ..Loose::default() };
+        let p = Page { loose: vec![l], ..page("Договор") };
+        let mut saved = serde_json::to_value(&p).unwrap();
+        let back: Page = serde_json::from_str(&saved.to_string()).unwrap();
+        assert_eq!(back.loose, p.loose);
+        saved.as_object_mut().unwrap().remove("loose").unwrap();
+        let old: Page = serde_json::from_str(&saved.to_string()).unwrap();
+        assert!(old.loose.is_empty() && old.glyphs == p.glyphs);
     }
 }

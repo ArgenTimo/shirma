@@ -1,4 +1,4 @@
-ATECO BIC CAP CCIAA CFU CIG CUP ECTS EIN EQF GPA IBAN INAIL INPS IRPEF ISCED ISEE LEI NHS NINO PAYE PEC REA SDI SSN
-SWIFT UTR VAT ЄДЕБО ЄДР ЄДРПОУ ЄКТС ЄСВ ІНН ІПН АКПА АКПО АКЭД БІК БІЦ БИК ГОСТ ДСТУ ЕДР ЕДРПОУ ЕКТС ЗКПО ИНН ИПН
-КАТОТТГ КВЕД КПА КПП МСКО МФО НРК ОГРН ОГРНИП ОКАТО ОКВЭД ОКОГУ ОКОПФ ОКПО ОКТМО ОКФС ОКЭД ПДВ РКК РНОКПП САВТ СМДО
-СНИЛС СОАТО СТБ ТУ УНЗР УНН УНП ФОП ФСЗН
+ATECO BIC CAP CCIAA CFU CIG CUP ECTS EIN EQF GPA IBAN INAIL INPS IRPEF ISCED ISEE LEI NHS NINO PAYE PEC PTFE REA
+SDI SSN SWIFT UTR VAT ЄДЕБО ЄДР ЄДРПОУ ЄКТС ЄСВ ІНН ІПН АКПА АКПО АКЭД БІК БІЦ БИК ГОСТ ДСТУ ЕДР ЕДРПОУ ЕКТС ЗКПО
+ИНН ИПН КАТОТТГ КВЕД КПА КПП МСКО МФО НРК ОГРН ОГРНИП ОКАТО ОКВЭД ОКОГУ ОКОПФ ОКПО ОКТМО ОКФС ОКЭД ПДВ РКК РНОКПП
+САВТ СМДО СНИЛС СОАТО СТБ ТУ УНЗР УНН УНП ФОП ФСЗН

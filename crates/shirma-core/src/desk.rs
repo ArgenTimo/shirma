@@ -2,6 +2,7 @@
 //!
 //! The window decides nothing itself, so tests cover the whole journey.
 
+mod finished;
 mod returning;
 
 pub use returning::Hand;
@@ -1584,14 +1585,13 @@ impl Desk {
         tell(0);
         let mut case = self.case(id)?;
         let pair = self.pair(id, &case)?;
-        let (package, ps, sent) = (&pair.package, &pair.ps, &pair.sent);
-        let (to, list) = case.spellings.clone().ok_or(texts::GONE)?;
+        let ps = &pair.ps;
+        let (_, list) = case.spellings.clone().ok_or(texts::GONE)?;
         if case.replacements.is_empty() {
             return Err(texts::REVIEW_CHANGED.into());
         }
-        let source = Source { package, paragraphs: ps, replacements: &case.replacements, lang: case.lang };
-        let r = restore::restore_pinned(&source, sent, to, &list, &tell, &case.hand.places, case.back.reshaped())
-            .map_err(|_| texts::NOT_RESTORED.to_string())?;
+        let found = self.searched(id, &case, &pair, &tell)?;
+        let r = &found.restored;
         let places = |of: &[usize]| -> Vec<Value> {
             of.iter()
             .map(|i| {
@@ -1601,7 +1601,8 @@ impl Desk {
             })
             .collect()
         };
-        let mut answer = json!({"path": null, "missing": places(&r.missing), "guessed": places(&r.guessed), "real": places(&r.real), "leftovers": r.leftovers, "untranslated": r.untranslated, "added": r.added, "frame": r.mode == Mode::Frame, "count": case.replacements.len()});
+        let tight: Vec<Value> = r.tight.iter().map(|t| json!({"page": t.page, "text": t.text})).collect();
+        let mut answer = json!({"path": null, "missing": places(&r.missing), "guessed": places(&r.guessed), "real": places(&r.real), "leftovers": r.leftovers, "untranslated": r.untranslated, "added": r.added, "tight": tight, "frame": r.mode == Mode::Frame, "count": case.replacements.len()});
         // Invented data may still stand in the text, and in a finished translation it looks like real data.
         // Rows that nobody has looked at do not forbid saving, but the person hears of them once.
         if !seen {
@@ -5474,6 +5475,64 @@ mod tests {
         t.ok("translated", json!({"id": id, "path": other}));
         t.wait();
         assert_eq!(words(&t.ok("returning_page", args)), list);
+    }
+
+    /// The boxes of a hard page leave as plain lines. At the return the page is the one that will be saved, and every
+    /// place of the table is known on it.
+    #[test]
+    fn a_hard_page_is_seen_as_it_will_be_saved() {
+        let t = table("hard-return");
+        let own = t.dir.join("Плакат.docx");
+        let texts = ["Продавец Зуев Игорь Павлович продаёт дом", "Город и год", "Покупатель платит деньги"];
+        std::fs::write(&own, crate::grown::tests::placed(&texts).write().unwrap()).unwrap();
+        t.ok("open", json!({ "path": own }));
+        let id = t.wait()["id"].as_str().unwrap().to_string();
+        let args = json!({ "id": id });
+        let sent = t.ok("save", args.clone())["path"].clone();
+        t.ok("translated", json!({"id": id, "path": sent}));
+        t.wait();
+        let page = |t: &Table| t.ok("returning_page", args.clone());
+        let line = |v: &Value, word: &str| {
+            let of = |l: &&Value| l["text"].as_str().unwrap().contains(word);
+            v["lines"].as_array().unwrap().iter().find(of).cloned().unwrap_or_default()
+        };
+        let place = |v: &Value| -> (usize, usize, usize) {
+            let p = &v["rows"][0]["places"][0];
+            let n = |k: &str| p[k].as_u64().unwrap_or_else(|| panic!("{v}")) as usize;
+            (n("paragraph"), n("from"), n("to"))
+        };
+        let first = page(&t);
+        assert_eq!(first["firm"], true);
+        let seller = line(&first, "Продавец");
+        assert_eq!(seller["text"], texts[0], "the real words");
+        assert!(!seller["own"]["text"].as_str().unwrap().contains("Зуев"), "the translator's words behind them");
+        let (paragraph, from, to) = place(&t.ok("returning", args.clone()));
+        assert_eq!((json!(paragraph), from, to), (seller["i"].clone(), 9, 28));
+        // The value is taken away and put to another word of the page, then written in another way.
+        let row = t.ok("returning", args.clone())["rows"][0]["id"].clone();
+        t.ok("returning_take", json!({"id": id, "row": row, "paragraph": paragraph, "from": from}));
+        let buyer = line(&page(&t), "Покупатель")["i"].clone();
+        let put = t.ok("returning_put", json!({"id": id, "row": row, "paragraph": buyer, "from": 3, "to": 3}));
+        assert_eq!(json!(place(&put).0), buyer, "{:?}", t.desk.case(&id).unwrap().hand);
+        let moved = t.ok("returning_change", json!({"id": id, "row": row, "result": "Зуеў Ігар"}));
+        assert_eq!((json!(place(&moved).0), place(&moved).1, place(&moved).2), (buyer, 0, 9));
+        assert_eq!(line(&page(&t), "платит")["text"], "Зуеў Ігар платит деньги");
+        // Words are corrected in the translation, wherever they stand in the finished file.
+        let city = line(&page(&t), "Город")["own"]["i"].clone();
+        let after = t.ok("returned_edit", json!({"id": id, "paragraph": city, "text": "Горад Гродна і год"}));
+        assert_eq!(line(&after, "Гродна")["text"], "Горад Гродна і год");
+        let last = page(&t);
+        let done = t.ok("finish", json!({"id": id, "seen": true}))["path"].clone();
+        let file = Package::read(&std::fs::read(done.as_str().unwrap()).unwrap()).unwrap();
+        for (name, text) in last["parts"].as_object().unwrap() {
+            assert_eq!(text, file.part_str(name).unwrap(), "{name}: the page is the file");
+        }
+        // A document without such boxes is shown as it came.
+        let plain = t.open(&["Продавец Зуев Игорь Павлович"]);
+        let sent = t.ok("save", json!({ "id": plain }))["path"].clone();
+        t.ok("translated", json!({"id": plain, "path": sent}));
+        t.wait();
+        assert!(t.ok("returning_page", json!({ "id": plain }))["firm"].is_null());
     }
 
     /// A value that was put somewhere stays on its word whatever happens to the text around it, and it is written there.

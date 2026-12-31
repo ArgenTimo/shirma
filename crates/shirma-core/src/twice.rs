@@ -54,6 +54,7 @@ fn paras<'a>(b: &'a Block, out: &mut Vec<&'a Para>) {
     match b {
         Block::Para(p) => out.push(p),
         Block::Table(t) => t.rows.iter().flatten().flat_map(|c| &c.blocks).for_each(|b| paras(b, out)),
+        Block::Frame(f) => f.blocks.iter().for_each(|b| paras(b, out)),
         Block::Picture(_) => {}
     }
 }

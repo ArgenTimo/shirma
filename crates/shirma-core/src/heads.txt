@@ -1,36 +1,36 @@
 addetti addetto agricoltura aliquota allegati alunna alunno amministratori anagrafica anagrafiche anagrafici anamnesi
 annotazione annotazioni archivio artigianato assenze attestazione attività autorizzazione azioni azionista azionisti
 bolletta camerale cancellazione carica cariche catastale categoria celebrazione certificazione classe clausola codici
-collaboratori commercio competenze concorsuale concorsuali condizioni condotta conduttore coniugi consistenza
-contraente contraenti contratti contributi costituzione curante dati delegato delibera deliberato diagnosi dichiarante
-digitale dimissione dimissioni dipendenti disciplina discipline discreto documenti documento domicilio dosaggio elenco
-esami esercitata esercitato esito fabbricato fallimento farmaci farmaco fatture ferie firmatario firme fiscale forma
-frequenza garanzia giudizio giuridica giuridico immobili impegnativa imponibile importi imposte imprese industria
-insegnamenti ipoteca iscritta iscritto iscrizione legale liquidazione locatore lordo mansione materie maternità merce
-modifica modifiche natura netto nomina nominata nominato ordinaria ordinario ottimo paga pagamenti pagamento pagella
-particella partita paternità permessi poteri pratica prescrizione prevalente procuratore professione proprietà
-protocollo qualifica quantità quota quote ragione rappresentante rappresentanza recapito referto rendita responsabile
-retribuzione revisore richiesta ricovero riferimento rilasciata rilascio scadenze scolastica scolastico scrutinio
-secondaria segreteria semestre sindaci soci sociale socio statura storica storico subalterno subtotale sufficiente
-tabella terapia terreni tirocinio trasferimento trattenute usufrutto validità valutazione venditore versato vettore
-vicepresidente visita visura voti аб'ём адзнак адзнакі адзінка адказ академічна архитектура архитектурный архітектура
-архітектури архітектурний архітэктура архітэктуры атестація атрымальнік аудит аўдыт будаўніцтва будаўнічы будынак
-будынкаў будівель будівельний будівлі будівництво бухгалтерский бухгалтерський вентиляція вечірня виконавець виміру
-виписка виплачено випробування вищої водовідведення водопостачання водоснабжение выдатна выканаўца вымярэння відмінно
-відомості відомість гадзіны галузь геаметрыя геодезия геодезія геометрія гидравлика години грузоотправитель гідравліка
-гідраўліка гідрологія денна дерев'яні дзённая дипломна дипломний дисциплины дисциплін дисципліни дыпломная дысцыпліны
-дэбет единица екзамен екологія електроніка електротехніка железобетонные завочная задовільно заказчик заказчык
-залізобетонний залізобетонні залікова залічана замовник заочна запыт зараховано зачётная званне звання зверка зверкі
-здавальняюча здадзена зыходны измерения канструкцый канструкцыі кваліфікаційна книжка конструкции конструкций
-конструкцій конструкція конструкції кошторис кошторисна кредиты кредитів креслення крэдыт культуралогія культурология
-культурологія курсавая курсова курсовий лагістыка логистика логістика макроекономіка маркетинг маркетынг материалов
-материалы матеріал матеріали матеріалів матэрыялаў матэрыялы менеджмент металеві металлические метрология метрологія
-механіка механіки мікроекономіка навучання найменне найменування нараховано нарисна національна начертательная
-незадовільно обсяг объём одиниця одиниці опалення опір основи отопление отримувач охорона оцінки паведаміць
-падраздзяленне падстава паліталогія пасада пастаўшчык плацельшчык податки політологія посада пошта праграмаванне
-прадметы прапіска призначення прикладна программирование програмування прописка просім проєкт прызначэнне психологія
-псіхалогія підписант підрозділ підстава підсумкова підсумковий разам разлікаў реєстр реєстрація реєстру риторика
-робота розрахункова розрахунковий рэгістрацыя рэестр рэшта сацыялогія семестри середній смета сметное сооружений
-сооружения сопротивление соціологія спеціалізація споруд споруда споруди сталеві стандартизация стандартизація
-статыстыка ступень ступінь теоретическая теоретична теоретичний теплотехніка технологія тэхналогія уваходны усього
-усяго утримано учёт финансы фундамент фундаменти фундаменты фінанси фінансы чарчэнне шаноўныя экалогія электратэхніка
+collaboratori commercio competenze concorsuale concorsuali condizioni condotta conduttore coniugi consistenza contraente
+contraenti contratti contributi costituzione curante dati delegato delibera deliberato diagnosi dichiarante digitale
+dimissione dimissioni dipendenti disciplina discipline discreto documenti documento domicilio dosaggio elenco esami
+esercitata esercitato esito fabbricato fallimento farmaci farmaco fatture ferie firmatario firme fiscale forma frequenza
+garanzia giudizio giuridica giuridico immobili impegnativa imponibile importi imposte imprese industria insegnamenti
+ipoteca iscritta iscritto iscrizione legale liquidazione locatore lordo mansione materie maternità merce modifica
+modifiche natura netto nomina nominata nominato ordinaria ordinario ottimo paga pagamenti pagamento pagella particella
+partita paternità permessi poteri pratica prescrizione prevalente procuratore professione proprietà protocollo qualifica
+quantità quota quote ragione rappresentante rappresentanza recapito referto rendita responsabile retribuzione revisore
+richiesta ricovero riferimento rilasciata rilascio scadenze scolastica scolastico scrutinio secondaria segreteria
+semestre sindaci soci sociale socio statura storica storico subalterno subtotale sufficiente tabella terapia terreni
+tirocinio trasferimento trattenute usufrutto validità valutazione venditore versato vettore vicepresidente visita visura
+voti аб'ём адзнак адзнакі адзінка адказ академічна архитектура архитектурный архітектура архітектури архітектурний
+архітэктура архітэктуры атестація атрымальнік аудит аўдыт будаўніцтва будаўнічы будынак будынкаў будівель будівельний
+будівлі будівництво бухгалтерский бухгалтерський вентиляція вечірня виконавець виміру виписка виплачено випробування
+вищої водовідведення водопостачання водоснабжение выдатна выканаўца вымярэння відмінно відомості відомість гадзіны
+галузь геаметрыя геодезия геодезія геометрія гидравлика години грузоотправитель гідравліка гідраўліка гідрологія денна
+дерев'яні дзённая диаграмма дипломна дипломний дисциплины дисциплін дисципліни дыпломная дысцыпліны дэбет единица
+екзамен екологія електроніка електротехніка железобетонные завочная задовільно заказчик заказчык залізобетонний
+залізобетонні залікова залічана замовник заочна запыт зараховано зачётная званне звання зверка зверкі здавальняюча
+здадзена зыходны измерения канструкцый канструкцыі кваліфікаційна книжка конструкции конструкций конструкцій конструкція
+конструкції кошторис кошторисна кредиты кредитів креслення крэдыт культуралогія культурология культурологія курсавая
+курсова курсовий лагістыка логистика логістика макроекономіка маркетинг маркетынг материалов материалы матеріал
+матеріали матеріалів матэрыялаў матэрыялы менеджмент металеві металлические метрология метрологія механіка механіки
+мікроекономіка навучання найменне найменування нараховано нарисна національна начало начертательная незадовільно обсяг
+объём одиниця одиниці опалення опір основи отопление отримувач охорона оцінки паведаміць падраздзяленне падстава
+паліталогія пасада пастаўшчык плацельшчык податки політологія посада пошта праграмаванне прадметы прапіска призначення
+прикладна программирование програмування прописка просім проєкт прызначэнне психологія псіхалогія підписант підрозділ
+підстава підсумкова підсумковий разам разлікаў реєстр реєстрація реєстру риторика робота розрахункова розрахунковий
+рэгістрацыя рэестр рэшта сацыялогія сводный семестри середній сертификат смета сметное сооружений сооружения
+сопротивление соціологія спеціалізація споруд споруда споруди сталеві стандартизация стандартизація статыстыка ступень
+ступінь теоретическая теоретична теоретичний теплотехніка технологія тэхналогія уваходны усього усяго утерян утримано
+учёт финансы фундамент фундаменти фундаменты фінанси фінансы чарчэнне шаноўныя экалогія электратэхніка

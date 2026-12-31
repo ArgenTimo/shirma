@@ -17,6 +17,7 @@ use crate::lang::{
 };
 use crate::mock::{Class, is_wordy, join, keeps, known_name, known_names, name_words, split, translations};
 use crate::rules::{Kind, written_dates};
+use crate::sanitize::{Boxes, box_marks};
 use crate::sound;
 use crate::xml::splice;
 use regex::Regex;
@@ -120,10 +121,15 @@ pub struct Restored {
     pub added: Vec<String>,
     /// Paragraphs that the translation lost: the original text stays there.
     pub untranslated: Vec<String>,
+    /// Texts on hard pages that became too long for their places.
+    pub tight: Vec<crate::grown::Tight>,
     /// Every place where a value was put.
     pub spots: Vec<Spot>,
     /// Places of the leftovers: the number in the list, the paragraph and the bytes in it.
     pub look: Vec<(usize, usize, Range<usize>)>,
+    /// For each paragraph of the finished file in the frame of the original: the paragraphs of the translation that its
+    /// text comes from. Nothing without the frame: there the paragraphs are those of the translation.
+    pub whence: Vec<Vec<usize>>,
 }
 
 /// Translates short pieces: job titles, numbers in words. Without it the question is left to a person.
@@ -197,7 +203,7 @@ pub fn spellings(replacements: &[Replacement], from: Lang, to: Lang, phrases: &m
             Kind::Address | Kind::City => (place(&r.original, from, to, &people, r.kind == Kind::City), true),
             _ => (respell(&r.original, from, to, &people), true),
         };
-        let text = if loose && from == to {
+        let text = if loose && (doc == to || from == to) {
             key.clone()
         } else if loose {
             comb::written(&text, "")
@@ -2196,8 +2202,11 @@ pub fn readable(source: &Source, translated: &Package) -> Result<Package, DocxEr
     for (i, r) in source.replacements.iter().enumerate() {
         hidden[r.paragraph].push((i, r));
     }
-    let masked = source.paragraphs.iter().zip(&hidden).map(|(p, h)| fit::seen(p, h, &[]));
-    let count = masked.filter(|t| !t.trim().is_empty()).count();
+    let masked: Vec<String> = source.paragraphs.iter().zip(&hidden).map(|(p, h)| fit::seen(p, h, &[])).collect();
+    // A drawing written twice for old versions of Word counts once.
+    let copies = Boxes::read(source.package, &frame)?
+        .copies(|c, k| masked[c] == masked[k] && source.paragraphs[c].text == source.paragraphs[k].text);
+    let count = (0..masked.len()).filter(|i| !masked[*i].trim().is_empty() && !copies.contains_key(i)).count();
     let mut out = without_markdown(translated, &columns(&frame), count)?.unwrap_or_else(|| translated.clone());
     out.apart = source.package.apart;
     Ok(out)
@@ -2296,22 +2305,56 @@ pub(crate) fn restore_with(
     let frame = source.package.placed_paragraphs()?;
     let masked: Vec<String> = source.paragraphs.iter().zip(&hidden).map(|(p, h)| fit::seen(p, h, &[])).collect();
     let filled = |list: &[String]| -> Vec<usize> { (0..list.len()).filter(|i| !list[*i].trim().is_empty()).collect() };
-    let ours = filled(&masked);
+    let boxes = Boxes::read(source.package, &frame)?;
+    // A drawing written twice for old versions of Word: the second text follows the first one.
+    let copies = boxes.copies(|c, k| masked[c] == masked[k] && source.paragraphs[c].text == source.paragraphs[k].text);
+    let ours: Vec<usize> = filled(&masked).into_iter().filter(|i| !copies.contains_key(i)).collect();
     let translated = &readable(source, translated)?;
-    let (sent, places): (Vec<Paragraph>, Vec<Place>) = translated.placed_paragraphs()?.into_iter().unzip();
+    let arrived = translated.placed_paragraphs()?;
+    // Files made before 0.5.0 still have their boxes, and the copies may be translated in different words.
+    let doubles = Boxes::read(translated, &arrived)?.copies(|_, _| true);
+    let marks = box_marks(translated, &arrived)?;
+    let (sent, places): (Vec<Paragraph>, Vec<Place>) = arrived.into_iter().unzip();
     let special: BTreeSet<String> =
         source.paragraphs.iter().zip(&hidden).flat_map(|(p, h)| fit::special_texts(p, h)).collect();
     let old = |t: &str| in_old_script(t, source.lang, to);
     let echoes: Vec<Vec<usize>> = sent.iter().map(|p| fit::echoes(p, &special, old)).collect();
     let received: Vec<String> = sent.iter().zip(&echoes).map(|(p, e)| fit::seen(p, &[], e)).collect();
-    let theirs = filled(&received);
-    let unit = |text: &'_ str, part: &'_ str, place: &Place| (text.to_string(), part.to_string(), place.cell);
-    let left: Vec<_> = ours.iter().map(|i| unit(&masked[*i], &source.paragraphs[*i].part, &frame[*i].1)).collect();
-    let right: Vec<_> = theirs.iter().map(|i| unit(&received[*i], &sent[*i].part, &places[*i])).collect();
-    fn units(list: &[(String, String, Option<crate::docx::Cell>)]) -> Vec<Unit<'_>> {
-        list.iter().map(|(text, part, cell)| Unit { text, part, cell: *cell }).collect()
+    let mut theirs = filled(&received);
+    if !doubles.is_empty() {
+        let same: BTreeSet<&str> = ours.iter().map(|i| masked[*i].trim()).collect();
+        let spare: BTreeSet<usize> = doubles
+            .iter()
+            .map(|(c, k)| {
+                // Only the copy was translated.
+                let only = received[*c] != received[*k] && same.contains(received[*k].trim());
+                if only && !received[*c].trim().is_empty() { *k } else { *c }
+            })
+            .collect();
+        theirs.retain(|t| !spare.contains(t));
     }
-    let links = align::align(&units(&left), &units(&right));
+    let left: Vec<Unit> = ours
+        .iter()
+        .map(|i| Unit {
+            text: &masked[*i],
+            part: &source.paragraphs[*i].part,
+            cell: frame[*i].1.cell,
+            home: boxes.home(*i),
+            marks: vec![],
+        })
+        .collect();
+    let marked = |t: usize| marks[t].iter().filter(|n| **n < frame.len() && boxes.home(**n).is_some());
+    let right: Vec<Unit> = theirs
+        .iter()
+        .map(|t| Unit {
+            text: &received[*t],
+            part: &sent[*t].part,
+            cell: places[*t].cell,
+            home: None,
+            marks: marked(*t).filter_map(|n| ours.binary_search(n).ok()).collect(),
+        })
+        .collect();
+    let links = align::align(&left, &right);
     let complete = links.len() == ours.len() && links.len() == theirs.len();
 
     // What stays visible in each paragraph: the same text with every hidden place closed.
@@ -2343,6 +2386,7 @@ pub(crate) fn restore_with(
     let short: Vec<(usize, String)> = source
         .replacements
         .iter()
+        .filter(|r| !copies.contains_key(&r.paragraph))
         .flat_map(|r| short_keys(r).into_iter().map(move |(k, _)| (r.paragraph, k)))
         .collect();
     let centre = |o: usize| place.range(..=o).next_back().map_or(0, |(_, t)| t[t.len() - 1]);
@@ -2363,6 +2407,7 @@ pub(crate) fn restore_with(
     let mut missing = Vec::new();
     // First what can be found exactly; names and short numbers later, so they do not take another's place.
     let mut order: Vec<usize> = (0..source.replacements.len()).collect();
+    order.retain(|i| !copies.contains_key(&source.replacements[*i].paragraph));
     order.sort_by_key(|i| {
         let r = &source.replacements[*i];
         let rank = match r.kind {
@@ -2416,6 +2461,8 @@ pub(crate) fn restore_with(
             s.fixed.push(at);
             continue;
         }
+        // A word of the document as well, when the person points at it.
+        s.fixed.retain(|f| f.end <= at.start || at.end <= f.start);
         let same = |i: &usize| {
             let r = &source.replacements[*i];
             r.kind == pin.kind && r.original == pin.original
@@ -2520,7 +2567,7 @@ pub(crate) fn restore_with(
     let guessed = if complete { by_place(source, &mut searches, &place, &mut missing, &mut placed) } else { vec![] };
 
     // A number, a code or a date goes back by itself; what the person has written instead goes as a whole.
-    for p in &placed {
+    for p in &mut placed {
         let r = &source.replacements[p.index];
         let Some(text) = spelled.get(&(r.kind, r.original.as_str())).filter(|_| is_numeric(r)) else { continue };
         let (Some(start), Some(end)) = (p.ranges.iter().map(|r| r.start).min(), p.ranges.iter().map(|r| r.end).max())
@@ -2529,7 +2576,10 @@ pub(crate) fn restore_with(
         };
         let edits = &mut searches[p.at].edits;
         edits.retain(|(e, _)| e.end <= start || end <= e.start);
-        edits.push((start..end, (*text).to_string()));
+        let whole = start..end;
+        edits.push((whole.clone(), (*text).to_string()));
+        // One edit now: under the old places nobody would find its number.
+        p.ranges = vec![whole];
     }
     let spots = spots(source, &searches, &placed, &place, (&guessed, &real), &pinned);
 
@@ -2601,6 +2651,7 @@ pub(crate) fn restore_with(
         && size(&masked, &own) * 5 >= size(&masked, &ours)
         && size(&received, &used) * 2 >= size(&received, &theirs);
     let (mut out, mode, mut added, mut untranslated) = (translated.clone(), Mode::AsSent, vec![], vec![]);
+    let mut whence = vec![];
     if enough {
         let assembly = Assembly {
             source,
@@ -2609,10 +2660,12 @@ pub(crate) fn restore_with(
             masked: &masked,
             sent: &sent,
             places: &places,
+            boxes: &boxes,
+            copies: &copies,
             old: &old,
         };
         out = source.package.clone();
-        (added, untranslated) = assembly.fill(&mut out, &links, &ours, &theirs, &flows)?;
+        (added, untranslated, whence) = assembly.fill(&mut out, &links, &ours, &theirs, &flows)?;
         out.loosen_rows(source.package)?;
         crate::places::keep(&mut out, source.package)?;
         out.translate_numbering(source.lang, to)?;
@@ -2641,7 +2694,21 @@ pub(crate) fn restore_with(
         Lang::En => "en-GB",
         Lang::It => "it-IT",
     })?;
-    Ok(Restored { file: out.write()?, mode, missing, guessed, real, leftovers, added, untranslated, spots, look })
+    let tight = crate::grown::fit(&mut out, source.package)?;
+    Ok(Restored {
+        file: out.write()?,
+        mode,
+        missing,
+        guessed,
+        real,
+        leftovers,
+        added,
+        untranslated,
+        spots,
+        look,
+        tight,
+        whence,
+    })
 }
 
 /// Digits decide here, so the table of spellings has a row only when the person has changed the value.
@@ -2649,6 +2716,9 @@ fn is_numeric(r: &Replacement) -> bool {
     let kind = !is_wordy(r.kind) && r.kind != Kind::Address;
     kind && r.original.contains(|c: char| c.is_ascii_digit()) && !needs_spelling(r)
 }
+
+/// What only the translation has, what it lost, and the paragraphs of the translation behind each paragraph.
+type Filled = (Vec<String>, Vec<String>, Vec<Vec<usize>>);
 
 /// How a value without a row in the table of spellings is written: a date gets the month of the other language.
 /// The second is false when a word of the original had to stay.
@@ -2686,6 +2756,9 @@ struct Assembly<'a> {
     masked: &'a [String],
     sent: &'a [Paragraph],
     places: &'a [Place],
+    boxes: &'a Boxes,
+    /// Paragraphs of the second version of a drawing with their pairs in the first one.
+    copies: &'a BTreeMap<usize, usize>,
     /// Whether a text is still in the language of the original; known only when the alphabets differ.
     old: &'a dyn Fn(&str) -> bool,
 }
@@ -2699,11 +2772,13 @@ impl Assembly<'_> {
         ours: &[usize],
         theirs: &[usize],
         flows: &[Flow],
-    ) -> Result<(Vec<String>, Vec<String>), DocxError> {
+    ) -> Result<Filled, DocxError> {
         let mut texts: BTreeMap<usize, Flow> = BTreeMap::new();
+        let mut from: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut merged: Vec<usize> = Vec::new();
         for l in links {
             let own = &ours[l.ours.clone()];
+            from.extend(own.iter().map(|o| (*o, l.theirs.clone().map(|t| theirs[t]).collect())));
             if let [o] = own {
                 let seen = &self.masked[*o];
                 let joints = l.theirs.len() - 1;
@@ -2718,8 +2793,9 @@ impl Assembly<'_> {
                 hidden: self.hidden[*o].iter().map(|(i, _)| *i).collect(),
             };
             let targets: Vec<Target> = own.iter().map(target).collect();
-            // Text of different cells has to be cut anyway.
-            let cells = own.windows(2).any(|w| self.frame[w[0]].1.cell != self.frame[w[1]].1.cell);
+            // Text of different cells and boxes has to be cut anyway.
+            let home = |o: usize| (self.frame[o].1.cell, self.boxes.home(o));
+            let cells = own.windows(2).any(|w| home(w[0]) != home(w[1]));
             match flow.divide(&targets, cells) {
                 Some(parts) => texts.extend(own.iter().copied().zip(parts)),
                 None => {
@@ -2732,8 +2808,9 @@ impl Assembly<'_> {
         let mut untranslated = Vec::new();
         for o in ours.iter().filter(|o| !texts.contains_key(o) && !merged.contains(o)).copied().collect::<Vec<_>>() {
             let twin = texts.keys().copied().find(|k| self.masked[*k] == self.masked[o]);
-            if let Some(flow) = twin.map(|k| texts[&k].clone()) {
+            if let Some((k, flow)) = twin.map(|k| (k, texts[&k].clone())) {
                 texts.insert(o, flow);
+                from.insert(o, from.get(&k).cloned().unwrap_or_default());
             } else if self.masked[o].contains(char::is_alphabetic) {
                 untranslated.push(fit::seen(&self.source.paragraphs[o], &[], &[]).trim().to_string());
             }
@@ -2747,6 +2824,15 @@ impl Assembly<'_> {
             }
         }
 
+        for (c, k) in self.copies {
+            if let Some(flow) = texts.get(k).cloned() {
+                texts.insert(*c, flow);
+                from.insert(*c, from.get(k).cloned().unwrap_or_default());
+            } else if merged.contains(k) {
+                merged.push(*c);
+            }
+        }
+
         let mut edits: BTreeMap<&str, Edits> = BTreeMap::new();
         for (o, flow) in &texts {
             let p = &self.frame[*o].0;
@@ -2754,9 +2840,11 @@ impl Assembly<'_> {
                 edits.entry(&p.part).or_default().extend(crate::comb::deal(p, &flow.text));
                 continue;
             }
-            let dressed = fit::fit(p, &self.hidden[*o], self.source.replacements, flow, &mut untranslated);
+            let hidden = &self.hidden[*self.copies.get(o).unwrap_or(o)];
+            let dressed = fit::fit(p, hidden, self.source.replacements, flow, &mut untranslated);
             edits.entry(&p.part).or_default().extend(p.dress(out.part_str(&p.part)?, &dressed));
         }
+        let mut away = BTreeSet::new();
         for o in merged {
             let (p, place) = &self.frame[o];
             let src = out.part_str(&p.part)?;
@@ -2765,6 +2853,7 @@ impl Assembly<'_> {
                 list.extend(crate::comb::deal(p, ""));
             } else if place.removable(src) {
                 list.push((place.whole.clone(), String::new()));
+                away.insert(o);
             } else {
                 list.extend(p.dress(
                     src,
@@ -2774,6 +2863,7 @@ impl Assembly<'_> {
         }
 
         let mut added = Vec::new();
+        let mut inserted: Vec<(&str, usize, usize)> = Vec::new();
         let mut spread_cells: Vec<usize> = Vec::new();
         let taken: BTreeSet<usize> = links.iter().flat_map(|l| l.theirs.clone()).collect();
         for t in (0..theirs.len()).filter(|t| !taken.contains(t)) {
@@ -2799,15 +2889,44 @@ impl Assembly<'_> {
             }
             let Some((near, at)) = self.beside(out, links, ours, theirs, t)? else { continue };
             let (p, place) = &self.frame[near];
+            let at = self.outside(out, near)?.unwrap_or(at);
             let new = p.like(out.part_str(&p.part)?, place, text);
             edits.entry(&p.part).or_default().push((at..at, new));
+            inserted.push((&p.part, at, theirs[t]));
             added.push(text.to_string());
         }
         for (part, list) in edits {
             let new = splice(out.part_str(part)?, list);
             out.set(part, new.into_bytes());
         }
-        Ok((added, untranslated))
+        // The new paragraphs stand before the one that begins at their place.
+        inserted.sort_by_key(|(_, at, _)| *at);
+        let mut whence = Vec::new();
+        for (o, (p, place)) in self.frame.iter().enumerate() {
+            let here = |(part, at, _): &(&str, usize, usize)| *part == p.part && *at <= place.whole.start;
+            if !place.whole.is_empty() {
+                whence.extend(inserted.extract_if(.., |x| here(x)).map(|(.., t)| vec![t]));
+            }
+            if !away.contains(&o) {
+                whence.push(from.remove(&o).unwrap_or_default());
+            }
+            if self.frame.get(o + 1).is_none_or(|(next, _)| next.part != p.part) {
+                whence.extend(inserted.extract_if(.., |x| x.0 == p.part).map(|(.., t)| vec![t]));
+            }
+        }
+        Ok((added, untranslated, whence))
+    }
+
+    /// The place on the page beside the box of this paragraph. A box has no room for a new paragraph: the text would
+    /// be cut off and nobody would see it.
+    fn outside(&self, out: &Package, near: usize) -> Result<Option<usize>, DocxError> {
+        let Some(anchor) = self.boxes.anchor(near).filter(|a| !a.is_empty()) else { return Ok(None) };
+        let part = &self.frame[near].0.part;
+        let src = out.part_str(part)?;
+        let holder = self.frame.iter().find(|(p, place)| p.part == *part && place.whole == *anchor);
+        // What follows the last paragraph of a section stands on the next page.
+        let last = holder.and_then(|(_, place)| place.properties.clone()).is_some_and(|r| src[r].contains("sectPr"));
+        Ok(Some(if last { anchor.start } else { anchor.end }))
     }
 
     /// A paragraph of the original whose style a new paragraph takes, and the place for it in the XML.
@@ -3451,6 +3570,43 @@ mod tests {
         let to = language_of(&source, &sent).unwrap();
         let list = spellings(&h.replacements, h.lang, to, &mut NoPhrases);
         (to, restore(&source, &sent, to, &list).unwrap())
+    }
+
+    #[test]
+    fn a_date_corrected_by_the_person_goes_back_into_a_translated_paragraph() {
+        let (p, ps, all) = marked(&["Договор действует до [[Date|12.03.2024]], номер [[DocNumber|0417-2281]]."]);
+        for seed in 0..10 {
+            let h = hide(&p, &ps, &all, seed).unwrap();
+            let sent = texts(&h.file)[0].replace("Договор действует до", "The contract is valid until");
+            let sent = plain_package(&[sent.replace("номер", "number")]);
+            let mut list = spellings(&h.replacements, h.lang, Lang::En, &mut NoPhrases);
+            list.push(Spelling {
+                kind: Kind::Date,
+                original: "12.03.2024".into(),
+                text: "13.03.2024".into(),
+                check: false,
+                origin: Origin::Person,
+                other: None,
+            });
+            let source = Source { package: &p, paragraphs: &ps, replacements: &h.replacements, lang: h.lang };
+            let back = texts(&restore(&source, &sent, Lang::En, &list).unwrap().file);
+            assert_eq!(back, ["The contract is valid until 13.03.2024, number 0417-2281."], "{seed}");
+        }
+    }
+
+    #[test]
+    fn spaced_letters_of_the_other_language_keep_their_blanks() {
+        let name = "З\u{a0}У\u{a0}Е\u{a0}В\u{a0}И\u{a0}Н";
+        let list = [Replacement {
+            kind: Kind::Person,
+            original: name.into(),
+            mock: "М\u{a0}А\u{a0}К\u{a0}А\u{a0}В\u{a0}А".into(),
+            paragraph: 0,
+            range: 0..name.len(),
+        }];
+        // By its letters the name is Russian, the paper is Belarusian, and nothing is translated.
+        assert_eq!(spellings(&list, Lang::Be, Lang::Be, &mut NoPhrases)[0].text, name);
+        assert_ne!(spellings(&list, Lang::Be, Lang::Uk, &mut NoPhrases)[0].text, name);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! The rules hide every name that no list knows. This is the second look at what they left out.
 
 use super::judge::{is_listed_trade, is_national, is_patronymic, is_quality, is_rubbish};
-use super::labels::{Label, asks_name, asks_surname, label};
+use super::labels::{Label, asks_name, asks_surname, is_surname, label};
 use super::{is_capitalised, is_common, is_none, is_role, words};
 use crate::docx::Paragraph;
 use crate::mock;
@@ -20,7 +20,7 @@ fn re(rule: &str) -> Regex {
 
 /// How well a word can be a name where a name is expected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Fit {
+pub(super) enum Fit {
     /// An action, a label of a person: never a name there.
     No,
     /// «Продавец», "Swift", "Holder": only right after a title or initials, and only as a question.
@@ -50,7 +50,7 @@ fn is_action(word: &str) -> bool {
     SHAPE.is_match(&low) || LIST.contains(&format!(" {low} "))
 }
 
-fn is_post(word: &str) -> bool {
+pub(super) fn is_post(word: &str) -> bool {
     const MORE: &str = " судья судьи суддя судді суддзя врач лікар урач нотариус нотаріус натарыус прокурор пракурор \
         следователь слідчий следчы заместитель заступник намеснік руководитель керівник кіраўнік учитель вчитель настаўнік \
         профессор прафесар професор доцент дацэнт капитан капітан майор маёр лейтенант лейтэнант полковник палкоўнік \
@@ -60,7 +60,7 @@ fn is_post(word: &str) -> bool {
     !is_listed_trade(word) && (named || rules::posts(word).iter().any(|r| r.start == 0 && r.end == word.len()))
 }
 
-fn fit(word: &str) -> Fit {
+pub(super) fn fit(word: &str) -> Fit {
     let of = label(word);
     let role = is_role(word) || word.eq_ignore_ascii_case("holder");
     if is_none(word) || is_action(word) || !role && (asks_name(word) || of == Some(Label::Personal)) {
@@ -74,6 +74,165 @@ fn fit(word: &str) -> Fit {
     } else {
         Fit::Good
     }
+}
+
+/// «СУДДЗЯ РЭУТ», "JUDGE MARLOCK": the word in capitals right after the role of a person is a surname, whatever the
+/// model calls it. Only where the word cannot be the place of the work: «ДИРЕКТОР ШКОЛЫ», «ДИРЕКТОР ТЭЦ». What is
+/// left out here is no less visible than without the rule.
+pub(super) fn after_role(text: &str, ordinary: impl Fn(&str) -> bool) -> Vec<Range<usize>> {
+    static ROLE: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?ix)(?:^|[^\p{L}])(?:
+            судья|судд?[ьз]?я|адв[ао]кат|нот[ао]р[иі]ус|натарыус|секретарь|секретар|сакратар|д[иіы]р[еэ]ктор|дырэктар
+            |рект[оа]р|рэктар|декан|дэкан|врач|лікар|урач|прокурор|пракурор|след[оа]ватель|слідчий|следчы|юрист|юрыст
+            |председатель|старшыня|голова|начальник|начальнік|заведующий|загадчык|завідувач|бухгалтер|бухгалтар
+            |инспектор|інспектар|інспектор|инженер|інженер|інжынер|механик|механік|экспертъ?|эксперт|експерт
+            |переводчик|перакладчык|перекладач|учитель|вчитель|настаўнік
+            |judge|advocate|attorney|lawyer|barrister|solicitor|notary|secretary|director|doctor|prosecutor|manager|chairman
+            |giudice|avvocato|notaio|segretari[oa]|direttore|direttrice|dottore|dottoressa|medico|procuratore|presidente
+            )(?:\s(?:судебного\s|судовага\s|судового\s)?(?:заседания|пасяджэння|засідання))?
+            [\x20\u{a0}]*:?[\x20\u{a0}\t_]+(?-i:(?P<v>\p{Lu}[\p{Lu}'’ʼ]+(?:-\p{Lu}[\p{Lu}'’ʼ]+)?))(?P<end>[^\p{L}\p{N}]|$)")
+    });
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(c) = ROLE.captures_at(text, at) {
+        let Some(v) = c.name("v") else { break };
+        // «СЕКРЕТАРЬ СУДЬЯ РЭУТ»: the word may be a role itself.
+        at = text[..v.start()].char_indices().next_back().map_or(0, |(i, _)| i);
+        let own = v.as_str();
+        let label = text[v.end()..].trim_start().starts_with(':');
+        let form = rules::legal_form(&text[v.start()..]).is_some_and(|f| f.start == 0);
+        let hyphen = |w: &str| w.split('-').any(&ordinary);
+        if !label
+            && !form
+            && is_in_first_case(own)
+            && !is_short_name(own)
+            && !is_work(own)
+            && fit(own) == Fit::Good
+            && !hyphen(own)
+        {
+            out.push(v.range());
+        }
+    }
+    out
+}
+
+/// What [`after_role`] cannot tell, but the lists know as a surname: «ДИРЕКТОР ШУЛЬГА», «Адвоката Полоза», "Judge
+/// Price". Each is a question, in capitals and with one capital letter.
+pub(super) fn surnames_after_role(text: &str) -> Vec<Range<usize>> {
+    static ROLE: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?ix)(?:^|[^\p{L}])(?:(?P<first>
+            судья|суддя|суддзя|голова|старшыня|заведующий|завідувач|загадчык
+            |(?:адв[ао]кат|нотар[иі]ус|натарыус|д[иы]р[эе]ктар|директор|рект[оа]р|рэктар|декан|дэкан|врач|лікар|урач|прокурор
+            |пракурор|следователь|слідчий|следчы|юрист|юрыст|председатель|начальник|начальнік|бухгалтер|бухгалтар|инспектор
+            |інспектар|інспектор|инженер|інженер|інжынер|механик|механік|эксперт|експерт|секретарь|секретар|сакратар
+            |переводчик|перакладчык|перекладач|учитель|вчитель|настаўнік)
+            |judge|advocate|attorney|lawyer|barrister|solicitor|notary|secretary|director|doctor|prosecutor|manager|chairman
+            |giudice|avvocato|notaio|segretari[oa]|direttore|direttrice|dottore|dottoressa|medico|procuratore|presidente)
+            |судь[иеюё]й?|судд[іею]ю?|суддз[іею]й?|голов[иіуо]ю?|заведующ(?:его|ему|им)|загадчык[ау]
+            |(?:адв[ао]кат|нотар[иі]ус|натарыус|д[иы]р[эе]ктар|директор|рект[оа]р|рэктар|декан|дэкан|врач|лікар|урач|прокурор
+            |пракурор|следовател|слідч|следч|юрист|юрыст|председател|начальник|начальнік|бухгалтер|бухгалтар|инспектор
+            |інспектар|інспектор|инженер|інженер|інжынер|механик|механік|эксперт|експерт|секретар|сакратар|завідувач
+            |переводчик|перакладчык|перекладач|учител|вчител|настаўнік)
+            (?:а|у|ом|ем|ём|е|ы|и|і|я|ю|ові|еві|єві|ого|ому|ага|аму|им|ім|ым))
+            (?:\s(?:судебного\s|судовага\s|судового\s)?(?:заседания|пасяджэння|засідання))?
+            [\x20\u{a0}]*:?[\x20\u{a0}\t_]+(?-i:(?P<v>\p{Lu}[\p{L}'’ʼ]+(?:-\p{Lu}[\p{L}'’ʼ]+)?))(?:[^\p{L}\p{N}]|$)")
+    });
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(c) = ROLE.captures_at(text, at) {
+        let Some(v) = c.name("v") else { break };
+        at = text[..v.start()].char_indices().next_back().map_or(0, |(i, _)| i);
+        let first = c.name("first").is_some();
+        if goes_on_after_role(v.as_str()) {
+            continue;
+        }
+        if fit(v.as_str()) >= Fit::Label && v.as_str().split('-').any(|w| is_listed_surname(w, first)) {
+            out.push(v.range());
+        }
+    }
+    out
+}
+
+/// "THE ATTORNEY MAY SELL": in a line of capitals the sentence goes on. "Judge May" is a person. «Procuratore speciale»
+/// is a title however it is written.
+pub(super) fn goes_on_after_role(word: &str) -> bool {
+    const SMALL: &str = " may can will shall must than then such over every been born given her his our you your that \
+        this per che chi cui dai dal del dell dove нам нами ";
+    let low = format!(" {} ", word.to_lowercase());
+    low == " speciale " || !word.contains(char::is_lowercase) && SMALL.contains(&low)
+}
+
+/// Whether a list has the surname. `first`: only in the first case, as it stands after a role in the first case:
+/// «НАЧАЛЬНИК ЦЕХА» is nobody called Цех.
+pub(super) fn is_listed_surname(word: &str, first: bool) -> bool {
+    static EAST: LazyLock<BTreeSet<String>> =
+        LazyLock::new(|| include_str!("../surnames_east.txt").lines().map(|l| l.replace('ё', "е")).collect());
+    static STEMS: LazyLock<BTreeSet<String>> = LazyLock::new(|| EAST.iter().map(|w| super::stem(w)).collect());
+    let low = word.to_lowercase().replace('ё', "е").replace(['’', 'ʼ'], "'");
+    if !super::is_cyrillic(&low) {
+        return is_surname(&low);
+    }
+    // «Лисовская» is in the list as «Лисовский».
+    let man = || {
+        let of = |tail: &str, ends: &[&str]| {
+            low.strip_suffix(tail).is_some_and(|s| ends.iter().any(|e| EAST.contains(&format!("{s}{e}"))))
+        };
+        of("ая", &["ий", "ый", "ой", "і", "ы"])
+            || ["ова", "ева", "ина", "іна", "їна", "ына"].iter().any(|e| low.ends_with(e)) && of("а", &[""])
+            || low.ends_with("ька") && of("а", &["ий"])
+    };
+    // «Соловья» is «Соловей»: a vowel that comes and goes.
+    let fleeting = || {
+        low.strip_suffix(['я', 'ю']).and_then(|s| s.strip_suffix('ь')).is_some_and(|s| EAST.contains(&format!("{s}ей")))
+    };
+    EAST.contains(&low) || man() || !first && (STEMS.contains(&super::stem(&low)) || fleeting())
+}
+
+/// A surname after a role stands in the first case. Most ordinary words there are in the second one: «ШКОЛЫ»,
+/// «РЕЕСТРА», «ГОРОДСКОГО». A surname that ends like them («ГАЛУШКА») is not certain.
+pub(super) fn is_in_first_case(word: &str) -> bool {
+    static SECOND: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:[аеиіїуэюяы]|[оеаяё]г[оа]|[оеаэ]му|[оеаэ][йїю]|[ыиі][ймх])$"));
+    static FIRST: LazyLock<Regex> =
+        LazyLock::new(|| re(r"(?:[оеё]ва|ска[яа]|цка[яа]|дзе|швил[иі]|[сц]к[іи]|[сцз]ь?к[иі]й)$"));
+    let low = word.to_lowercase();
+    !super::is_cyrillic(word) || FIRST.is_match(&low) || !SECOND.is_match(&low)
+}
+
+/// Where people work and what they are: «ДИРЕКТОР ЛЕСХОЗ», «ИНЖЕНЕР ТЕХНОЛОГ», «НАЧАЛЬНИК СКЛАДОВ». No list of ordinary
+/// Russian, Belarusian or Ukrainian words is at hand, so these are the shapes and the words that stand after a role.
+pub(super) fn is_work(word: &str) -> bool {
+    static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"(?:хоз|гас|госп|канал|сбыт|збут|строй|трест|комб[иі]нат|камбінат|маш|пром|торг|транс|снаб|реестр|[тд]ор|ктар|лог|лаг|[иі]ст|певт|пеўт|трик|трык|[еэ]нт|ант|граф|метр)$",
+        )
+    });
+    const LIST: &str = " депо складов складів складоў проектов проєктів проектів праектаў закупок закупівель закупак кадров \
+        кадрів кадраў перевозок перевезень перавозак продаж работ робіт услуг послуг паслуг заводов заводів заводаў \
+        цехов цехів цэхаў домов будинків магазинов магазинів сетей систем курсов курсів курсаў отпуск отпусков відпусток \
+        адпачынак больничный персонал баз касс кас ферм шахт судов судів судоў участков unesco cantiere verbalizzante \
+        supplente reggente uscente гараж карьер вокзал вакзал штаб бассейн экипаж питомник розплідник заповедник \
+        заповідник запаведнік об'ект аб'ект об'єкт пассажир расчетов оригинал арыгінал оригінал временно тимчасово \
+        часова особисто асабіста кассир касир касір слесарь слюсар слесар наладчик помощник помічник памочнік \
+        спорткомплекс canteen helper mensa cassiere aiutante odontoiatra ";
+    let low = word.to_lowercase();
+    super::is_cyrillic(word) && SHAPE.is_match(&low) || LIST.contains(&format!(" {low} "))
+}
+
+/// «ТЭЦ», «БГУИР», «ЗАГС», "NASA": letters of a long name, or too few letters to tell.
+pub(super) fn is_short_name(word: &str) -> bool {
+    const LIST: &str = " сизо роно гороно облоно районо овир белаз камаз детсад завуч медпункт юнеско юнисеф ";
+    static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^[^аеёиоуыэюяіїє]*$|^[бвгдйклмнпртфцч][бгджзйкпстфхцчшщ]|[бвгджзкпстфхцчшщ]{2}$|[бвгджзйклмнпрстўфхцчшщ]{3}$",
+        )
+    });
+    let count = word.chars().count();
+    let low = word.to_lowercase();
+    count < 4
+        || !super::is_cyrillic(word) && count < 5
+        || LIST.contains(&format!(" {low} "))
+        || super::is_cyrillic(word) && count <= 5 && SHAPE.is_match(&low) && !low.ends_with("ст")
 }
 
 /// Whether the word can stand where a name is asked for.

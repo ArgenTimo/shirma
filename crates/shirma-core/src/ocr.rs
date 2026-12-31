@@ -878,7 +878,7 @@ impl Eyes {
         }
         let bent = bent.is_some_and(|b| b.slant.iter().chain([&b.lean, &b.lean_by_x]).any(|v| v.abs() > FAR));
         page.moved = cut.is_some() || turned || bent;
-        let (seen, glyphs, sure) = self.see(&picture, scale)?;
+        let (mut seen, glyphs, sure) = self.see(&picture, scale)?;
         (page.width, page.height) = (seen.width, seen.height);
         page.glyphs = glyphs;
         page.lines = seen.rules.clone();
@@ -886,8 +886,11 @@ impl Eyes {
         page.images.clear();
         page.quality = Quality::Seen;
         let own = scan_page::for_text(&seen);
-        page.unstamped = scan_page::spread(own.as_ref().unwrap_or(&seen)).or_else(|| own.map(scan_page::page));
-        let (mut blocks, margins) = scan_page::page(seen);
+        page.unstamped = scan_page::spread(own.as_ref().unwrap_or(&seen))
+            .or_else(|| own.map(|s| scan_page::page(s, &|r| piece(&picture, r, scale))));
+        // The text form says these places in words of its own.
+        scan_page::keep_room(&mut seen);
+        let (mut blocks, margins) = scan_page::page(seen, &|r| piece(&picture, r, scale));
         let sure = scan_page::sure(&mut blocks, sure);
         page.blocks = Some((blocks, margins));
         Some(sure)
@@ -914,7 +917,7 @@ impl Eyes {
         if sure < 0.8 {
             return None;
         }
-        let mut blocks = scan_page::inset(seen, place)?;
+        let mut blocks = scan_page::inset(seen, place, &|r| piece(picture, r, scale))?;
         let sure = scan_page::sure(&mut blocks, sure);
         Some((blocks, sure))
     }
@@ -1178,6 +1181,7 @@ impl Eyes {
                 let word = scan_page::Word { text: "-".into(), left: middle - half, right: middle + half, ink };
                 let base = y + 0.25 * size;
                 out.rows.push(scan_page::Row {
+                    written: vec![],
                     words: vec![word],
                     base,
                     size,
@@ -2788,6 +2792,7 @@ fn words(picture: &Picture, area: &Rect, row: &Placed, color: Option<[u8; 3]>, s
         .collect();
     let base = row.glyphs[0].base;
     scan_page::Row {
+        written: vec![],
         words,
         base,
         size: row.size,
@@ -2977,6 +2982,35 @@ fn twin(ch: char, to_latin: bool) -> Option<char> {
 
 const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹";
 
+/// A part of the sheet as a grey picture on white, `r` in points.
+fn piece(picture: &Picture, r: &Rect, scale: f32) -> Option<crate::blocks::Picture> {
+    let side = |v: f32, end: usize| ((v * scale).round().max(0.0) as usize).min(end);
+    let (x0, x1) = (side(r.left, picture.width), side(r.right, picture.width));
+    let (y0, y1) = (side(r.top, picture.height), side(r.bottom, picture.height));
+    let dot = |x: usize, y: usize| {
+        let i = (y * picture.width + x) * 3;
+        picture.data[i..i + 3].iter().map(|v| u32::from(*v)).sum::<u32>() / 3
+    };
+    let grey: Vec<u32> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| dot(x, y)).collect();
+    let mut sorted = grey.clone();
+    sorted.sort_unstable();
+    // Most of a line of text is paper.
+    let paper = (*sorted.get(sorted.len() * 7 / 10)?).max(1);
+    let pixels: Vec<u8> = grey.iter().map(|v| (v * 255 / paper).min(255) as u8).flat_map(|v| [v, v, v, 255]).collect();
+    let bytes = crate::blocks::png(x1 - x0, y1 - y0, &pixels)?;
+    let place = Place::OnPage { left: x0 as f32 / scale, top: y0 as f32 / scale, behind: true };
+    let (width, height) = ((x1 - x0) as f32 / scale, (y1 - y0) as f32 / scale);
+    Some(crate::blocks::Picture {
+        bytes,
+        format: crate::blocks::Format::Png,
+        width,
+        height,
+        place,
+        sort: crate::blocks::Sort::Plain,
+        what: Content { kind: Shows::Unread, ..Content::default() },
+    })
+}
+
 /// Makes the whole page one picture: for a page on which the reading broke off.
 pub(crate) fn keep(picture: &Picture, page: &mut Page) -> bool {
     let Some(bytes) = crate::look::page(picture) else { return false };
@@ -2988,7 +3022,15 @@ pub(crate) fn keep(picture: &Picture, page: &mut Page) -> bool {
     let place = Place::OnPage { left: (width - own_width) / 2.0, top: 0.0, behind: true };
     let format = crate::blocks::Format::Jpeg;
     let what = Content { kind: Shows::Sheet, ..Content::default() };
-    let cut = crate::blocks::Picture { bytes, format, width: own_width, height: own_height, place, what };
+    let cut = crate::blocks::Picture {
+        bytes,
+        format,
+        width: own_width,
+        height: own_height,
+        place,
+        what,
+        sort: crate::blocks::Sort::Plain,
+    };
     let seen = Seen {
         width,
         height,
@@ -2998,7 +3040,13 @@ pub(crate) fn keep(picture: &Picture, page: &mut Page) -> bool {
         cuts: vec![cut],
         fields: Vec::new(),
     };
-    *page = Page { width, height, quality: Quality::Seen, blocks: Some(scan_page::page(seen)), ..Page::default() };
+    *page = Page {
+        width,
+        height,
+        quality: Quality::Seen,
+        blocks: Some(scan_page::page(seen, &|_| None)),
+        ..Page::default()
+    };
     true
 }
 

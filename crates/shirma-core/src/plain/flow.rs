@@ -114,6 +114,10 @@ pub(super) fn run(blocks: Vec<Block>, seen: bool, labels: bool, gone: &mut Vec<[
                 out.push(Block::Table(t));
             }
             Block::Picture(_) => {}
+            Block::Frame(f) => {
+                out.extend(joined(std::mem::take(&mut lines), labels, gone));
+                out.extend(run(f.blocks, seen, false, gone));
+            }
         }
     }
     out.extend(joined(lines, labels, gone));

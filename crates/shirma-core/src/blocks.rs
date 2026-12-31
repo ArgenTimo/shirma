@@ -16,7 +16,6 @@ pub(crate) const PAGE: char = '\u{F8F0}';
 pub(crate) const PAGES: char = '\u{F8F1}';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Raise {
     #[default]
     None,
@@ -79,7 +78,6 @@ pub(crate) enum Align {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum TabKind {
     #[default]
     Left,
@@ -88,7 +86,6 @@ pub(crate) enum TabKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Leader {
     #[default]
     None,
@@ -113,13 +110,11 @@ pub(crate) struct Edge {
 }
 
 impl Edge {
-    #[allow(dead_code)]
     pub(crate) const THIN: Self = Self { width: 0.5, color: [0, 0, 0], double: false };
 }
 
 /// The distance between lines.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Pitch {
     /// As the font wants it.
     #[default]
@@ -191,13 +186,13 @@ pub(crate) fn each_paragraph(blocks: &mut [Block], act: &mut impl FnMut(&mut Par
         match b {
             Block::Para(p) => act(p),
             Block::Table(t) => t.rows.iter_mut().flatten().for_each(|c| each_paragraph(&mut c.blocks, act)),
+            Block::Frame(f) => each_paragraph(&mut f.blocks, act),
             Block::Picture(_) => {}
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Stand {
     #[default]
     Top,
@@ -207,7 +202,6 @@ pub(crate) enum Stand {
 
 /// Which way the text of a cell runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Turn {
     #[default]
     None,
@@ -229,6 +223,10 @@ pub(crate) struct Cell {
     pub shade: Option<Color>,
     pub stand: Stand,
     pub turn: Turn,
+    /// Lines across the cell: from the left top corner down, from the left bottom corner up. The head of such a cell is
+    /// two paragraphs, one at the right edge and one at the left.
+    #[serde(default)]
+    pub across: [Option<Edge>; 2],
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -253,14 +251,12 @@ pub(crate) struct Table {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Format {
     Png,
     Jpeg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Place {
     /// A paragraph of its own.
     Inline { align: Align, left: f32, before: f32 },
@@ -277,9 +273,22 @@ pub(crate) struct Picture {
     pub width: f32,
     pub height: f32,
     pub place: Place,
+    #[serde(default)]
+    pub sort: Sort,
     /// What is seen in it. Not written: only the text form asks.
     #[serde(default)]
     pub what: Content,
+}
+
+impl Picture {
+    /// A decoration may also be a piece of a stamp, so only what is plain from its size gets a name.
+    fn name(&self) -> &'static str {
+        match self.what.kind {
+            Shows::Decoration if self.width.min(self.height) < 2.5 => Shows::Line.name(),
+            Shows::Decoration if self.width.min(self.height) > 250.0 => Shows::Frame.name(),
+            kind => kind.name(),
+        }
+    }
 }
 
 /// What a cut out picture shows, as far as the text form has to know it.
@@ -291,7 +300,7 @@ pub(crate) enum Shows {
     Decoration,
     /// Only what is certainly a stamp.
     Stamp,
-    /// Strokes on a line to sign on or beside a name. Only the text form finds this out.
+    /// Strokes on a line to sign on or beside a name. Found out when the document is laid out.
     Signature,
     /// A row written by hand.
     Hand,
@@ -301,6 +310,27 @@ pub(crate) enum Shows {
     Tick(bool),
     /// A whole sheet that was not read.
     Sheet,
+    /// A long straight stroke. Only the exact copy tells it and the next one from other decoration.
+    Line,
+    /// Lines around something.
+    Frame,
+    /// A stamp that could not be taken apart from what it lies over.
+    Melted,
+}
+
+impl Shows {
+    /// What Word and the window call it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stamp => "Stamp",
+            Self::Melted => "Stamp and signature",
+            Self::Signature => "Signature",
+            Self::Line => "Line",
+            Self::Frame => "Frame",
+            Self::Hand => "Handwriting",
+            Self::Picture | Self::Decoration | Self::Unread | Self::Tick(_) | Self::Sheet => "Picture",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -314,14 +344,137 @@ pub(crate) struct Content {
     pub beside: Vec<[i16; 4]>,
     /// The place of the stamp itself.
     pub stamp: Option<[i16; 4]>,
+    /// A line or a frame that is drawn and has no dots. Found out when the document is laid out.
+    #[serde(skip)]
+    pub ink: Option<Ink>,
+}
+
+/// How a stroke is drawn: its width in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Ink {
+    pub color: Color,
+    pub width: f32,
+}
+impl Eq for Ink {}
+
+/// What a thing on a hard page is. Word shows it as its name in the list of all objects, where a person finds it to
+/// move or to delete it. A name never has words of the document in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub(crate) enum Sort {
+    /// A picture of the document or a text of its own.
+    #[default]
+    Plain,
+    Drawing,
+    Stamp,
+    Signature,
+    Barcode,
+}
+
+impl Sort {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Plain => "Picture",
+            Self::Drawing => "Drawing",
+            Self::Stamp => "Stamp",
+            Self::Signature => "Signature",
+            Self::Barcode => "Barcode",
+        }
+    }
+}
+
+/// The line on which the text of a frame stands. Angles are in degrees clockwise from the top of the circle: where the
+/// text begins and how far it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub(crate) enum Path {
+    #[default]
+    Straight,
+    /// Heads outwards, read clockwise.
+    ArchUp { from: f32, sweep: f32 },
+    /// Heads towards the middle, read against the clock: `sweep` is negative.
+    ArchDown { from: f32, sweep: f32 },
+    /// Nearly a full circle, heads outwards.
+    Circle { from: f32 },
+}
+
+/// Text at a place of the sheet. It never moves other text, and what does not fit in it is cut off.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Frame {
+    /// The box before it is turned around its middle; for a path the square around the circle of the base line.
+    pub rect: crate::pdf::Rect,
+    /// Degrees clockwise.
+    pub angle: f32,
+    /// Quarter turns of the text inside a box that is not turned itself. Not together with `angle` or `path`.
+    pub turn: Turn,
+    pub path: Path,
+    /// Lines may be broken at the right edge. A caption keeps its own lines.
+    pub wrap: bool,
+    /// Paragraphs and tables.
+    pub blocks: Vec<Block>,
+    /// `rect` is as large as the letters themselves, and they fill it. Only so LibreOffice slants a text too.
+    #[serde(default)]
+    pub filled: bool,
+    #[serde(default)]
+    pub sort: Sort,
+}
+
+/// Word counts the place of a box turned by so much with width and height exchanged, other programs do not.
+pub(crate) fn exchanged(angle: f32) -> bool {
+    (45.0..135.0).contains(&(angle.rem_euclid(180.0)))
+}
+
+/// The mark of a box or a table that the program put on its place, with the number of the page after it. `grown` changes
+/// only what has it. Hiding takes it away together with all other names.
+pub(crate) const PLACED: &str = "Placed text ";
+
+/// A name that the program gives to its own things, like «Stamp 4» or «Stamp 2 text». It says only what kind of thing it
+/// is, so it may stay in the file for the translator: at the return the window tells a frame from a stamp by it.
+pub(crate) fn own_name(name: &str) -> bool {
+    const KINDS: [&str; 9] =
+        ["Stamp and signature", "Stamp", "Signature", "Line", "Frame", "Handwriting", "Picture", "Drawing", "Barcode"];
+    let number = |s: &str| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    let after = |head: &str| name.strip_prefix(head).and_then(|r| r.strip_prefix(' '));
+    let own = |rest: &str| match rest.split_once(" text") {
+        Some((n, more)) => number(n) && (more.is_empty() || more.strip_prefix(' ').is_some_and(number)),
+        None => number(rest),
+    };
+    KINDS.iter().any(|k| after(k).is_some_and(own)) || after("Text").is_some_and(number)
+}
+
+/// The first page of these paragraphs, from 1; 0 when nobody knows.
+fn page_of(blocks: &[Block]) -> usize {
+    let mut found = None;
+    each_origin(blocks, &mut |o| found = found.or(o.pages.map(|p| p.0 + 1)));
+    found.unwrap_or(0)
+}
+
+fn each_origin(blocks: &[Block], act: &mut impl FnMut(&Origin)) {
+    for b in blocks {
+        match b {
+            Block::Para(p) => act(&p.origin),
+            Block::Table(t) => t.rows.iter().flatten().for_each(|c| each_origin(&c.blocks, act)),
+            _ => {}
+        }
+    }
+}
+
+/// What only Word itself can tell. The validator accepts all of it, LibreOffice does not show the first two. A `false`
+/// takes the simpler way everywhere.
+pub(crate) mod word_shows {
+    /// Letters of a frame are turned together with it (`Frame::angle`).
+    pub const SLANTED: bool = true;
+    /// A frame turned by 180 degrees may hold a table.
+    pub const TABLE_UPSIDE_DOWN: bool = true;
+    /// Text on a circle with the angles of the source (`Path`).
+    pub const PATHS: bool = true;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
 pub(crate) enum Block {
     Para(Para),
     Table(Table),
     Picture(Picture),
+    /// Belongs to the paragraph that follows it, like a picture on the page, and is read right after it.
+    Frame(Frame),
 }
 
 /// Pages of one size and with the same margins, headers and footers.
@@ -361,7 +514,6 @@ pub(crate) mod bytes {
 }
 
 /// Packs a picture; `pixels` go row by row, four bytes each: red, green, blue, opacity.
-#[allow(dead_code)]
 pub(crate) fn png(width: usize, height: usize, pixels: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let solid = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
@@ -411,20 +563,170 @@ fn border(out: &mut String, side: &str, edge: Option<Edge>) {
 struct Part {
     out: String,
     links: String,
-    /// Pictures of the page that wait for the next paragraph.
-    waiting: Vec<Picture>,
+    /// Pictures and frames of the page that wait for the next paragraph.
+    waiting: Vec<Block>,
     /// One for every paragraph written.
     origins: Vec<Origin>,
+    /// The text of a frame is being written: Word has no frame inside a frame and no pages there.
+    framed: bool,
+    /// So many cells are open.
+    cells: usize,
+    /// Tables inside cells become lines of text.
+    flat: bool,
 }
 
 #[derive(Default)]
 struct Writer {
     media: Vec<(String, Vec<u8>)>,
     links: usize,
+    /// How many things of every kind have a name.
+    sorts: BTreeMap<&'static str, usize>,
+    /// The last stamp with a text, and how many texts it has.
+    texts: (usize, usize),
 }
 
 const RELATIONS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const NAMESPACES: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\"";
+/// Only for a part with frames: all other files stay as they were.
+const FRAME_NAMESPACES: &str = " xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"";
+const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+
+fn namespaces(out: &str) -> String {
+    let more = if out.contains("<mc:AlternateContent>") { FRAME_NAMESPACES } else { "" };
+    format!("{NAMESPACES}{more}")
+}
+
+/// What has its own place on the sheet but was put into a cell or a frame. In a cell Word would count the place from
+/// the cell, and a frame cannot hold another one, so all of it is tied to the paragraph outside.
+fn lift(blocks: &[Block], framed: bool, out: &mut Vec<Block>) {
+    for b in blocks {
+        match b {
+            Block::Frame(f) => {
+                lift(&f.blocks, true, out);
+                if !framed && !f.blocks.is_empty() {
+                    out.push(b.clone());
+                }
+            }
+            Block::Picture(Picture { place: Place::OnPage { .. }, .. }) if framed => out.push(b.clone()),
+            Block::Table(t) => t.rows.iter().flatten().for_each(|c| lift(&c.blocks, framed, out)),
+            Block::Para(_) | Block::Picture(_) => {}
+        }
+    }
+}
+
+/// Tables inside tables: 0 without any.
+fn depth(blocks: &[Block]) -> usize {
+    let of = |b: &Block| match b {
+        Block::Table(t) => 1 + t.rows.iter().flatten().map(|c| depth(&c.blocks)).max().unwrap_or(0),
+        Block::Frame(f) => depth(&f.blocks),
+        Block::Para(_) | Block::Picture(_) => 0,
+    };
+    blocks.iter().map(of).max().unwrap_or(0)
+}
+
+/// A frame the way Word is asked for it.
+#[derive(Debug, PartialEq)]
+struct Shape {
+    /// Left, top, width, height before it is turned.
+    place: [f32; 4],
+    /// Degrees clockwise, from 0 to 360.
+    angle: f32,
+    /// The direction of the text inside.
+    vert: &'static str,
+    /// Room between the edges and the text: at the sides, above and below.
+    inset: [f32; 2],
+    /// The name of the line of the text and the angle at which it begins, clockwise from the right.
+    warp: Option<(&'static str, f32)>,
+    /// Text on a line of its own stands in the middle of it.
+    align: Option<Align>,
+    /// In the middle of the height.
+    middle: bool,
+    flat: bool,
+}
+
+/// `[slanted, table_upside_down, paths]` are the answers of `word_shows`.
+fn shape(f: &Frame, [slanted, upside_down, paths]: [bool; 3]) -> Shape {
+    let (w, h) = ((f.rect.right - f.rect.left).max(1.0), (f.rect.bottom - f.rect.top).max(1.0));
+    let (x, y) = ((f.rect.left + f.rect.right) / 2.0, (f.rect.top + f.rect.bottom) / 2.0);
+    let around = |w: f32, h: f32| [x - w / 2.0, y - h / 2.0, w, h];
+    let tables = depth(&f.blocks);
+    let plain = Shape {
+        place: around(w, h),
+        angle: 0.0,
+        vert: "horz",
+        inset: [0.0; 2],
+        warp: None,
+        align: None,
+        middle: false,
+        flat: false,
+    };
+    if f.path != Path::Straight && tables == 0 {
+        if !paths {
+            return Shape { align: Some(Align::Center), middle: true, ..plain };
+        }
+        // An arc of Word always has its middle at the top or at the bottom, so the box is turned to where it belongs.
+        // A little more line than the source has, on both sides: with less Word would make the letters smaller.
+        let half = |sweep: f32| (sweep.abs() * 1.04).clamp(1.0, 359.0) / 2.0;
+        let (name, begin, turned, align) = match f.path {
+            Path::ArchDown { from, sweep } => {
+                ("textArchDown", 90.0 - half(sweep), from - sweep.abs() / 2.0 - 180.0, Align::Center)
+            }
+            Path::Circle { from } => ("textCircle", 180.0, from - 270.0, Align::Left),
+            Path::ArchUp { from, sweep } => {
+                ("textArchUp", 270.0 - half(sweep), from + sweep.abs() / 2.0, Align::Center)
+            }
+            Path::Straight => ("textNoShape", 0.0, 0.0, Align::Left),
+        };
+        let side = (w + h) / 2.0;
+        return Shape {
+            place: around(side, side),
+            angle: round(turned + f.angle),
+            warp: Some((name, begin.rem_euclid(360.0))),
+            align: Some(align),
+            ..plain
+        };
+    }
+    let mut angle = round(f.angle);
+    if f.filled && tables == 0 && slanted {
+        return Shape { angle, warp: Some(("textPlain", 0.0)), align: Some(Align::Center), ..plain };
+    }
+    // As the box is seen on the sheet, and as it is before the turn.
+    let (mut seen, mut own) = ([w, h], [w, h]);
+    match f.turn {
+        Turn::Down => (angle, own) = (90.0, [h, w]),
+        Turn::Up => (angle, own) = (270.0, [h, w]),
+        Turn::None => seen = [h, w],
+    }
+    if angle % 180.0 == 90.0 {
+        // LibreOffice never finishes a table in a box with turned text, so `turned` makes an ordinary table of it.
+        if tables < 2 || !upside_down {
+            let vert = if angle == 90.0 { "vert" } else { "vert270" };
+            return Shape { place: around(seen[0], seen[1]), vert, flat: tables > 1, ..plain };
+        }
+    } else if !slanted || tables > 0 && !upside_down {
+        return plain;
+    }
+    // Text on its side in a box that is turned by the rest: no program exchanges width and height then, and one that
+    // does not turn letters shows them at least on their side.
+    if exchanged(angle) && tables == 0 {
+        let (vert, rest) = if angle < 180.0 { ("vert", angle - 90.0) } else { ("vert270", angle - 270.0) };
+        return Shape { place: around(own[1], own[0]), vert, angle: rest.rem_euclid(360.0), ..plain };
+    }
+    // In a square there is no difference, and the room around the text makes up for it.
+    if exchanged(angle) {
+        let side = own[0].max(own[1]);
+        let inset = own.map(|v| (side - v) / 2.0);
+        return Shape { place: around(side, side), angle, inset, ..plain };
+    }
+    Shape { place: around(own[0], own[1]), angle, ..plain }
+}
+
+/// From 0 to 360; what is nearly a quarter turn becomes one.
+fn round(angle: f32) -> f32 {
+    let angle = angle.rem_euclid(360.0);
+    let quarter = (angle / 90.0).round() * 90.0;
+    if (angle - quarter).abs() < 0.5 { quarter % 360.0 } else { angle }
+}
 
 impl Writer {
     fn link(&mut self, links: &mut String, kind: &str, target: &str) -> usize {
@@ -434,7 +736,73 @@ impl Writer {
         self.links
     }
 
+    /// A line or a frame that Word draws by itself, behind the text.
+    fn stroke(&mut self, part: &mut Part, p: &Picture, ink: Ink) {
+        let Place::OnPage { left, top, .. } = p.place else { return };
+        self.links += 1;
+        let (id, name) = (self.links, p.what.kind.name());
+        let (color, wide) = (hex(ink.color), emu(ink.width).max(1));
+        // A line is a filled strip: not every program draws a shape without a width as it should.
+        let line = p.what.kind == Shows::Line;
+        let (w, h) = (emu(p.width).max(wide), emu(p.height).max(wide));
+        let (x, y) = if !line {
+            (emu(left), emu(top))
+        } else if p.width > p.height {
+            (emu(left), emu(top) - wide / 2)
+        } else {
+            (emu(left) - wide / 2, emu(top))
+        };
+        let fill = format!("<a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill>");
+        let look = if line {
+            format!("{fill}<a:ln><a:noFill/></a:ln>")
+        } else {
+            format!("<a:noFill/><a:ln w=\"{wide}\">{fill}</a:ln>")
+        };
+        let _ = write!(
+            part.out,
+            "<w:r><mc:AlternateContent><mc:Choice Requires=\"wps\">\
+             <w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"{id}\" \
+             behindDoc=\"1\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>\
+             <wp:positionH relativeFrom=\"page\"><wp:posOffset>{x}</wp:posOffset></wp:positionH>\
+             <wp:positionV relativeFrom=\"page\"><wp:posOffset>{y}</wp:posOffset></wp:positionV>\
+             <wp:extent cx=\"{w}\" cy=\"{h}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/>\
+             <wp:docPr id=\"{id}\" name=\"{name} {id}\"/><wp:cNvGraphicFramePr/>\
+             <a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+             <a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp>\
+             <wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm>\
+             <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>{look}</wps:spPr><wps:bodyPr/></wps:wsp>\
+             </a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"
+        );
+    }
+
+    /// The name of a new object. Pictures of ordinary documents are counted together with the links.
+    fn name(&mut self, sort: Sort, id: usize) -> String {
+        if sort == Sort::Plain {
+            return format!("{} {id}", sort.name());
+        }
+        let count = self.sorts.entry(sort.name()).or_insert(0);
+        *count += 1;
+        format!("{} {count}", sort.name())
+    }
+
+    /// The text of a stamp has the number of the stamp, which stands before it.
+    fn name_of_text(&mut self, sort: Sort) -> String {
+        let count = if sort == Sort::Plain { 0 } else { self.sorts.get(sort.name()).copied().unwrap_or(0) };
+        if count > 0 {
+            // A second text of the same stamp gets a number of its own: no two things have one name.
+            self.texts = if self.texts.0 == count { (count, self.texts.1 + 1) } else { (count, 1) };
+            let more = if self.texts.1 > 1 { format!(" {}", self.texts.1) } else { String::new() };
+            return format!("{} {count} text{more}", sort.name());
+        }
+        let count = self.sorts.entry("Text").or_insert(0);
+        *count += 1;
+        format!("Text {count}")
+    }
+
     fn drawing(&mut self, part: &mut Part, p: &Picture) {
+        if let Some(ink) = p.what.ink {
+            return self.stroke(part, p, ink);
+        }
         let known = self.media.iter().position(|(_, d)| *d == p.bytes);
         let n = known.unwrap_or_else(|| {
             let end = if p.format == Format::Png { "png" } else { "jpeg" };
@@ -444,18 +812,17 @@ impl Writer {
         let target = self.media[n].0.clone();
         let id = self.link(&mut part.links, "image", &target);
         let (w, h) = (emu(p.width.max(1.0)), emu(p.height.max(1.0)));
-        const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
         const PIC: &str = "http://schemas.openxmlformats.org/drawingml/2006/picture";
-        // The window says by this name what it is: «stamp», «line».
-        let what = match p.what.kind {
-            Shows::Stamp => "Stamp",
-            Shows::Signature | Shows::Hand => "Signature",
-            Shows::Decoration if p.width.min(p.height) > 12.0 => "Frame",
-            Shows::Decoration => "Line",
-            _ => "Picture",
+        // The window says by this name what it is: «stamp», «line». Hard pages know more, and every thing there has a
+        // number of its own.
+        let (name, inner) = if p.sort == Sort::Plain {
+            (format!("{} {id}", p.name()), format!("Picture {id}"))
+        } else {
+            let name = self.name(p.sort, id);
+            (name.clone(), name)
         };
         let graphic = format!(
-            "<wp:docPr id=\"{id}\" name=\"{what} {id}\"/><a:graphic xmlns:a=\"{MAIN}\"><a:graphicData uri=\"{PIC}\"><pic:pic xmlns:pic=\"{PIC}\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"Picture {id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId{id}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"
+            "<wp:docPr id=\"{id}\" name=\"{name}\"/><a:graphic xmlns:a=\"{MAIN}\"><a:graphicData uri=\"{PIC}\"><pic:pic xmlns:pic=\"{PIC}\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"{inner}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId{id}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"
         );
         let _ = match p.place {
             Place::Inline { .. } => write!(
@@ -472,6 +839,58 @@ impl Writer {
         };
     }
 
+    /// A text box of its own, tied to the sheet. Its text is written once: there is no copy for Word 2007.
+    fn frame(&mut self, part: &mut Part, f: &Frame) {
+        const SHAPE: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+        let s = shape(f, [word_shows::SLANTED, word_shows::TABLE_UPSIDE_DOWN, word_shows::PATHS]);
+        self.links += 1;
+        let id = self.links;
+        let [left, top, w, h] = s.place;
+        let (cx, cy) = (emu(w), emu(h));
+        let page = page_of(&f.blocks);
+        let name = self.name_of_text(f.sort);
+        let sixtieths = |degrees: f32| (f64::from(degrees) * 60000.0).round() as i64;
+        let turned = if s.angle == 0.0 { String::new() } else { format!(" rot=\"{}\"", sixtieths(s.angle)) };
+        let _ = write!(
+            part.out,
+            "<w:r><mc:AlternateContent><mc:Choice Requires=\"wps\"><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"{id}\" behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"page\"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/><wp:docPr id=\"{id}\" name=\"{name}\" descr=\"{PLACED}{page}\"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a=\"{MAIN}\"><a:graphicData uri=\"{SHAPE}\"><wps:wsp><wps:cNvSpPr txBox=\"1\"/><wps:spPr><a:xfrm{turned}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></wps:spPr><wps:txbx><w:txbxContent>",
+            emu(left),
+            emu(top)
+        );
+        (part.framed, part.flat) = (true, s.flat);
+        if let Some(align) = s.align {
+            let mut lines = f.blocks.clone();
+            each_paragraph(&mut lines, &mut |p| {
+                (p.first, p.left, p.right, p.before, p.after) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                (p.align, p.pitch) = (align, Pitch::Font);
+            });
+            self.blocks(part, &lines, "");
+        } else {
+            self.blocks(part, &f.blocks, "");
+        }
+        if !part.out.ends_with("</w:p>") {
+            self.nothing(part, "");
+        }
+        (part.framed, part.flat) = (false, false);
+        let wrap = if f.wrap || s.warp.is_some() || s.middle || depth(&f.blocks) > 0 { "square" } else { "none" };
+        let warp = s.warp.map_or_else(String::new, |(name, begin)| {
+            if name == "textPlain" {
+                return format!("<a:prstTxWarp prst=\"{name}\"><a:avLst/></a:prstTxWarp>");
+            }
+            let begin = sixtieths(begin);
+            format!(
+                "<a:prstTxWarp prst=\"{name}\"><a:avLst><a:gd name=\"adj\" fmla=\"val {begin}\"/></a:avLst></a:prstTxWarp>"
+            )
+        });
+        let anchor = if s.middle { "ctr" } else { "t" };
+        let [side, above] = s.inset.map(emu);
+        let _ = write!(
+            part.out,
+            "</w:txbxContent></wps:txbx><wps:bodyPr vert=\"{}\" wrap=\"{wrap}\" lIns=\"{side}\" tIns=\"{above}\" rIns=\"{side}\" bIns=\"{above}\" anchor=\"{anchor}\">{warp}<a:noAutofit/></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>",
+            s.vert
+        );
+    }
+
     fn para(&mut self, part: &mut Part, p: &Para, section: &str) {
         self.para_with(part, p, None, section);
     }
@@ -480,7 +899,7 @@ impl Writer {
         part.origins.push(p.origin);
         let out = &mut part.out;
         out.push_str("<w:p><w:pPr>");
-        if p.new_page {
+        if p.new_page && !part.framed {
             out.push_str("<w:pageBreakBefore/>");
         }
         // The page ends where it ends in the original.
@@ -546,7 +965,11 @@ impl Writer {
         }
         let _ = write!(out, "{section}</w:pPr>");
         for waiting in std::mem::take(&mut part.waiting) {
-            self.drawing(part, &waiting);
+            match waiting {
+                Block::Picture(p) => self.drawing(part, &p),
+                Block::Frame(f) => self.frame(part, &f),
+                Block::Para(_) | Block::Table(_) => {}
+            }
         }
         if let Some(picture) = picture {
             self.drawing(part, picture);
@@ -578,9 +1001,17 @@ impl Writer {
                         self.para_with(part, &Para { align, left, before, ..Para::default() }, Some(p), own);
                         closed |= last;
                     }
-                    Place::OnPage { .. } => part.waiting.push(p.clone()),
+                    // Inside a frame it was lifted out before.
+                    Place::OnPage { .. } if part.framed => {}
+                    Place::OnPage { .. } => part.waiting.push(b.clone()),
                 },
+                Block::Frame(f) if part.framed => self.blocks(part, &f.blocks, ""),
+                Block::Frame(_) if part.cells > 0 => {}
+                Block::Frame(_) => lift(std::slice::from_ref(b), false, &mut part.waiting),
                 Block::Table(t) => {
+                    if !part.framed && part.cells == 0 && !t.is_squared() {
+                        lift(std::slice::from_ref(b), false, &mut part.waiting);
+                    }
                     // Inside a cell the place would be counted from the cell.
                     if !part.waiting.is_empty() {
                         self.nothing(part, "");
@@ -599,8 +1030,8 @@ impl Writer {
     }
 
     fn table(&mut self, part: &mut Part, t: &Table) {
-        if t.widths.len() > MAX_COLUMNS || t.rows.is_empty() {
-            // Squared paper or a chart, not a table: only what is written there.
+        if t.is_squared() || part.flat && part.cells > 0 {
+            // Only what is written there.
             for cell in t.rows.iter().flatten().filter(|c| !c.blocks.is_empty()) {
                 self.blocks(part, &cell.blocks, "");
             }
@@ -608,7 +1039,11 @@ impl Writer {
             return;
         }
         let total: f32 = t.widths.iter().sum();
-        let place = t.on_page.map_or_else(String::new, |[x, y]| {
+        let mark = t.on_page.filter(|_| !part.framed).map_or_else(String::new, |_| {
+            let page = t.rows.iter().flatten().map(|c| page_of(&c.blocks)).find(|p| *p > 0).unwrap_or(0);
+            format!("<w:tblDescription w:val=\"{PLACED}{page}\"/>")
+        });
+        let place = t.on_page.filter(|_| !part.framed).map_or_else(String::new, |[x, y]| {
             format!(
                 "<w:tblpPr w:vertAnchor=\"page\" w:horzAnchor=\"page\" w:tblpX=\"{}\" w:tblpY=\"{}\"/>",
                 twips(x).max(1),
@@ -617,7 +1052,7 @@ impl Writer {
         });
         let _ = write!(
             part.out,
-            "<w:tbl><w:tblPr>{place}<w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblInd w:w=\"{}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"{}\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"{}\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>",
+            "<w:tbl><w:tblPr>{place}<w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblInd w:w=\"{}\" w:type=\"dxa\"/><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"{}\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"{}\" w:type=\"dxa\"/></w:tblCellMar>{mark}</w:tblPr><w:tblGrid>",
             twips(total),
             twips(t.left),
             twips(t.pad[0]),
@@ -663,11 +1098,19 @@ impl Writer {
             Some(false) => out.push_str("<w:vMerge/>"),
             None => {}
         }
-        if cell.borders.iter().any(Option::is_some) {
+        let around = cell.borders.iter().any(Option::is_some);
+        if around || cell.across.iter().any(Option::is_some) {
             out.push_str("<w:tcBorders>");
             // Word wants this order.
             for (side, i) in [("top", 0), ("left", 3), ("bottom", 2), ("right", 1)] {
-                border(out, side, cell.borders[i]);
+                if around {
+                    border(out, side, cell.borders[i]);
+                }
+            }
+            for (line, edge) in ["tl2br", "tr2bl"].into_iter().zip(cell.across) {
+                if edge.is_some() {
+                    border(out, line, edge);
+                }
             }
             out.push_str("</w:tcBorders>");
         }
@@ -685,11 +1128,13 @@ impl Writer {
             Stand::Bottom => "<w:vAlign w:val=\"bottom\"/>",
         });
         out.push_str("</w:tcPr>");
+        part.cells += 1;
         self.blocks(part, &cell.blocks, "");
+        part.cells -= 1;
         // A cell must end with a paragraph.
         match cell.blocks.last() {
-            Some(Block::Para(_) | Block::Picture(_)) => {}
-            Some(Block::Table(_)) => self.nothing(part, ""),
+            Some(Block::Para(_) | Block::Picture(_)) if part.out.ends_with("</w:p>") => {}
+            Some(_) => self.nothing(part, ""),
             None => {
                 // A person may type here, so the letters are of a usual size where the row has room for them.
                 let size = if height > 0.0 { (height * 0.7).clamp(1.0, 10.0) } else { 10.0 };
@@ -698,6 +1143,13 @@ impl Writer {
             }
         }
         part.out.push_str("</w:tc>");
+    }
+}
+
+impl Table {
+    /// Squared paper or a chart, not a table.
+    fn is_squared(&self) -> bool {
+        self.widths.len() > MAX_COLUMNS || self.rows.is_empty()
     }
 }
 
@@ -789,6 +1241,11 @@ fn shrink_blocks(blocks: &mut [Block], k: f32) {
                 };
                 *a *= k;
                 *b *= k;
+            }
+            Block::Frame(f) => {
+                let r = &mut f.rect;
+                [&mut r.left, &mut r.top, &mut r.right, &mut r.bottom].into_iter().for_each(|v| *v *= k);
+                shrink_blocks(&mut f.blocks, k);
             }
         }
     }
@@ -900,7 +1357,7 @@ pub(crate) fn write(sections: &[Section]) -> (Package, Vec<Origin>) {
             let _ = write!(links, "<w:{kind}Reference w:type=\"{when}\" r:id=\"rId{id}\"/>");
             let _ = write!(types, "<Override PartName=\"/word/{name}.xml\" ContentType=\"{sheet}.{kind}+xml\"/>");
             let tag = if kind == "header" { "hdr" } else { "ftr" };
-            part.out = format!("<w:{tag} {NAMESPACES}>{}</w:{tag}>", part.out);
+            part.out = format!("<w:{tag} {}>{}</w:{tag}>", namespaces(&part.out), part.out);
             parts.push((name, part));
         }
         let landscape = if s.width > s.height { " w:orient=\"landscape\"" } else { "" };
@@ -939,7 +1396,8 @@ pub(crate) fn write(sections: &[Section]) -> (Package, Vec<Origin>) {
         old.replace("<Override", &format!("{pictures}<Override")).replace("</Types>", &format!("{types}</Types>"));
     pkg.set("[Content_Types].xml", new.into_bytes());
     let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
-    let document = format!("{head}<w:document {NAMESPACES}><w:body>{}</w:body></w:document>", body.out);
+    let names = namespaces(&body.out);
+    let document = format!("{head}<w:document {names}><w:body>{}</w:body></w:document>", body.out);
     pkg.set("word/document.xml", document.into_bytes());
     pkg.add("word/styles.xml", format!("{head}<w:styles {NAMESPACES}>{STYLES}</w:styles>").into_bytes());
     pkg.add("word/settings.xml", format!("{head}<w:settings {NAMESPACES}>{SETTINGS}</w:settings>").into_bytes());
@@ -979,6 +1437,7 @@ pub(crate) fn is_text(blocks: &[Block]) -> bool {
                     sum[1] += usize::from(letters > 0);
                 }
                 Block::Table(t) => t.rows.iter().flatten().for_each(|c| count(&c.blocks, sum)),
+                Block::Frame(f) => count(&f.blocks, sum),
                 Block::Picture(_) => sum[2] += 1,
             }
         }
@@ -1000,9 +1459,55 @@ mod tests {
         Block::Para(Para { runs: vec![Run { text: text.into(), style: Style::default() }], ..Para::default() })
     }
 
+    #[test]
+    fn everything_on_a_hard_page_has_a_name_of_its_own() {
+        let at = |sort, n: f32| {
+            let place = Place::OnPage { left: 10.0 * n, top: 10.0, behind: true };
+            Block::Picture(Picture { sort, ..picture(n as u8, place) })
+        };
+        let text = |sort| Block::Frame(Frame { sort, ..frame([10.0, 20.0, 100.0, 20.0], vec![line("secret")]) });
+        let (stamp, plain) = (Sort::Stamp, Sort::Plain);
+        let all = [at(stamp, 1.0), text(stamp), text(stamp), at(stamp, 2.0), text(stamp), text(plain)];
+        let blocks =
+            all.into_iter().chain([at(Sort::Signature, 3.0), at(Sort::Barcode, 4.0), at(plain, 5.0)]).collect();
+        let (package, _) = write(&[Section { blocks, ..Section::default() }]);
+        let part = package.part_str("word/document.xml").unwrap();
+        let names: Vec<&str> = part.split("<wp:docPr id=\"").skip(1).filter_map(|s| s.split('"').nth(2)).collect();
+        let last = names.last().unwrap();
+        assert_eq!(names[..4], ["Stamp 1", "Stamp 1 text", "Stamp 1 text 2", "Stamp 2"]);
+        assert_eq!(names[4..8], ["Stamp 2 text", "Text 1", "Signature 1", "Barcode 1"]);
+        assert!(last.starts_with("Picture "));
+        assert!(!part.contains("locked=\"1\"") && !part.contains("noGrp") && !part.contains("noSelect"));
+        // The translator gets these names, and no others: a name that a person gave may say anything.
+        assert!(names.iter().all(|n| own_name(n)), "{names:?}");
+        assert!(["Stamp and signature 12", "Line 3", "Frame 1", "Handwriting 7"].iter().all(|n| own_name(n)));
+        for other in
+            ["Stamp", "Stamp Ivanov", "Picture 12345", "Text 1 text", "Frame 1 Ivanov", "Stamp 1 texts", "Line x"]
+        {
+            assert!(!own_name(other), "{other}");
+        }
+        let mut hidden = package.clone();
+        let foreign = part.replace("name=\"Barcode 1\"", "name=\"Ivanov\"");
+        hidden.set("word/document.xml", foreign.into_bytes());
+        sanitize(&mut hidden).unwrap();
+        let sent = hidden.part_str("word/document.xml").unwrap();
+        let kept: Vec<&str> = sent.split("<wp:docPr id=\"").skip(1).filter_map(|s| s.split('"').nth(2)).collect();
+        // The text boxes go to the translator as ordinary paragraphs.
+        assert_eq!(kept[..4], ["Stamp 1", "Stamp 2", "Signature 1", "Object"]);
+        assert!(!sent.contains("Ivanov"));
+    }
+
     fn picture(shade: u8, place: Place) -> Picture {
         let bytes = png(2, 1, &[shade, 0, 0, 255, 0, shade, 0, 100]).unwrap();
-        Picture { bytes, format: Format::Png, width: 40.0, height: 20.0, place, what: Content::default() }
+        Picture {
+            bytes,
+            format: Format::Png,
+            width: 40.0,
+            height: 20.0,
+            place,
+            sort: Sort::Plain,
+            what: Content::default(),
+        }
     }
 
     fn sheet(blocks: Vec<Block>) -> Section {
@@ -1050,6 +1555,200 @@ mod tests {
         assert_eq!(media(&done), media(&pkg));
     }
 
+    fn frame(rect: [f32; 4], blocks: Vec<Block>) -> Frame {
+        let [left, top, w, h] = rect;
+        Frame { rect: crate::pdf::Rect { left, top, right: left + w, bottom: top + h }, blocks, ..Frame::default() }
+    }
+
+    fn small(text: &str, inner: Vec<Block>) -> Block {
+        let cell = |blocks| Cell { span: 1, blocks, borders: [Some(Edge::THIN); 4], ..Cell::default() };
+        Block::Table(Table {
+            widths: vec![70.0, 60.0],
+            rows: vec![
+                vec![cell(vec![line(text)]), cell(vec![line("two")])],
+                vec![cell(vec![line("three")]), cell(inner)],
+            ],
+            pad: [2.0; 2],
+            ..Table::default()
+        })
+    }
+
+    /// Every way a frame can stand on a sheet, two sheets. SHIRMA_FRAMES=<file.docx> keeps the file for Word, for
+    /// `tests/tools/word_check` and for the eye.
+    fn frames() -> Vec<Section> {
+        let arc = "ROUND SEAL OF AN INVENTED OFFICE";
+        let one = |f: Frame| Block::Frame(f);
+        let slanted = |x: f32, y: f32, angle: f32| {
+            one(Frame { angle, ..frame([x, y, 100.0, 14.0], vec![line(&format!("slanted by {angle}"))]) })
+        };
+        let quarter = |x: f32, turn, text: &str| one(Frame { turn, ..frame([x, 200.0, 14.0, 90.0], vec![line(text)]) });
+        let round = |x: f32, path, text: &str| one(Frame { path, ..frame([x, 320.0, 110.0, 110.0], vec![line(text)]) });
+        let table = |x: f32, angle, turn| {
+            let (w, h) = if turn == Turn::None { (134.0, 60.0) } else { (60.0, 134.0) };
+            one(Frame { angle, turn, wrap: true, ..frame([x, 470.0, w, h], vec![small("one", vec![])]) })
+        };
+        let mut wrapped = frame([60.0, 640.0, 120.0, 45.0], vec![line("a note that is broken at the right edge")]);
+        wrapped.wrap = true;
+        // Captions of a drawing: lines of their own, against the edges or the middle of the box.
+        let aligned = |align, top| {
+            let runs = vec![Run { text: "a longer line\nshort".into(), style: Style::default() }];
+            one(frame([300.0, top, 150.0, 30.0], vec![Block::Para(Para { runs, align, ..Para::default() })]))
+        };
+        let mut diagonal = small("head", vec![]);
+        if let Block::Table(t) = &mut diagonal {
+            t.rows[0][0].across = [Some(Edge::THIN), None];
+        }
+        let first = vec![
+            slanted(60.0, 100.0, 0.0),
+            slanted(180.0, 100.0, 348.0),
+            slanted(300.0, 100.0, 60.0),
+            slanted(420.0, 100.0, 180.0),
+            quarter(60.0, Turn::Up, "bottom to top"),
+            quarter(100.0, Turn::Down, "top to bottom"),
+            round(60.0, Path::ArchUp { from: -80.0, sweep: 160.0 }, arc),
+            round(200.0, Path::ArchDown { from: 260.0, sweep: -160.0 }, arc),
+            round(340.0, Path::Circle { from: 0.0 }, &format!("{arc} {arc}")),
+            round(470.0, Path::ArchUp { from: 10.0, sweep: 160.0 }, arc),
+            table(60.0, 0.0, Turn::None),
+            table(220.0, 180.0, Turn::None),
+            table(380.0, 0.0, Turn::Down),
+            table(460.0, 0.0, Turn::Up),
+            one(wrapped),
+            aligned(Align::Left, 640.0),
+            aligned(Align::Center, 680.0),
+            aligned(Align::Right, 720.0),
+            line("the body"),
+            diagonal,
+        ];
+        let nested = |rect, angle, turn| {
+            let blocks = vec![line("nested"), small("one", vec![small("deep", vec![])])];
+            one(Frame { angle, turn, wrap: true, ..frame(rect, blocks) })
+        };
+        let second = vec![
+            nested([60.0, 100.0, 210.0, 90.0], 0.0, Turn::None),
+            nested([300.0, 100.0, 210.0, 90.0], 180.0, Turn::None),
+            nested([60.0, 250.0, 90.0, 210.0], 0.0, Turn::Up),
+            nested([200.0, 250.0, 90.0, 210.0], 0.0, Turn::Down),
+            line("the second body"),
+        ];
+        vec![sheet(first), sheet(second)]
+    }
+
+    #[test]
+    fn frames_are_written_once_and_in_order() {
+        let (pkg, origins) = write(&frames());
+        let bytes = pkg.write().unwrap();
+        if let Ok(path) = std::env::var("SHIRMA_FRAMES") {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        let pkg = Package::read(&bytes).unwrap();
+        check(&pkg);
+        let texts: Vec<String> = pkg.paragraphs().unwrap().into_iter().map(|p| p.text).collect();
+        assert_eq!(origins.len(), texts.len());
+        let written: Vec<&str> = texts.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+        let mut source = Vec::new();
+        for s in &mut frames() {
+            // A frame is tied to the paragraph after it, and that one is read first.
+            let body = s.blocks.iter().position(|b| matches!(b, Block::Para(_))).unwrap();
+            s.blocks[..=body].rotate_right(1);
+            each_paragraph(&mut s.blocks, &mut |p| {
+                source.push(p.runs.iter().map(|r| r.text.clone()).collect::<String>())
+            });
+        }
+        assert_eq!(written, source, "every phrase is one paragraph, once");
+        let body = pkg.part_str("word/document.xml").unwrap();
+        assert!(!body.contains("Fallback"));
+
+        // Hiding and bringing back reach the text of a frame like any other.
+        let mut hidden = pkg.clone();
+        sanitize(&mut hidden).unwrap();
+        check(&hidden);
+        assert_eq!(hidden.paragraphs().unwrap().len(), texts.len());
+        let ps = pkg.paragraphs().unwrap();
+        let at = ps.iter().position(|p| p.text.starts_with("ROUND")).unwrap();
+        let mut done = pkg.clone();
+        done.replace(&ps, &[ParagraphEdit { paragraph: at, replacements: vec![(0..5, "OTHER".into())] }]).unwrap();
+        check(&done);
+        assert_eq!(
+            done.part_str("word/document.xml").unwrap().matches("ROUND").count(),
+            body.matches("ROUND").count() - 1
+        );
+    }
+
+    #[test]
+    fn a_document_without_frames_does_not_name_them() {
+        let (pkg, _) = write(&[sheet(vec![line("text")])]);
+        assert!(!pkg.part_str("word/document.xml").unwrap().contains("wps"));
+    }
+
+    #[test]
+    fn what_stands_on_the_sheet_comes_out_of_cells_and_frames() {
+        let stamp = Block::Picture(picture(50, Place::OnPage { left: 1.0, top: 2.0, behind: false }));
+        let mut paged = Para { new_page: true, ..Para::default() };
+        paged.runs = vec![Run { text: "page".into(), style: Style::default() }];
+        let deep = Block::Frame(frame([5.0, 5.0, 50.0, 20.0], vec![line("deep")]));
+        let inner = vec![stamp.clone(), deep, Block::Para(paged), small("a", vec![]), small("b", vec![stamp])];
+        let holder = Block::Frame(frame([10.0, 10.0, 200.0, 200.0], inner));
+        let squared = Block::Table(Table {
+            widths: vec![5.0; 80],
+            rows: vec![vec![Cell { span: 80, blocks: vec![holder.clone()], ..Cell::default() }]],
+            ..Table::default()
+        });
+        let empty = Block::Frame(frame([0.0; 4], vec![]));
+        let mut s = sheet(vec![small("table", vec![holder.clone()]), squared, empty.clone(), holder.clone()]);
+        s.header = vec![holder];
+        s.footer = vec![empty];
+        let (pkg, origins) = write(&[s.clone(), Section { width: 3400.0, ..s }]);
+        check(&Package::read(&pkg.write().unwrap()).unwrap());
+        let texts: Vec<String> = pkg.paragraphs().unwrap().into_iter().map(|p| p.text).collect();
+        assert_eq!(origins.len(), texts.len());
+        assert_eq!(texts.iter().filter(|t| *t == "deep").count(), 8, "four places on each of two sheets");
+    }
+
+    #[test]
+    fn a_frame_is_asked_for_in_the_way_word_can_show() {
+        let yes = [true; 3];
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let text = || vec![line("text")];
+        let own = [10.0, 20.0, 100.0, 20.0];
+        // On its side with an angle: upright box around the same middle, turned text.
+        let s = shape(&Frame { angle: -90.2, ..frame(own, text()) }, yes);
+        assert_eq!((s.place, s.vert, s.angle), ([50.0, -20.0, 20.0, 100.0], "vert270", 0.0));
+        let s = shape(&Frame { turn: Turn::Down, ..frame(own, text()) }, yes);
+        assert_eq!((s.place, s.vert), (own, "vert"));
+        // Between 45 and 135 degrees: a box on its side, turned back by the rest.
+        let s = shape(&Frame { angle: 60.0, ..frame(own, text()) }, yes);
+        assert_eq!((s.place, s.vert, s.angle), ([50.0, -20.0, 20.0, 100.0], "vert", 330.0));
+        let s = shape(&Frame { angle: -60.0, ..frame(own, text()) }, yes);
+        assert_eq!((s.place, s.vert, s.angle), ([50.0, -20.0, 20.0, 100.0], "vert270", 30.0));
+        // With a table only a square is the same for all programs.
+        let s = shape(&Frame { angle: 60.0, ..frame(own, vec![small("a", vec![])]) }, yes);
+        assert_eq!((s.place, s.inset, s.angle), ([10.0, -20.0, 100.0, 100.0], [0.0, 40.0], 60.0));
+        // Slanted letters fill their box.
+        let s = shape(&Frame { angle: -12.0, filled: true, ..frame(own, text()) }, yes);
+        assert!(s.place == own && s.warp.is_some_and(|w| w.0 == "textPlain") && near(s.angle, 348.0));
+        assert_eq!(shape(&Frame { angle: 60.0, ..frame(own, text()) }, [false; 3]).place, own);
+        // An arc from the top to the right is an arc with its middle at the top, turned by an eighth.
+        let path = Path::ArchUp { from: 0.0, sweep: 90.0 };
+        let s = shape(&Frame { path, ..frame([0.0, 0.0, 80.0, 80.0], text()) }, yes);
+        assert!(near(s.angle, 45.0) && s.warp.is_some_and(|w| w.0 == "textArchUp" && near(w.1, 270.0 - 46.8)));
+        // The lower half, read from the left: no turn. The angle Word wants is that of the end.
+        let path = Path::ArchDown { from: 270.0, sweep: -180.0 };
+        let s = shape(&Frame { path, ..frame([0.0, 0.0, 80.0, 80.0], text()) }, yes);
+        assert!(near(s.angle, 0.0) && s.warp.is_some_and(|w| near(w.1, 360.0 - 3.6)));
+        let s = shape(&Frame { path, ..frame([0.0, 0.0, 80.0, 80.0], text()) }, [true, true, false]);
+        assert!(s.warp.is_none() && s.middle);
+        // Never a table in a table in a box of turned text.
+        let nested = || vec![small("a", vec![small("b", vec![])])];
+        for turn in [Turn::Up, Turn::Down] {
+            let s = shape(&Frame { turn, ..frame(own, nested()) }, yes);
+            assert_eq!((s.vert, s.flat, s.angle), ("horz", false, if turn == Turn::Up { 270.0 } else { 90.0 }));
+            assert!(shape(&Frame { turn, ..frame(own, nested()) }, [true, false, true]).flat);
+        }
+        let upside = Frame { angle: 180.0, ..frame(own, nested()) };
+        assert_eq!((shape(&upside, yes).angle, shape(&upside, [true, false, true]).angle), (180.0, 0.0));
+    }
+
     #[test]
     fn a_diagram_is_not_a_text() {
         let para = |t: &str| {
@@ -1094,6 +1793,10 @@ mod tests {
         };
         let inline = Block::Picture(picture(9, Place::Inline { align: Align::Right, left: 5.0, before: 3.0 }));
         let float = Block::Picture(picture(8, Place::OnPage { left: -3.0, top: 4.0, behind: false }));
+        let mut rule = picture(8, Place::OnPage { left: 30.0, top: 4.0, behind: true });
+        (rule.bytes, rule.height) = (vec![], 0.0);
+        rule.what =
+            Content { kind: Shows::Line, ink: Some(Ink { color: [1, 2, 3], width: 0.5 }), ..Content::default() };
         let cell = |blocks: Vec<Block>, merge, turn, stand| Cell {
             span: 1,
             merge,
@@ -1102,6 +1805,7 @@ mod tests {
             turn,
             stand,
             blocks,
+            across: [edge; 2],
         };
         let small = |blocks: Vec<Block>| {
             let rows = vec![
@@ -1122,6 +1826,7 @@ mod tests {
             full(Pitch::Exact(0.0), Align::Both),
             full(Pitch::Times(1.5), Align::Left),
             float.clone(),
+            Block::Picture(rule),
             nested.clone(),
             Block::Table(aside),
             Block::Table(squared),

@@ -47,7 +47,8 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
     out
 }
 
-fn in_line(old: &str, new: &str) -> Vec<Hunk> {
+/// The same without a rule for tabs and line breaks.
+pub(crate) fn in_line(old: &str, new: &str) -> Vec<Hunk> {
     let (a, b) = (tokens(old), tokens(new));
     let same = |i: usize, j: usize| old[a[i].clone()] == new[b[j].clone()];
     let shortest = a.len().min(b.len());

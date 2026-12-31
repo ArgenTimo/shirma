@@ -48,6 +48,10 @@ const ORDER: &[(&str, &str)] = &[
         "wp:simplePos wp:positionH wp:positionV wp:extent wp:effectExtent wp:wrapNone wp:wrapSquare wp:wrapTight \
          wp:wrapThrough wp:wrapTopAndBottom wp:docPr wp:cNvGraphicFramePr a:graphic wp14:sizeRelH wp14:sizeRelV",
     ),
+    ("mc:AlternateContent", "mc:Choice"),
+    ("wps:wsp", "wps:cNvPr wps:cNvSpPr wps:cNvCnPr wps:spPr wps:style wps:extLst wps:txbx wps:linkedTxbx wps:bodyPr"),
+    ("wps:spPr", "a:xfrm a:custGeom a:prstGeom a:noFill a:solidFill a:ln"),
+    ("wps:bodyPr", "a:prstTxWarp a:noAutofit a:normAutofit a:spAutoFit"),
     ("wp:inline", "wp:extent wp:effectExtent wp:docPr wp:cNvGraphicFramePr a:graphic"),
 ];
 
@@ -172,10 +176,23 @@ pub(crate) fn check(pkg: &Package) {
             out
         };
         all("w:tbl").into_iter().for_each(table);
-        for body in ["w:body", "w:hdr", "w:ftr", "w:tc"].into_iter().flat_map(all) {
+        for body in ["w:body", "w:hdr", "w:ftr", "w:tc", "w:txbxContent"].into_iter().flat_map(all) {
             let kinds: Vec<&str> = body.children.iter().map(|c| c.name.as_str()).filter(|n| *n != "w:sectPr").collect();
             assert!(!kinds.windows(2).any(|w| w == ["w:tbl", "w:tbl"]), "two tables touch");
             assert_eq!(kinds.last(), Some(&"w:p"), "the last thing in {}", body.name);
+        }
+        for frame in all("w:txbxContent") {
+            let inside = |what: &str| {
+                let mut out = Vec::new();
+                frame.all(what, &mut out);
+                out.len()
+            };
+            assert_eq!(inside("w:txbxContent") + inside("wp:anchor"), 0, "a frame holds what stands on the sheet");
+            assert_eq!(inside("w:pageBreakBefore") + inside("w:sectPr") + inside("w:tblpPr"), 0, "a page in a frame");
+        }
+        for c in all("mc:Choice") {
+            let needed = c.attributes.get("Requires").map(|p| format!("xmlns:{p}")).unwrap();
+            assert!(root.children[0].attributes.contains_key(&needed), "an unknown prefix in {name}");
         }
         for d in all("wp:docPr") {
             assert!(drawings.insert(d.number("id")), "two drawings of one number");

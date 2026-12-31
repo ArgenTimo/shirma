@@ -2,7 +2,7 @@
 //!
 //! Nothing needs to be put back: the finished translation is built on the original's frame.
 
-use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, Piece, W_NS, prefixes};
+use crate::docx::{DocxError, Package, Paragraph, ParagraphEdit, Piece, Place, W_NS, prefixes};
 use crate::numbering;
 use crate::xml::{self, Scanner, TokenKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +20,7 @@ pub struct Report {
 pub fn sanitize(pkg: &mut Package) -> Result<Report, DocxError> {
     let mut report = Report::default();
     drop_parts(pkg, |n| !allowed(n))?;
+    drop_vectors(pkg)?;
     replace_media(pkg, &mut report)?;
     let mut names_given = Names::collect(pkg)?;
     clean_codes(pkg, &names_given)?;
@@ -43,6 +44,7 @@ pub fn sanitize(pkg: &mut Package) -> Result<Report, DocxError> {
     properties(pkg);
     strip_comments(pkg)?;
     unwrap(pkg)?;
+    lift(pkg)?;
     Ok(report)
 }
 
@@ -78,6 +80,464 @@ fn unwrap(pkg: &mut Package) -> Result<(), DocxError> {
         }
     }
     Ok(())
+}
+
+/// The same picture as SVG beside the ordinary one: it is text that anyone can read, and may hold any words.
+fn drop_vectors(pkg: &mut Package) -> Result<(), DocxError> {
+    let parts: Vec<String> = pkg.entries.iter().map(|e| e.name.clone()).filter(|n| n.ends_with(".xml")).collect();
+    let mut gone: BTreeSet<String> = BTreeSet::new();
+    let mut kept: BTreeSet<String> = BTreeSet::new();
+    let mut found = false;
+    for part in parts.into_iter().filter(|p| p.starts_with("word/")) {
+        // Embedded and unknown data may be no text at all.
+        let Ok(src) = pkg.part_str(&part) else { continue };
+        let mut edits = Vec::new();
+        let mut ids = BTreeSet::new();
+        if src.contains("svgBlip") {
+            let mut extension = None;
+            let mut inside = false;
+            for t in tokens(src, &part)? {
+                let name = local(t.name);
+                match t.kind {
+                    TokenKind::Open if name == "ext" => extension = Some(t.range.start),
+                    TokenKind::Close if name == "ext" => {
+                        if let Some(start) = extension.take().filter(|_| inside) {
+                            edits.push((start..t.range.end, String::new()));
+                        }
+                        inside = false;
+                    }
+                    TokenKind::Open | TokenKind::Empty if name == "svgBlip" => {
+                        ids.extend(xml::attributes(src, t.range.clone()).into_iter().map(|(_, r)| src[r].to_string()));
+                        inside = extension.is_some();
+                        if !inside {
+                            edits.push((t.range, String::new()));
+                        }
+                    }
+                    TokenKind::Close if name == "svgBlip" && !inside => edits.push((t.range, String::new())),
+                    _ => {}
+                }
+            }
+        }
+        let new = xml::splice(src, edits);
+        let (folder, file) = part.rsplit_once('/').unwrap_or(("", &part));
+        let rels = format!("{folder}/_rels/{file}.rels");
+        if let Some(links) = pkg.get(&rels).and_then(|d| std::str::from_utf8(d).ok()) {
+            for t in tokens(links, &rels)?.into_iter().filter(|t| local(t.name) == "Relationship") {
+                let attrs = xml::attributes(links, t.range);
+                let value = |key: &str| attrs.iter().find(|(k, _)| *k == key).map(|(_, r)| &links[r.clone()]);
+                let (Some(id), Some(target)) = (value("Id"), value("Target")) else { continue };
+                let vector = ids.contains(id) && !new.contains(&format!("\"{id}\""));
+                let list = if vector { &mut gone } else { &mut kept };
+                list.insert(resolve(&rels_base(&rels), &xml::unescape(target)));
+            }
+        }
+        if !ids.is_empty() || new.len() != src.len() {
+            found = true;
+            pkg.set(&part, new.into_bytes());
+        }
+    }
+    if found { drop_parts(pkg, |n| is_media(n) && gone.contains(n) && !kept.contains(n)) } else { Ok(()) }
+}
+
+// ------------------------------------------------------------ text boxes
+
+/// A text box in a part of the document.
+struct TextBox {
+    /// The part and the place of its paragraphs there.
+    part: String,
+    inner: Range<usize>,
+    /// The paragraph of the page that holds it.
+    anchor: Range<usize>,
+    /// A drawing may be written twice, for new and for old versions of Word: the number of the pair and which of the
+    /// two this is.
+    version: Option<(usize, usize)>,
+}
+
+/// Text boxes of a document and the paragraphs in them.
+pub(crate) struct Boxes {
+    list: Vec<TextBox>,
+    /// The box of every paragraph.
+    home: Vec<Option<usize>>,
+}
+
+impl Boxes {
+    pub fn read(pkg: &Package, paragraphs: &[(Paragraph, Place)]) -> Result<Self, DocxError> {
+        let mut list = Vec::new();
+        for part in pkg.text_parts() {
+            let src = pkg.part_str(&part)?;
+            if src.contains("txbxContent") {
+                find_boxes(src, &part, &mut list)?;
+            }
+        }
+        let home = |(p, place): &(Paragraph, Place)| {
+            let holds =
+                |b: &TextBox| b.part == p.part && b.inner.start <= place.whole.start && place.whole.end <= b.inner.end;
+            // A box inside a box is the shorter one.
+            let around = list.iter().enumerate().filter(|(_, b)| !place.whole.is_empty() && holds(b));
+            around.min_by_key(|(_, b)| b.inner.len()).map(|(i, _)| i)
+        };
+        let home = if list.is_empty() { vec![None; paragraphs.len()] } else { paragraphs.iter().map(home).collect() };
+        Ok(Self { list, home })
+    }
+
+    /// The box in which this paragraph stands.
+    pub fn home(&self, paragraph: usize) -> Option<usize> {
+        self.home[paragraph]
+    }
+
+    /// The paragraph of the page that holds the box of this paragraph.
+    pub fn anchor(&self, paragraph: usize) -> Option<&Range<usize>> {
+        self.home[paragraph].map(|b| &self.list[b].anchor)
+    }
+
+    /// Paragraphs of the second version of a drawing, each with its pair in the first one.
+    pub fn copies(&self, same: impl Fn(usize, usize) -> bool) -> BTreeMap<usize, usize> {
+        let mut versions: BTreeMap<(&str, usize), BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
+        for (i, home) in self.home.iter().enumerate() {
+            let Some(b) = home.map(|b| &self.list[b]) else { continue };
+            if let Some((pair, version)) = b.version {
+                versions.entry((&b.part, pair)).or_default().entry(version).or_default().push(i);
+            }
+        }
+        let mut out = BTreeMap::new();
+        for mut lists in versions.into_values() {
+            let Some((_, first)) = lists.pop_first() else { continue };
+            for other in lists.into_values() {
+                if other.len() == first.len() && other.iter().zip(&first).all(|(c, k)| same(*c, *k)) {
+                    out.extend(other.into_iter().zip(first.iter().copied()));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn find_boxes(src: &str, part: &str, list: &mut Vec<TextBox>) -> Result<(), DocxError> {
+    let words = prefixes(src, &W_NS).map_err(|e| DocxError::BadXml { part: part.to_string(), offset: e.offset })?;
+    let from = list.len();
+    let mut paragraphs = 0usize;
+    let mut start = 0;
+    let mut waiting = from;
+    let mut open: Vec<usize> = Vec::new();
+    // Drawings in two versions around this place: the number and how many versions have begun.
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut count = 0;
+    for t in tokens(src, part)? {
+        let (prefix, name) = t.name.split_once(':').unwrap_or(("", t.name));
+        let word = words.iter().any(|w| w == prefix);
+        match (t.kind, name) {
+            (TokenKind::Open, "p") if word => {
+                if paragraphs == 0 {
+                    start = t.range.start;
+                }
+                paragraphs += 1;
+            }
+            (TokenKind::Close, "p") if word => {
+                paragraphs = paragraphs.saturating_sub(1);
+                if paragraphs == 0 {
+                    list[waiting..].iter_mut().for_each(|b| b.anchor = start..t.range.end);
+                    waiting = list.len();
+                }
+            }
+            (TokenKind::Open, "txbxContent") if word => {
+                open.push(list.len());
+                let version = pairs.first().copied();
+                list.push(TextBox { part: part.to_string(), inner: t.range.end..t.range.end, anchor: 0..0, version });
+            }
+            (TokenKind::Close, "txbxContent") if word => {
+                if let Some(b) = open.pop() {
+                    list[b].inner.end = t.range.start;
+                }
+            }
+            (TokenKind::Open, "AlternateContent") => {
+                pairs.push((count, 0));
+                count += 1;
+            }
+            (TokenKind::Close, "AlternateContent") => {
+                pairs.pop();
+            }
+            (TokenKind::Open, "Choice" | "Fallback") => pairs.last_mut().into_iter().for_each(|p| p.1 += 1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Scripts of AIs do not see text boxes either. Their paragraphs go to the page, right after the paragraph that holds
+/// the box, so all paragraphs keep their numbers. The finished document has the boxes again.
+fn lift(pkg: &mut Package) -> Result<(), DocxError> {
+    let placed = pkg.placed_paragraphs()?;
+    let boxes = Boxes::read(pkg, &placed)?;
+    if boxes.list.is_empty() {
+        return Ok(());
+    }
+    let copies = boxes.copies(|c, k| placed[c].0.text == placed[k].0.text);
+    for part in pkg.text_parts() {
+        if !boxes.list.iter().any(|b| b.part == part) {
+            continue;
+        }
+        let numbers: BTreeMap<usize, usize> = placed
+            .iter()
+            .enumerate()
+            .filter(|(_, (p, place))| p.part == part && !place.whole.is_empty())
+            .map(|(i, (_, place))| (place.whole.start, i))
+            .collect();
+        let texts = |list: &[(Paragraph, Place)]| -> Vec<String> {
+            list.iter().filter(|(p, _)| p.part == part).map(|(p, _)| p.text.clone()).collect()
+        };
+        let first = placed.iter().position(|(p, _)| p.part == part).unwrap_or(0);
+        // The numbers of paragraphs are how the data finds its way back. If they would change, the copies stay, and
+        // if that does not help, the boxes stay too.
+        for copies in [&copies, &BTreeMap::new()] {
+            let Some(new) = lifted(pkg.part_str(&part)?, &part, &numbers, copies)? else { break };
+            let mut next = pkg.clone();
+            next.set(&part, new.into_bytes());
+            let mut expected = texts(&placed);
+            copies.keys().filter(|c| placed[**c].0.part == part).for_each(|c| expected[c - first].clear());
+            if next.placed_paragraphs().is_ok_and(|now| texts(&now) == expected) {
+                *pkg = next;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Marks a paragraph of a text box with its number. Word and scripts keep such marks, so a caption is known even
+/// after it was moved.
+const MARK: &str = "_Box";
+
+/// Numbers of the original paragraphs whose marks stand in each of these paragraphs.
+pub(crate) fn box_marks(pkg: &Package, paragraphs: &[(Paragraph, Place)]) -> Result<Vec<Vec<usize>>, DocxError> {
+    let mut out = vec![Vec::new(); paragraphs.len()];
+    for part in pkg.text_parts() {
+        let src = pkg.part_str(&part)?;
+        if !src.contains(MARK) {
+            continue;
+        }
+        for t in tokens(src, &part)?.into_iter().filter(|t| local(t.name) == "bookmarkStart") {
+            let name = crate::docx::attribute(src, &t.range, "name");
+            let Some(n) = name.and_then(|n| n.strip_prefix(MARK)).and_then(|n| n.parse().ok()) else { continue };
+            let holds = |(p, place): &(Paragraph, Place)| p.part == part && place.whole.contains(&t.range.start);
+            // The innermost one: a paragraph of a box comes after the one that holds the box.
+            if let Some(i) = paragraphs.iter().rposition(holds) {
+                out[i].push(n);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An open tag that matters while the boxes are taken out.
+struct Level<'a> {
+    name: &'a str,
+    /// Where it begins in the old text.
+    from: usize,
+    /// Where the tag and its content begin in the new text.
+    start: usize,
+    content: usize,
+    /// A box was taken out of it.
+    emptied: bool,
+    /// It holds something besides boxes: a picture, a chart.
+    kept: bool,
+    /// For a paragraph: what follows it. For a drawing in two versions: where the second one begins.
+    after: String,
+    second: Option<usize>,
+    versions: usize,
+    /// For a paragraph and a box: whether it is an ordinary one and may be taken apart.
+    whole: bool,
+}
+
+/// The part with the paragraphs of its boxes on the page; `None` if that cannot be done safely.
+fn lifted(
+    src: &str,
+    part: &str,
+    numbers: &BTreeMap<usize, usize>,
+    copies: &BTreeMap<usize, usize>,
+) -> Result<Option<String>, DocxError> {
+    const LEVELS: [&str; 9] =
+        ["p", "txbxContent", "txbx", "textbox", "drawing", "pict", "AlternateContent", "Choice", "Fallback"];
+    const KEPT: [&str; 7] = ["blip", "imagedata", "OLEObject", "control", "chart", "relIds", "contentPart"];
+    // Positions and sizes of drawings are written as text.
+    const SIZES: [&str; 7] =
+        ["posOffset", "align", "pctWidth", "pctHeight", "pctPosHOffset", "pctPosVOffset", "relyOnVML"];
+    let words = prefixes(src, &W_NS).map_err(|e| DocxError::BadXml { part: part.to_string(), offset: e.offset })?;
+    let all = tokens(src, part)?;
+    let ids = all.iter().filter(|t| local(t.name) == "bookmarkStart");
+    let mut next_id = ids
+        .filter_map(|t| crate::docx::attribute(src, &t.range, "id").and_then(|v| v.parse::<usize>().ok()))
+        .max()
+        .map_or(0, |n| n + 1);
+    // The text being written: the page and, over it, the open boxes.
+    let mut out: Vec<String> = vec![String::new()];
+    let mut levels: Vec<Level> = Vec::new();
+    // Declarations of namespaces between the paragraph and its box: the text may need them outside too.
+    let mut names: Vec<Vec<(String, String)>> = Vec::new();
+    let mut needed: BTreeMap<String, String> = BTreeMap::new();
+    let mut deleted = 0usize;
+    let mut settings = 0usize;
+    let mut mark: Option<String> = None;
+    let mut parent = "";
+    let mut root: Option<(usize, Vec<(String, String)>)> = None;
+    for t in &all {
+        let raw = &src[t.range.clone()];
+        let (prefix, name) = t.name.split_once(':').unwrap_or(("", t.name));
+        let word = words.iter().any(|w| w == prefix);
+        let place = levels.iter().rposition(|l| l.name == "p").map_or(0, |i| i + 1);
+        if matches!(t.kind, TokenKind::Open | TokenKind::Empty) && !(t.kind == TokenKind::Empty && root.is_some()) {
+            let declared = |(k, r): (&str, Range<usize>)| {
+                let name = k.strip_prefix("xmlns")?;
+                Some((name.trim_start_matches(':').to_string(), src[r].to_string()))
+            };
+            let list: Vec<_> = xml::attributes(src, t.range.clone()).into_iter().filter_map(declared).collect();
+            if root.is_none() {
+                root = Some((t.range.end - 1 - usize::from(raw.ends_with("/>")), list.clone()));
+            }
+            if t.kind == TokenKind::Open {
+                names.push(list);
+            }
+        }
+        if t.kind == TokenKind::Close {
+            names.pop();
+        }
+        // The mark stands after the settings of its paragraph.
+        if word && name == "pPr" {
+            settings = match t.kind {
+                TokenKind::Open => settings + 1,
+                TokenKind::Close => settings.saturating_sub(1),
+                _ => settings,
+            };
+        } else if settings == 0
+            && let Some(text) = mark.take()
+        {
+            out.last_mut().expect("the page is always there").push_str(&text);
+        }
+        if word && matches!(name, "del" | "moveFrom") {
+            deleted = match t.kind {
+                TokenKind::Open => deleted + 1,
+                TokenKind::Close => deleted.saturating_sub(1),
+                _ => deleted,
+            };
+        }
+        let other = t.kind == TokenKind::Text && !raw.trim().is_empty() && !SIZES.contains(&parent);
+        if other || KEPT.contains(&name) && t.kind != TokenKind::Close {
+            levels[place..].iter_mut().for_each(|l| l.kept = true);
+        }
+        parent = if t.kind == TokenKind::Open { name } else { "" };
+        // The rest of a long text in a chain of boxes: the whole text stands in the first one.
+        if name == "linkedTxbx" && t.kind == TokenKind::Empty {
+            continue;
+        }
+        let page = out.last_mut().expect("the page is always there");
+        let level = LEVELS.contains(&name) && (word || !matches!(name, "p" | "txbxContent"));
+        match t.kind {
+            TokenKind::Open if level => {
+                let start = page.len();
+                // A box that was deleted with tracked changes is not a part of the text.
+                let whole = name == "p" || name == "txbxContent" && place > 0 && deleted == 0;
+                if name == "txbxContent" && whole {
+                    out.push(String::new());
+                } else {
+                    page.push_str(raw);
+                    let number = numbers.get(&t.range.start).filter(|_| name == "p" && place > 0);
+                    if let Some(n) = number.filter(|_| levels.iter().any(|l| l.name == "txbxContent" && l.whole)) {
+                        let w = t.name.strip_suffix('p').unwrap_or("");
+                        mark = Some(format!(
+                            "<{w}bookmarkStart {w}id=\"{next_id}\" {w}name=\"{MARK}{n}\"/><{w}bookmarkEnd {w}id=\"{next_id}\"/>"
+                        ));
+                        next_id += 1;
+                    }
+                }
+                if name == "Fallback" || name == "Choice" {
+                    // Everything after the first version.
+                    let pair = levels.last_mut().filter(|l| l.name == "AlternateContent");
+                    if let Some(pair) = pair {
+                        pair.versions += 1;
+                        if pair.versions == 2 {
+                            pair.second = Some(start);
+                        }
+                    }
+                }
+                let content = out.last().map_or(0, String::len);
+                let (emptied, kept) = (false, false);
+                let from = t.range.start;
+                levels.push(Level {
+                    name,
+                    from,
+                    start,
+                    content,
+                    emptied,
+                    kept,
+                    after: String::new(),
+                    second: None,
+                    versions: 0,
+                    whole,
+                });
+            }
+            TokenKind::Close if level => {
+                let Some(l) = levels.pop() else { return Ok(None) };
+                if name == "txbxContent" && l.whole {
+                    let mut text = out.pop().unwrap_or_default();
+                    let w = t.name.strip_suffix("txbxContent").unwrap_or("");
+                    let inside = numbers.range(l.from..t.range.start);
+                    let copied = inside.filter(|(_, n)| copies.contains_key(n)).count();
+                    if copied > 0 {
+                        // An empty line of the least height keeps the number of a copy.
+                        let line = format!(
+                            "<{w}p><{w}pPr><{w}spacing {w}before=\"0\" {w}after=\"0\" {w}line=\"20\" {w}lineRule=\"exact\"/></{w}pPr></{w}p>"
+                        );
+                        text = line.repeat(copied);
+                    } else if text.trim_end().ends_with(&format!("</{w}tbl>")) {
+                        // Otherwise it would grow together with the next table. A tag without content has no number.
+                        text.push_str(&format!("<{w}p/>"));
+                    }
+                    for (p, uri) in names.iter().skip(1).flatten() {
+                        let used = if p.is_empty() { true } else { text.contains(&format!("{p}:")) };
+                        if used && needed.insert(p.clone(), uri.clone()).is_some_and(|old| old != *uri) {
+                            return Ok(None);
+                        }
+                    }
+                    let place = levels.iter().rposition(|l| l.name == "p").unwrap_or(0);
+                    levels[place].after.push_str(&text);
+                    levels[place + 1..].iter_mut().for_each(|l| l.emptied = true);
+                    continue;
+                }
+                let empty = l.emptied && page[l.content..].trim().is_empty();
+                if matches!(name, "Choice" | "Fallback") {
+                    // The first version decides whether anything is left of the drawing.
+                    if let Some(pair) = levels.last_mut().filter(|p| p.name == "AlternateContent" && p.second.is_none())
+                    {
+                        pair.whole = !empty;
+                    }
+                }
+                page.push_str(raw);
+                match name {
+                    "p" => page.push_str(&l.after),
+                    "txbx" | "textbox" if l.emptied => page.truncate(l.start),
+                    "drawing" | "pict" if l.emptied && !l.kept => page.truncate(l.start),
+                    "AlternateContent" if l.emptied && !l.whole => page.truncate(l.start),
+                    "AlternateContent" if l.emptied => {
+                        if let Some(second) = l.second {
+                            page.truncate(second);
+                            page.push_str(raw);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => page.push_str(raw),
+        }
+    }
+    let (Some((at, known)), Some(page)) = (root, out.pop()) else { return Ok(None) };
+    let mut declared = String::new();
+    for (prefix, uri) in needed {
+        match known.iter().find(|(p, _)| *p == prefix) {
+            Some((_, same)) if *same == uri => {}
+            None if !prefix.is_empty() => declared.push_str(&format!(" xmlns:{prefix}=\"{uri}\"")),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(xml::splice(&page, vec![(at..at, declared)])))
 }
 
 const EMPTY_CONTROL: &str = "<ax:ocx xmlns:ax=\"http://schemas.microsoft.com/office/2006/activeX\" ax:classid=\"{8BD21D10-EC42-11CE-9E0D-00AA006002F3}\" ax:persistence=\"persistPropertyBag\"/>";
@@ -686,7 +1146,13 @@ pub(crate) fn drop_deleted(pkg: &mut Package, before: &Package) -> Result<(), Do
 
 /// The way back for a file that was rebuilt by the translator: its grey dots become the pictures of the original.
 pub(crate) fn pictures_back(sent: &mut Package, original: &Package) {
-    let pictures: Vec<&Vec<u8>> = original.entries.iter().filter(|e| is_media(&e.name)).map(|e| &e.data).collect();
+    // The file sent has no vector copies of pictures, and they were not counted. Files made before 0.5.0 have them.
+    let mut counted = original.clone();
+    let before = sent.entries.iter().any(|e| e.data.windows(7).any(|w| w == b"svgBlip"));
+    if !before && drop_vectors(&mut counted).is_err() {
+        return;
+    }
+    let pictures: Vec<&Vec<u8>> = counted.entries.iter().filter(|e| is_media(&e.name)).map(|e| &e.data).collect();
     let mut grey: Vec<&mut crate::docx::Entry> =
         sent.entries.iter_mut().filter(|e| e.name.contains("media/") && e.data == GRAY_PNG).collect();
     let number = |name: &str| name.chars().filter(char::is_ascii_digit).collect::<String>().parse::<usize>().ok();
@@ -892,6 +1358,7 @@ fn clean_attributes(pkg: &mut Package, part: &str, names: &mut Names) -> Result<
                 }
                 ("theme" | "clrScheme" | "fontScheme" | "fmtScheme" | "themeFamily", "name") => "Office".to_string(),
                 (_, "descr" | "title" | "alt" | "tooltip" | "docLocation" | "phldrT") => String::new(),
+                ("docPr", "name") if crate::blocks::own_name(&src[r.clone()]) => continue,
                 ("docPr" | "cNvPr" | "control", "name") => "Object".to_string(),
                 (_, k) if k.starts_with("rsid") => "00000000".to_string(),
                 // The person who should sign and the person who may edit.
